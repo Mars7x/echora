@@ -669,6 +669,10 @@ pub struct Renderer {
     pub(crate) texture_epoch: u64,
     /// Counts for the runtime's statistics (`take_stats`).
     pub(crate) stats: FastMap<&'static str, u64>,
+    /// Counts `stat` noted, by the name's address (called dozens of times
+    /// per draw: hashing and comparing the names' bytes showed in the
+    /// replay thread's profile). Folded into `stats` by `take_stats`.
+    pub(crate) counts: FastMap<crate::pool::StatName, u64>,
     /// Rendering passes ended, by the source line that ended them (for
     /// the statistics: a pass that ends between draws costs a store and
     /// load of every attachment).
@@ -1349,6 +1353,7 @@ impl Renderer {
                 RENDERERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 40
             },
             stats: FastMap::default(),
+            counts: FastMap::default(),
             pass_ends: FastMap::default(),
             debug_buffers: Vec::new(),
             loop_trace_buffers: Vec::new(),
@@ -4963,7 +4968,7 @@ impl Renderer {
             // The kernel's reason, the first few times (an import the page
             // table needs that fails leaves its pages unmapped).
             self.stat("stat: udmabuf creations refused", 1);
-            if self.stats.get("stat: udmabuf creations refused") <= Some(&4) {
+            if self.counted("stat: udmabuf creations refused") <= 4 {
                 eprintln!(
                     "gpu: udmabuf of {span:#x} bytes at file offset {start:#x} refused: {}",
                     std::io::Error::last_os_error()
@@ -12142,7 +12147,7 @@ mod tests {
         renderer
             .begin_rendering(&[1], &[0], &[0], &[Some(format)], None, [2, 2, 2, 2])
             .unwrap();
-        assert_eq!(renderer.stats["stat: render passes begun"], 1);
+        assert_eq!(renderer.counted("stat: render passes begun"), 1);
 
         renderer.move_target(1, 2).unwrap();
         assert_eq!(renderer.target_keys_in_order(), [2, 3]);
@@ -12153,7 +12158,7 @@ mod tests {
             .begin_rendering(&[1], &[0], &[0], &[Some(format)], None, [2, 2, 2, 2])
             .unwrap();
         renderer.flush().unwrap();
-        assert_eq!(renderer.stats["stat: render passes begun"], 2);
+        assert_eq!(renderer.counted("stat: render passes begun"), 2);
         renderer.move_target(2, 3).unwrap();
         assert_eq!(renderer.target_keys_in_order(), [1, 3]);
         renderer.move_target(3, STAGING_KEYS + 1).unwrap();

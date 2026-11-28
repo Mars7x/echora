@@ -1,7 +1,5 @@
 //! Build-specific guest options selected outside the graphics backend.
 
-use std::collections::HashMap;
-
 use echora_config::OcarinaOfTimeAddons;
 use echora_gpu::{
     ash::vk,
@@ -82,7 +80,7 @@ impl GraphicsAddons {
         code_key: u64,
         stage: &Translated,
         renderer: &mut Renderer,
-        textures: &mut HashMap<u32, (TextureSource, Sampler)>,
+        textures: &mut echora_gpu::FastMap<u32, (TextureSource, Sampler)>,
     ) -> Result<(), String> {
         let Some(binding) = self.weight_binding(code_key, stage) else {
             return Ok(());
