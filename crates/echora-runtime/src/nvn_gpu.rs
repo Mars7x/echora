@@ -20783,6 +20783,7 @@ mod replay_input_wait_tests {
                 commands: Arc::new(vec![command.clone()]),
                 next: 0,
                 descriptor_epoch: 0,
+                submission: 0,
             });
         nvn.replay_budget = Some(1);
         let mut memory = Memory::new(1 << 39);
