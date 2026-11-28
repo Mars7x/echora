@@ -489,6 +489,38 @@ pub(crate) fn debug_var_os(name: &'static str) -> Option<&'static std::ffi::OsSt
     })
 }
 
+/// The switches every replayed command checks (`Nvn::execute`), looked up
+/// once per switch generation: two lookups per command showed in the
+/// replay thread's profile.
+#[derive(Clone, Copy)]
+struct CommandSwitches {
+    /// ECHORA_NVN_PROFILE.
+    profile: bool,
+    /// ECHORA_READBACK_LOG.
+    readback_log: bool,
+}
+
+fn command_switches() -> CommandSwitches {
+    use std::cell::Cell;
+    thread_local! {
+        static SWITCHES: Cell<Option<(u64, CommandSwitches)>> = const { Cell::new(None) };
+    }
+    let generation = debug_generation();
+    SWITCHES.with(|switches| {
+        if let Some((known, value)) = switches.get()
+            && known == generation
+        {
+            return value;
+        }
+        let value = CommandSwitches {
+            profile: debug_var_os("ECHORA_NVN_PROFILE").is_some(),
+            readback_log: debug_var_os("ECHORA_READBACK_LOG").is_some(),
+        };
+        switches.set(Some((generation, value)));
+        value
+    })
+}
+
 #[cold]
 fn lookup_debug_var(name: &str) -> Option<&'static std::ffi::OsStr> {
     let overridden = DEBUG_OVERRIDES
@@ -5694,7 +5726,7 @@ impl Nvn {
             }
             return result;
         }
-        if debug_var_os("ECHORA_NVN_PROFILE").is_none() {
+        if !command_switches().profile {
             return self.execute_untimed(command, core);
         }
         let started = std::time::Instant::now();
@@ -5718,7 +5750,7 @@ impl Nvn {
         // presents): each copy, report, counter or query command as it
         // runs, with its arguments and captured words (what the GPU hands
         // the CPU, a meter's luminance, say).
-        if debug_var_os("ECHORA_READBACK_LOG").is_some() {
+        if command_switches().readback_log {
             let present = |name: &'static str, default: u64| {
                 debug_var(name)
                     .ok()
@@ -9929,6 +9961,22 @@ mod tests {
 
     use echora_guest::memory::{Memory, READ, STATE_NORMAL, WRITE};
 
+    #[test]
+    fn command_switches_follow_replay_overrides() {
+        // Only switches that log or time (others' tests may run meanwhile).
+        let before = command_switches();
+        set_debug_overrides(Some(HashMap::from_iter([
+            ("ECHORA_READBACK_LOG".to_string(), Some("1".to_string())),
+            ("ECHORA_NVN_PROFILE".to_string(), None),
+        ])));
+        let overridden = command_switches();
+        assert!(overridden.readback_log);
+        assert!(!overridden.profile);
+        set_debug_overrides(None);
+        let after = command_switches();
+        assert_eq!(after.readback_log, before.readback_log);
+        assert_eq!(after.profile, before.profile);
+    }
     #[test]
     fn guest_view_compares_unaligned_ranges_across_pages() {
         let end = 1 << 39;
