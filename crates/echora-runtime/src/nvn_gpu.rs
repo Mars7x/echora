@@ -13128,6 +13128,14 @@ impl Nvn {
                         "stage {stage} c0+{offset:#x} gpu {gpu:#x} size {size:#x}\n"
                     ));
                 }
+                // And each bound uniform buffer's GPU range (NVN stage and
+                // slot), to watch the bytes behind a constant bank.
+                for (key, bind) in self.render.named_uniform_bindings() {
+                    listing.push_str(&format!(
+                        "uniform {key} gpu {:#x} size {:#x}\n",
+                        bind.x[3], bind.x[4]
+                    ));
+                }
                 let _ = std::fs::write(directory.join(format!("{prefix}-{index}.done")), listing);
             }
         }
