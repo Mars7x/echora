@@ -7150,17 +7150,17 @@ impl Nvn {
                 }
             }
         }
-        let mut storage = std::collections::HashMap::new();
-        let mut storage_in_place = std::collections::HashMap::new();
+        let mut storage = echora_gpu::FastMap::default();
+        let mut storage_in_place = echora_gpu::FastMap::default();
         // Each storage binding's GPU range (ECHORA_DUMP_DISPATCH).
         let mut storage_ranges = Vec::new();
         let mut written_back = Vec::new();
-        let mut uniforms = std::collections::HashMap::new();
-        let mut textures = std::collections::HashMap::new();
-        let mut images = std::collections::HashMap::new();
+        let mut uniforms = echora_gpu::FastMap::default();
+        let mut textures = echora_gpu::FastMap::default();
+        let mut images = echora_gpu::FastMap::default();
         // The view formats images are written through (see
         // `Dispatch::image_formats`).
-        let mut image_formats = std::collections::HashMap::new();
+        let mut image_formats = echora_gpu::FastMap::default();
         for descriptor in &stage.descriptors {
             let entry = descriptor.cbuf_offset as usize;
             match descriptor.kind() {
@@ -9140,8 +9140,7 @@ impl Nvn {
             .map(|&pool| (pool, self.pool_share_signature(pool.base, pool.flags)))
             .collect();
         let previous = self.gpu.as_mut().unwrap().page_build.take();
-        let current: std::collections::HashSet<_> =
-            signatures.iter().map(|(pool, _)| *pool).collect();
+        let current: super::FastSet<_> = signatures.iter().map(|(pool, _)| *pool).collect();
         // Spans joined into larger ones, or dropped with other pools' pages
         // in them, leave entries only a whole build replaces.
         let (mut superseded, superseded_bytes, dropped) =

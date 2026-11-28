@@ -3,7 +3,7 @@
 //! and are read back after the dispatch, so the caller can store them into
 //! guest memory.
 
-use std::collections::HashMap;
+type HashMap<K, V> = crate::FastMap<K, V>;
 
 use ash::vk;
 
@@ -499,7 +499,7 @@ impl Renderer {
     pub fn dispatch(&mut self, dispatch: &Dispatch) -> Result<HashMap<u32, Vec<u8>>, String> {
         let tokens = self.dispatch_deferred(dispatch)?;
         if tokens.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(HashMap::default());
         }
         self.flush()?;
         let ids: Vec<u64> = tokens.iter().map(|(_, token)| *token).collect();
@@ -562,12 +562,12 @@ mod tests {
             let mut dispatch = Dispatch {
                 program: &program,
                 groups: [1; 3],
-                uniforms: HashMap::new(),
-                storage: HashMap::new(),
-                storage_in_place: HashMap::new(),
-                textures: HashMap::new(),
-                images: HashMap::new(),
-                image_formats: HashMap::new(),
+                uniforms: HashMap::default(),
+                storage: HashMap::default(),
+                storage_in_place: HashMap::default(),
+                textures: HashMap::default(),
+                images: HashMap::default(),
+                image_formats: HashMap::default(),
                 indirect: None,
                 page_table: Default::default(),
                 pool: Default::default(),
@@ -639,12 +639,12 @@ mod tests {
         let mut dispatch = Dispatch {
             program: &program,
             groups: [1; 3],
-            storage: HashMap::from([(1, vec![0; 4])]),
-            storage_in_place: HashMap::new(),
-            uniforms: HashMap::new(),
-            textures: HashMap::new(),
-            images: HashMap::new(),
-            image_formats: HashMap::new(),
+            storage: HashMap::from_iter([(1, vec![0; 4])]),
+            storage_in_place: HashMap::default(),
+            uniforms: HashMap::default(),
+            textures: HashMap::default(),
+            images: HashMap::default(),
+            image_formats: HashMap::default(),
             indirect: None,
             page_table: Default::default(),
             pool: Default::default(),
@@ -812,12 +812,12 @@ mod tests {
                 let dispatch = Dispatch {
                     program: &program,
                     groups: [1, 1, 1],
-                    uniforms: HashMap::new(),
-                    storage: HashMap::new(),
-                    storage_in_place: HashMap::new(),
-                    textures: [(binding, (source.clone(), sampler))].into(),
-                    images: HashMap::new(),
-                    image_formats: HashMap::new(),
+                    uniforms: HashMap::default(),
+                    storage: HashMap::default(),
+                    storage_in_place: HashMap::default(),
+                    textures: [(binding, (source.clone(), sampler))].into_iter().collect(),
+                    images: HashMap::default(),
+                    image_formats: HashMap::default(),
                     indirect: None,
                     page_table: table,
                     pool: Default::default(),
@@ -915,12 +915,12 @@ mod tests {
                 .dispatch(&Dispatch {
                     program: &program,
                     groups: [1, 1, 1],
-                    uniforms: HashMap::new(),
-                    storage: HashMap::new(),
-                    storage_in_place: HashMap::new(),
+                    uniforms: HashMap::default(),
+                    storage: HashMap::default(),
+                    storage_in_place: HashMap::default(),
                     textures,
-                    images: HashMap::new(),
-                    image_formats: HashMap::new(),
+                    images: HashMap::default(),
+                    image_formats: HashMap::default(),
                     indirect: None,
                     page_table: table,
                     pool: Default::default(),
@@ -1123,12 +1123,12 @@ mod tests {
             let dispatch = Dispatch {
                 program: &program,
                 groups: [1, 1, 1],
-                uniforms: HashMap::new(),
-                storage: HashMap::new(),
-                storage_in_place: HashMap::new(),
-                textures: [(binding, (source.clone(), sampler))].into(),
-                images: HashMap::new(),
-                image_formats: HashMap::new(),
+                uniforms: HashMap::default(),
+                storage: HashMap::default(),
+                storage_in_place: HashMap::default(),
+                textures: [(binding, (source.clone(), sampler))].into_iter().collect(),
+                images: HashMap::default(),
+                image_formats: HashMap::default(),
                 indirect: None,
                 page_table: table,
                 pool: Default::default(),
@@ -1197,10 +1197,10 @@ mod tests {
         let dispatch = Dispatch {
             program: &program,
             groups: [1, 1, 1],
-            uniforms: HashMap::new(),
-            storage: HashMap::new(),
-            storage_in_place: HashMap::new(),
-            textures: HashMap::new(),
+            uniforms: HashMap::default(),
+            storage: HashMap::default(),
+            storage_in_place: HashMap::default(),
+            textures: HashMap::default(),
             images: [(
                 image,
                 StorageImage {
@@ -1208,8 +1208,9 @@ mod tests {
                     ..Default::default()
                 },
             )]
-            .into(),
-            image_formats: HashMap::new(),
+            .into_iter()
+            .collect(),
+            image_formats: HashMap::default(),
             indirect: None,
             page_table: Default::default(),
             pool: Default::default(),
@@ -1291,12 +1292,12 @@ mod tests {
             let dispatch = Dispatch {
                 program: &program,
                 groups: [1; 3],
-                uniforms: HashMap::new(),
-                storage: HashMap::new(),
-                storage_in_place: HashMap::new(),
-                textures: HashMap::new(),
-                images: [(0, image)].into(),
-                image_formats: HashMap::new(),
+                uniforms: HashMap::default(),
+                storage: HashMap::default(),
+                storage_in_place: HashMap::default(),
+                textures: HashMap::default(),
+                images: [(0, image)].into_iter().collect(),
+                image_formats: HashMap::default(),
                 indirect: None,
                 page_table: Default::default(),
                 pool: Default::default(),
@@ -1441,10 +1442,10 @@ mod tests {
                 let dispatch = Dispatch {
                     program: &program,
                     groups: [1; 3],
-                    uniforms: HashMap::new(),
-                    storage: HashMap::new(),
-                    storage_in_place: HashMap::new(),
-                    textures: HashMap::new(),
+                    uniforms: HashMap::default(),
+                    storage: HashMap::default(),
+                    storage_in_place: HashMap::default(),
+                    textures: HashMap::default(),
                     images: [(
                         binding,
                         StorageImage {
@@ -1454,8 +1455,9 @@ mod tests {
                             layer_count: 1,
                         },
                     )]
-                    .into(),
-                    image_formats: HashMap::new(),
+                    .into_iter()
+                    .collect(),
+                    image_formats: HashMap::default(),
                     indirect: None,
                     page_table: Default::default(),
                     pool: Default::default(),
@@ -1517,18 +1519,18 @@ mod tests {
         let mut dispatch = Dispatch {
             program: &program,
             groups: [1; 3],
-            uniforms: HashMap::from([(0, vec![7; 16])]),
-            storage: HashMap::new(),
-            storage_in_place: HashMap::new(),
-            textures: HashMap::new(),
-            images: HashMap::from([(
+            uniforms: HashMap::from_iter([(0, vec![7; 16])]),
+            storage: HashMap::default(),
+            storage_in_place: HashMap::default(),
+            textures: HashMap::default(),
+            images: HashMap::from_iter([(
                 1,
                 StorageImage {
                     target,
                     ..Default::default()
                 },
             )]),
-            image_formats: HashMap::new(),
+            image_formats: HashMap::default(),
             indirect: None,
             page_table: Default::default(),
             pool: Default::default(),
@@ -1594,18 +1596,18 @@ mod tests {
         let mut dispatch = Dispatch {
             program: &program,
             groups: [1; 3],
-            uniforms: HashMap::from([(0, vec![3; 16])]),
-            storage: HashMap::new(),
-            storage_in_place: HashMap::new(),
-            textures: HashMap::new(),
-            images: HashMap::from([(
+            uniforms: HashMap::from_iter([(0, vec![3; 16])]),
+            storage: HashMap::default(),
+            storage_in_place: HashMap::default(),
+            textures: HashMap::default(),
+            images: HashMap::from_iter([(
                 1,
                 StorageImage {
                     target,
                     ..Default::default()
                 },
             )]),
-            image_formats: HashMap::new(),
+            image_formats: HashMap::default(),
             indirect: None,
             page_table: Default::default(),
             pool: Default::default(),
@@ -1667,12 +1669,12 @@ mod tests {
         let mut dispatch = Dispatch {
             program: &program,
             groups: [1, 1, 1],
-            uniforms: HashMap::from([(0, value)]),
-            storage: HashMap::from([(1, vec![0xaa; 8])]),
-            storage_in_place: HashMap::new(),
-            textures: HashMap::new(),
-            images: HashMap::new(),
-            image_formats: HashMap::new(),
+            uniforms: HashMap::from_iter([(0, value)]),
+            storage: HashMap::from_iter([(1, vec![0xaa; 8])]),
+            storage_in_place: HashMap::default(),
+            textures: HashMap::default(),
+            images: HashMap::default(),
+            image_formats: HashMap::default(),
             indirect: None,
             page_table: Default::default(),
             pool: Default::default(),
@@ -1781,12 +1783,12 @@ mod tests {
         let dispatch = Dispatch {
             program: &program,
             groups: [1, 1, 1],
-            uniforms: HashMap::new(),
-            storage: HashMap::from([(0, vec![0; 16])]),
-            storage_in_place: HashMap::new(),
-            textures: HashMap::new(),
-            images: HashMap::new(),
-            image_formats: HashMap::new(),
+            uniforms: HashMap::default(),
+            storage: HashMap::from_iter([(0, vec![0; 16])]),
+            storage_in_place: HashMap::default(),
+            textures: HashMap::default(),
+            images: HashMap::default(),
+            image_formats: HashMap::default(),
             indirect: None,
             page_table: Default::default(),
             pool: vec![crate::pool::PoolEntry {
@@ -1867,12 +1869,12 @@ mod tests {
         let dispatch = |key| Dispatch {
             program: &program,
             groups: [1, 1, 1],
-            uniforms: HashMap::new(),
-            storage: HashMap::from([(0, vec![0xff; 16])]),
-            storage_in_place: HashMap::new(),
-            textures: HashMap::new(),
-            images: HashMap::new(),
-            image_formats: HashMap::new(),
+            uniforms: HashMap::default(),
+            storage: HashMap::from_iter([(0, vec![0xff; 16])]),
+            storage_in_place: HashMap::default(),
+            textures: HashMap::default(),
+            images: HashMap::default(),
+            image_formats: HashMap::default(),
             indirect: None,
             page_table: Default::default(),
             pool: vec![crate::pool::PoolEntry {

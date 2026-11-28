@@ -655,7 +655,19 @@ impl Renderer {
 
     /// Count `amount` under `name` (`take_stats`).
     pub(crate) fn stat(&mut self, name: &'static str, amount: u64) {
-        *self.stats.entry(name).or_default() += amount;
+        *self.counts.entry(StatName(name)).or_default() += amount;
+    }
+
+    /// What has been counted under `name` since the last `take_stats`
+    /// (the same name may be held at several addresses).
+    pub(crate) fn counted(&self, name: &str) -> u64 {
+        self.stats.get(name).copied().unwrap_or(0)
+            + self
+                .counts
+                .iter()
+                .filter(|(key, _)| key.0 == name)
+                .map(|(_, amount)| amount)
+                .sum::<u64>()
     }
 
     /// The counts noted since the last call.
@@ -680,6 +692,9 @@ impl Renderer {
             };
             *self.stats.entry(name).or_default() += amount;
         }
+        for (name, amount) in self.counts.drain() {
+            *self.stats.entry(name.0).or_default() += amount;
+        }
         std::mem::take(&mut self.stats)
     }
 
@@ -696,6 +711,26 @@ impl Renderer {
                     .destroy_descriptor_pool(pool.descriptor_pool, None)
             };
         }
+    }
+}
+
+/// A statistic's static name, hashed and compared by its address and
+/// length (a name written at two places may be two keys: `take_stats`
+/// adds them up by name).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StatName(pub(crate) &'static str);
+
+impl PartialEq for StatName {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for StatName {}
+
+impl std::hash::Hash for StatName {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(self.0.as_ptr() as usize ^ self.0.len() << 48);
     }
 }
 
@@ -858,7 +893,7 @@ mod tests {
                     storage: Default::default(),
                     storage_in_place: Default::default(),
                     textures: Default::default(),
-                    images: std::collections::HashMap::from([(
+                    images: crate::FastMap::from_iter([(
                         image,
                         StorageImage {
                             target: out,
@@ -938,18 +973,14 @@ mod tests {
         renderer
             .bind_pool(&vec![entry(Arc::default())].into())
             .unwrap();
-        assert_eq!(renderer.stats["stat: texture pool sets unchanged"], 1);
+        assert_eq!(renderer.counted("stat: texture pool sets unchanged"), 1);
         renderer.bind_pool(&Arc::from([])).unwrap();
-        let reused = renderer
-            .stats
-            .get("stat: texture pool entries reused")
-            .copied()
-            .unwrap_or(0);
+        let reused = renderer.counted("stat: texture pool entries reused");
         renderer
             .bind_pool(&vec![entry(Arc::default())].into())
             .unwrap();
         assert_eq!(
-            renderer.stats["stat: texture pool entries reused"],
+            renderer.counted("stat: texture pool entries reused"),
             reused + 1
         );
 
