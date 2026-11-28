@@ -297,6 +297,9 @@ enum QueueItem {
         commands: std::sync::Arc<Vec<Command>>,
         next: usize,
         descriptor_epoch: u64,
+        /// The guest submission it came from (`Nvn::submissions`); lists
+        /// it calls keep it.
+        submission: u64,
     },
     /// A FenceSync: the sync signals once earlier work has run.
     Fence { sync: u64, args: Args },
@@ -631,21 +634,22 @@ type StageCode = (std::sync::Arc<Vec<u8>>, u64);
 
 #[derive(Debug, Default)]
 struct StageCodeCache {
-    /// By GPU address: the guest address, the code window and its key, and
-    /// how many of its bytes the key covers.
-    entries: HashMap<u64, (u64, StageCode, usize)>,
+    /// By GPU address: the guest address, the code window and its key, how
+    /// many of its bytes the key covers, and the submission whose replay
+    /// last compared it with guest memory (0: none).
+    entries: HashMap<u64, (u64, StageCode, usize, u64)>,
     /// An envelope around the current guest ranges. Most pool flushes
     /// miss it without walking any entries.
     guest_span: Option<std::ops::Range<u64>>,
 }
 
 impl StageCodeCache {
-    fn insert(&mut self, gpu: u64, guest: u64, stage: StageCode, keyed: usize) {
+    fn insert(&mut self, gpu: u64, guest: u64, stage: StageCode, keyed: usize, checked: u64) {
         let end = guest + stage.0.len() as u64;
         let span = self.guest_span.get_or_insert(guest..end);
         span.start = span.start.min(guest);
         span.end = span.end.max(end);
-        self.entries.insert(gpu, (guest, stage, keyed));
+        self.entries.insert(gpu, (guest, stage, keyed, checked));
     }
 
     fn invalidate(&mut self, range: &std::ops::Range<u64>) -> bool {
@@ -658,7 +662,7 @@ impl StageCodeCache {
             return false;
         }
         let before = self.entries.len();
-        self.entries.retain(|_, (guest, (code, _), _)| {
+        self.entries.retain(|_, (guest, (code, _), _, _)| {
             *guest >= range.end || range.start >= *guest + code.len() as u64
         });
         if self.entries.is_empty() {
@@ -782,6 +786,15 @@ pub struct Nvn {
     descriptor_history: FastMap<(u64, u32), Vec<PreviousDescriptor>>,
     #[serde(skip)]
     descriptor_epoch: u64,
+    /// Guest queue submissions so far: each submitted list's id
+    /// (`QueueItem::List`).
+    #[serde(skip)]
+    submissions: u64,
+    /// The submission whose list is replaying, 0 outside a list's replay.
+    /// A shader code window compared with guest memory once during it is
+    /// not compared again (`stage_code`).
+    #[serde(skip)]
+    replayed_submission: u64,
     /// Sampler descriptors by pool and descriptor index.
     #[serde(skip)]
     sampler_states: HashMap<u64, HashMap<u32, echora_gpu::draw::Sampler>>,
@@ -3808,6 +3821,7 @@ impl Nvn {
                         );
                         self.gpu_note(note);
                     }
+                    self.submissions += 1;
                     self.pending
                         .entry(this)
                         .or_default()
@@ -3815,6 +3829,7 @@ impl Nvn {
                             commands: list,
                             next: 0,
                             descriptor_epoch: self.descriptor_epoch,
+                            submission: self.submissions,
                         });
                 }
                 drop(lists);
@@ -5536,6 +5551,17 @@ impl Nvn {
     }
 
     fn run_queue_work(&mut self, queue: u64, core: &mut Guest, force: bool) -> Result<bool, Trap> {
+        let result = self.replay_queue_work(queue, core, force);
+        self.replayed_submission = 0;
+        result
+    }
+
+    fn replay_queue_work(
+        &mut self,
+        queue: u64,
+        core: &mut Guest,
+        force: bool,
+    ) -> Result<bool, Trap> {
         let mut progressed = false;
         let mut replayed_list: Option<std::sync::Arc<Vec<Command>>> = None;
         loop {
@@ -5574,7 +5600,10 @@ impl Nvn {
                     commands,
                     next,
                     descriptor_epoch,
+                    submission,
                 } => {
+                    let submission = *submission;
+                    self.replayed_submission = submission;
                     // Keep a single reference while replaying this list,
                     // including across calls that mutate NVN state.
                     if replayed_list
@@ -5656,6 +5685,7 @@ impl Nvn {
                                             commands: list,
                                             next: 0,
                                             descriptor_epoch,
+                                            submission,
                                         },
                                     );
                                 }
@@ -7414,13 +7444,25 @@ impl Nvn {
         // bytes its key covers (the program, and at least its first 512
         // bytes): a program rewritten anywhere is read again, whether or not
         // a flush or a SetShaders said so.
-        if let Some((cached_guest, (code, key), keyed)) =
-            self.stage_cache.borrow().entries.get(&gpu)
+        //
+        // Within the replay of one guest submission a window is compared
+        // once: the guest's writes before it submitted are in memory when
+        // its replay starts, and a write after the submit is not ordered
+        // with the console's GPU either. Flushes and program changes over
+        // the window still drop it (`StageCodeCache::invalidate`), and work
+        // outside a list's replay always compares.
+        let submission = self.replayed_submission;
+        if let Some((cached_guest, (code, key), keyed, compared)) =
+            self.stage_cache.borrow_mut().entries.get_mut(&gpu)
             && *cached_guest == guest
             && code.len() as u64 == length
         {
+            if submission != 0 && *compared == submission {
+                return Some((code.clone(), *key));
+            }
             let checked = (*keyed).max(code.len().min(512)).min(code.len());
             if matches!(core.memory.equals(guest, &code[..checked]), Ok(true)) {
+                *compared = submission;
                 return Some((code.clone(), *key));
             }
         }
@@ -7434,7 +7476,7 @@ impl Nvn {
         let code = std::sync::Arc::new(code);
         self.stage_cache
             .borrow_mut()
-            .insert(gpu, guest, (code.clone(), key), end);
+            .insert(gpu, guest, (code.clone(), key), end, submission);
         Some((code, key))
     }
 
@@ -13145,6 +13187,7 @@ mod tests {
                     commands: commands.clone(),
                     next: 0,
                     descriptor_epoch: nvn.descriptor_epoch,
+                    submission: 0,
                 });
         };
         let memory_pool = 7;
@@ -13194,6 +13237,7 @@ mod tests {
                 commands: std::sync::Arc::new(waiting),
                 next: 0,
                 descriptor_epoch: nvn.descriptor_epoch,
+                submission: 0,
             });
         assert!(!nvn.run_queue(6, &mut guest, false).unwrap());
         register(&mut nvn, 100, Some(37));
@@ -13542,6 +13586,139 @@ mod tests {
         assert_ne!(unreadable_key, registered_key);
     }
 
+    /// A shader pool at guest `base` (GPU `GPU_ADDRESS_BASE`) holding a
+    /// program that ends at +0x308, with a version word at +0x100.
+    fn shader_pool_fixture(memory: &mut Memory, base: u64) -> Nvn {
+        let size = 0x2000;
+        memory
+            .map(base, size, READ | WRITE, STATE_NORMAL, "shader pool")
+            .unwrap();
+        let mut nvn = Nvn::default();
+        let args = |x| Args {
+            x,
+            ..Args::default()
+        };
+        nvn.initialize(
+            1,
+            "MemoryPool",
+            BTreeMap::from([("Storage".into(), args([base, size, 0, 0]))]),
+        )
+        .unwrap();
+        nvn.objects
+            .get_mut(&1)
+            .unwrap()
+            .state
+            .insert("GpuAddress".into(), args([GPU_ADDRESS_BASE, 0, 0, 0]));
+        let exit = (crate::sass::ALWAYS << 12) | crate::sass::opcode::EXIT;
+        memory.write(base + 0x300, &exit.to_le_bytes()).unwrap();
+        memory
+            .write(base + 0x308, &(crate::sass::ALWAYS << 23).to_le_bytes())
+            .unwrap();
+        nvn
+    }
+
+    fn version_of(code: &[u8]) -> u32 {
+        u32::from_le_bytes(code[0x100..0x104].try_into().unwrap())
+    }
+
+    #[test]
+    fn shader_code_is_compared_once_per_replayed_submission() {
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let base = 0x10_000;
+        let mut nvn = shader_pool_fixture(&mut memory, base);
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: Some(0),
+        };
+        let gpu = GPU_ADDRESS_BASE;
+        guest.memory.write_u32(base + 0x100, 1).unwrap();
+        nvn.replayed_submission = 1;
+        let (first, key) = nvn.stage_code(&guest, gpu).unwrap();
+        assert_eq!(version_of(&first), 1);
+
+        // Written after submission 1 began replaying: not ordered with its
+        // work, so its later lookups keep what it first compared.
+        guest.memory.write_u32(base + 0x100, 2).unwrap();
+        let (same, same_key) = nvn.stage_code(&guest, gpu).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &same));
+        assert_eq!(same_key, key);
+
+        // The next submission compares again and reads the new bytes.
+        nvn.replayed_submission = 2;
+        let (second, second_key) = nvn.stage_code(&guest, gpu).unwrap();
+        assert_eq!(version_of(&second), 2);
+        assert_ne!(second_key, key);
+
+        // A flush over the window during a submission drops it at once.
+        guest.memory.write_u32(base + 0x100, 3).unwrap();
+        nvn.gpu_invalidate(base + 0x100..base + 0x104, None);
+        let (flushed, _) = nvn.stage_code(&guest, gpu).unwrap();
+        assert_eq!(version_of(&flushed), 3);
+
+        // Outside a list's replay every lookup compares.
+        nvn.replayed_submission = 0;
+        guest.memory.write_u32(base + 0x100, 4).unwrap();
+        assert_eq!(version_of(&nvn.stage_code(&guest, gpu).unwrap().0), 4);
+        guest.memory.write_u32(base + 0x100, 5).unwrap();
+        assert_eq!(version_of(&nvn.stage_code(&guest, gpu).unwrap().0), 5);
+        // ... and leaves nothing a later submission could reuse unchecked.
+        nvn.replayed_submission = 3;
+        guest.memory.write_u32(base + 0x100, 6).unwrap();
+        assert_eq!(version_of(&nvn.stage_code(&guest, gpu).unwrap().0), 6);
+    }
+
+    #[test]
+    fn submissions_see_every_shader_write_made_before_them_under_concurrent_writes() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let base = 0x10_000;
+        let mut nvn = shader_pool_fixture(&mut memory, base);
+        let gpu = GPU_ADDRESS_BASE;
+        let mut writer = memory.view();
+        let mut reader = memory.view();
+        // The writer stores versions 1, 2, ... and publishes each after its
+        // store, as a guest thread writes code and then submits work.
+        let published = AtomicU32::new(0);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut version = 0u32;
+                while !done.load(Ordering::Relaxed) {
+                    version += 1;
+                    writer.write_u32(base + 0x100, version).unwrap();
+                    published.store(version, Ordering::Release);
+                }
+            });
+            let guest = Guest {
+                cpu: &mut cpu,
+                memory: GuestMemory::View(&mut reader),
+                counter: Some(0),
+            };
+            let mut seen = 0;
+            for submission in 1..=2000 {
+                let submitted = published.load(Ordering::Acquire);
+                nvn.replayed_submission = submission;
+                let (first, key) = nvn.stage_code(&guest, gpu).unwrap();
+                // Everything written before the submission is visible.
+                assert!(version_of(&first) >= submitted);
+                assert!(version_of(&first) >= seen);
+                seen = version_of(&first);
+                // The submission's lookups agree with each other while the
+                // writer keeps going.
+                for _ in 0..4 {
+                    let (again, again_key) = nvn.stage_code(&guest, gpu).unwrap();
+                    assert!(std::sync::Arc::ptr_eq(&first, &again));
+                    assert_eq!(again_key, key);
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            assert!(seen > 1, "the writer made progress");
+        });
+    }
+
     #[test]
     fn shader_code_rewritten_past_the_prefix_is_read_again() {
         let mut cpu = Cpu::default();
@@ -13706,6 +13883,7 @@ mod tests {
             ),
             next: 0,
             descriptor_epoch: 0,
+            submission: 0,
         };
         nvn.pending.insert(
             1,
@@ -14149,6 +14327,7 @@ mod tests {
                     commands: std::sync::Arc::new(vec![caller]),
                     next: 0,
                     descriptor_epoch: 0,
+                    submission: 0,
                 });
             nvn.run_queue(1, &mut guest, false).unwrap();
             assert_eq!(nvn.render.scissor, Some([20, 2, 3, 4]));
