@@ -1943,7 +1943,7 @@ impl Renderer {
             storage
         } else {
             let buffer =
-                self.host_buffer_with(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+                self.device_written_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
             self.stat("stat: page table buffers allocated", 1);
             RecycledPageTable {
                 buffer,
@@ -9405,6 +9405,52 @@ impl Renderer {
         usage: vk::BufferUsageFlags,
         addressable: bool,
     ) -> Result<HostBuffer, String> {
+        // Host-cached memory when there is some: the CPU reads results back
+        // from these buffers, and reads from uncached (often device-local,
+        // PCIe-mapped) memory are an order of magnitude slower.
+        let coherent =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        self.mapped_buffer(
+            size,
+            usage,
+            addressable,
+            &[coherent | vk::MemoryPropertyFlags::HOST_CACHED, coherent],
+        )
+    }
+
+    /// A mapped buffer the CPU only writes and shaders read often (a page
+    /// table): in device-local memory the host can map where there is
+    /// some, so the GPU's reads stay out of system memory, else as
+    /// `host_buffer_with`.
+    pub(crate) fn device_written_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        addressable: bool,
+    ) -> Result<HostBuffer, String> {
+        let coherent =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        self.mapped_buffer(
+            size,
+            usage,
+            addressable,
+            &[
+                coherent | vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                coherent | vk::MemoryPropertyFlags::HOST_CACHED,
+                coherent,
+            ],
+        )
+    }
+
+    /// A buffer bound to memory of the first of `preferences` that can
+    /// hold it, mapped for its life.
+    fn mapped_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        addressable: bool,
+        preferences: &[vk::MemoryPropertyFlags],
+    ) -> Result<HostBuffer, String> {
         let usage = addressed_usage(usage, addressable);
         let info = vk::BufferCreateInfo::default()
             .size(size.max(4))
@@ -9416,18 +9462,13 @@ impl Renderer {
             unsafe { device.create_buffer(&info, None) }.map_err(vk_error("vkCreateBuffer"))?;
         // SAFETY: the buffer is live.
         let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-        // Host-cached memory when there is some: the CPU reads results back
-        // from these buffers, and reads from uncached (often device-local,
-        // PCIe-mapped) memory are an order of magnitude slower.
-        let coherent =
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let allocation = self
-            .allocate_with(
-                requirements,
-                coherent | vk::MemoryPropertyFlags::HOST_CACHED,
-                addressable,
-            )
-            .or_else(|_| self.allocate_with(requirements, coherent, addressable));
+        let mut allocation = Err(String::from("no memory type preference"));
+        for &flags in preferences {
+            allocation = self.allocate_with(requirements, flags, addressable);
+            if allocation.is_ok() {
+                break;
+            }
+        }
         let memory = self.bind_new_buffer(buffer, allocation)?;
         // SAFETY: fresh bound host-visible memory, mapped for the buffer's life.
         let mapped = match unsafe {
