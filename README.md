@@ -17,7 +17,7 @@ graphics.
 > have loaded an existing save and played into the village. Please do not report
 > gameplay problems as bugs for now.
 
-Echora is a personal project that I build for my own enjoyment. It doesn't
+Echora is a personal project that I build for my own enjoyment, thus there may be periods I am not working on it, usually due to university. It doesn't
 include any game code, assets or keys, so you'll need your own copy of the
 game.
 
