@@ -10,7 +10,13 @@ pub use pad::{Pad, STICK_MAX, button};
 #[cfg(target_os = "linux")]
 mod evdev;
 #[cfg(target_os = "linux")]
-pub use evdev::{Gamepads, gamepads, rumble};
+pub use evdev::{Gamepads, gamepads, rumble, stop_rumble};
+
+/// The other backends mix both sides into one controller.
+#[cfg(not(target_os = "linux"))]
+pub fn stop_rumble() {
+    rumble(0, 0.0, 0.0);
+}
 
 #[cfg(target_os = "windows")]
 mod gilrs_pads;

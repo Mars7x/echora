@@ -30,7 +30,7 @@ The main menu opens Settings, Keyboard shortcuts and About Echora. Changes
 to settings are saved immediately. First launch shows preparation progress
 in place of Play. Errors stay visible until dismissed.
 
-## Input
+## Setup controls
 
 | Action | Keyboard | Controller |
 | --- | --- | --- |
@@ -43,6 +43,31 @@ in place of Play. Errors stay visible until dismissed.
 | Open a file or folder | Ctrl+O or Ctrl+Shift+O | |
 | Keyboard shortcuts | Ctrl+? | |
 | Quit | Ctrl+Q | |
+
+## System Options during play
+
+The game window presents System Options over a dimmed, softened copy of
+the last scene. Up and down select a row, left and right change its value.
+The panel alongside it describes the setting and any restart requirement.
+The prompts at the bottom follow the last input device.
+
+| Action | Keyboard | Controller |
+| --- | --- | --- |
+| Open System Options | Esc or Ctrl+, | Hold + and − together |
+| Select and adjust | Arrows or I, J, K, L | D-pad or left stick |
+| Restore defaults in the draft | R | Y |
+| Apply and resume | Enter or X | A |
+| Discard and resume | Esc, Backspace or Z | B |
+
+Apply saves the settings in the same file as setup. Volume, vibration,
+window mode and vertical sync take effect when play resumes. Render
+resolution and CPU cores take effect on the next start. Supported builds
+also offer anti-aliasing and sharpening during play and a dynamic
+resolution switch for the next start. Hidden settings survive a reset.
+
+The menu is a runtime feature. It leaves the game's own options and save
+screens intact. It needs no translated instruction addresses or game
+artwork. The game-specific switches use the same build checks as setup.
 
 ## Maintenance
 

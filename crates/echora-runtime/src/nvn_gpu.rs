@@ -6455,7 +6455,7 @@ impl Nvn {
         }
     }
 
-    pub(super) fn gpu_has_presenter(&self) -> bool {
+    pub(crate) fn gpu_has_presenter(&self) -> bool {
         self.gpu
             .as_ref()
             .and_then(|backend| backend.presenter.as_ref())
@@ -6534,13 +6534,7 @@ impl Nvn {
         };
         let backend = self.gpu.as_mut().unwrap();
         if backend.presenter.is_none() {
-            use echora_config::VsyncMode;
-            use vk::PresentModeKHR as Mode;
-            let preferred_modes: &'static [Mode] = match crate::settings::get().display.vsync {
-                VsyncMode::On => &[Mode::MAILBOX],
-                VsyncMode::Adaptive => &[Mode::FIFO_RELAXED],
-                VsyncMode::Off => &[Mode::IMMEDIATE, Mode::MAILBOX],
-            };
+            let preferred_modes = crate::menu::present_modes(crate::settings::get().display.vsync);
             let created = window
                 .handle()
                 .ok_or_else(|| "no window".to_string())
@@ -6554,6 +6548,18 @@ impl Nvn {
         };
         if backend.renderer.existing_target(texture).is_none() {
             return Ok(true);
+        }
+        if window.menu.active() {
+            let _paused = self.clock.as_ref().and_then(|clock| clock.pause());
+            crate::menu::show(
+                window,
+                &mut backend.renderer,
+                presenter,
+                texture,
+                &mut self.graphics_addons,
+            )?;
+            // Previous display deadlines no longer apply after a pause.
+            self.window_timing.clear();
         }
         backend
             .renderer

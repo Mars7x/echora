@@ -678,6 +678,8 @@ pub struct Nvn {
     hooks: BTreeMap<u64, HostEntry>,
     #[serde(skip)]
     pub(crate) graphics_addons: crate::addons::GraphicsAddons,
+    #[serde(skip)]
+    pub(crate) clock: Option<echora_guest::clock::Clock>,
     /// Thunk index -> interned entry-point name.
     thunks: Vec<&'static str>,
     #[serde(skip)]
@@ -5307,9 +5309,8 @@ impl Nvn {
     /// requested number of display intervals. Other work can continue while
     /// those textures are owned by the display.
     fn record_window_present(&mut self, address: u64, index: usize) {
-        if !self.gpu_has_presenter()
-            || crate::settings::get().display.vsync == echora_config::VsyncMode::Off
-        {
+        if !self.gpu_has_presenter() || !crate::settings::wait_for_vsync() {
+            self.window_timing.remove(&address);
             return;
         }
         let window = &self.objects[&address];

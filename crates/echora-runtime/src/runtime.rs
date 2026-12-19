@@ -415,6 +415,9 @@ impl Machine {
         core.max_steps = max_steps;
         core.current_thread_id = current_thread_id;
         let mut nvn = crate::nvn::Nvn::default();
+        if std::env::var_os("ECHORA_WINDOW").is_some() {
+            nvn.clock = Some(core.physical_counter.interactive_clock());
+        }
         nvn.present_limit = crate::nvn::debug_var("ECHORA_STOP_PRESENT")
             .ok()
             .and_then(|value| value.parse().ok());
@@ -3323,6 +3326,18 @@ impl Machine {
             } else {
                 crate::input::gamepads().state()
             };
+            if self.nvn.gpu_has_presenter() && window.menu.capture(keys | pad.buttons, pad.buttons)
+            {
+                self.hid_samples += 1;
+                return crate::hid::write_controller(
+                    &mut self.memory,
+                    base,
+                    self.hid_samples,
+                    0,
+                    (0, 0),
+                    (0, 0),
+                );
+            }
             let left = if pad.left != (0, 0) {
                 pad.left
             } else {

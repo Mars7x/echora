@@ -12,6 +12,7 @@
 // Machine state types are large and not meaningfully printable.
 #![allow(missing_debug_implementations)]
 
+pub mod clock;
 pub mod cpu;
 mod host_memory;
 pub mod memory;
@@ -61,8 +62,14 @@ pub fn physical_ticks_for_elapsed(elapsed: Duration) -> u64 {
 }
 
 #[derive(Clone)]
+enum Epoch {
+    Host(Instant),
+    Interactive(clock::Clock),
+}
+
+#[derive(Clone)]
 pub struct PhysicalCounter {
-    epoch: Instant,
+    epoch: Epoch,
     maximum_elapsed: Duration,
     pub read_count: u64,
     pub last_value: Option<u64>,
@@ -76,7 +83,7 @@ pub struct PhysicalCounter {
 impl Default for PhysicalCounter {
     fn default() -> Self {
         Self {
-            epoch: Instant::now(),
+            epoch: Epoch::Host(Instant::now()),
             maximum_elapsed: Duration::ZERO,
             read_count: 0,
             last_value: None,
@@ -87,6 +94,18 @@ impl Default for PhysicalCounter {
 }
 
 impl PhysicalCounter {
+    /// Enable pausing before cloning this counter for worker cores.
+    pub fn interactive_clock(&mut self) -> clock::Clock {
+        match &self.epoch {
+            Epoch::Interactive(clock) => clock.clone(),
+            Epoch::Host(epoch) => {
+                let clock = clock::Clock::new(*epoch);
+                self.epoch = Epoch::Interactive(clock.clone());
+                clock
+            }
+        }
+    }
+
     pub fn sample_elapsed(&mut self, elapsed: Duration) -> u64 {
         if elapsed < self.maximum_elapsed {
             self.backward_samples_clamped = self.backward_samples_clamped.saturating_add(1);
@@ -107,7 +126,10 @@ impl PhysicalCounter {
             Some(rate) => Duration::from_nanos(
                 (u128::from(steps) * 1_000_000_000 / u128::from(rate.max(1))) as u64,
             ),
-            None => self.epoch.elapsed(),
+            None => match &self.epoch {
+                Epoch::Host(epoch) => epoch.elapsed(),
+                Epoch::Interactive(clock) => clock.elapsed(),
+            },
         };
         self.sample_elapsed(elapsed)
     }

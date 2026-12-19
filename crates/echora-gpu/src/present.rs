@@ -194,6 +194,15 @@ fn select_surface_format(
 }
 
 impl Presenter {
+    /// Apply a new sync preference on the next acquisition. The ordinary
+    /// stale swapchain path waits for the old images to retire.
+    pub fn prefer_modes(&mut self, modes: &'static [vk::PresentModeKHR]) {
+        if self.preferred_modes != modes {
+            self.preferred_modes = modes;
+            self.stale = true;
+        }
+    }
+
     pub fn new(
         gpu: &Gpu,
         window: WindowHandle,

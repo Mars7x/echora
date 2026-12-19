@@ -1,4 +1,4 @@
-//! The four settings pages share the same values as the CLI. The chooser
+//! The settings pages share the same values as the CLI. The chooser
 //! always shows the stored value, including resolutions set outside the UI.
 
 use super::*;
@@ -32,12 +32,7 @@ impl Choice {
     }
 }
 
-fn selected<T: PartialEq>(options: &[(&'static str, T)], value: T) -> Option<&'static str> {
-    options
-        .iter()
-        .find(|(_, v)| v == &value)
-        .map(|(name, _)| *name)
-}
+use echora_config::choices::selected;
 
 fn radio_menu<T: Copy + PartialEq + 'static>(
     options: &[(&'static str, T)],
@@ -237,7 +232,13 @@ impl Launcher {
                         .on_toggle(cx.listener(|this, &on, _, cx| {
                             this.change(cx, |s| s.input.vibration = on)
                         }));
-                page.group(PreferencesGroup::new().row(vibration))
+                page.group(
+                    PreferencesGroup::new().row(vibration).row(
+                        ActionRow::new("System Options in game")
+                            .id("in-game-options")
+                            .subtitle("Press Esc or hold + and − together on the controller."),
+                    ),
+                )
             }
         };
         let content = ScrolledWindow::new("settings-scroll", scroll, &self.view.settings_bar)
