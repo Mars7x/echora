@@ -13672,7 +13672,11 @@ mod tests {
 
     #[test]
     fn submissions_see_every_shader_write_made_before_them_under_concurrent_writes() {
-        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::mpsc::sync_channel;
+
+        const SUBMISSIONS: u32 = 2000;
+        const WRITES_PER_BATCH: u32 = 16;
         let mut cpu = Cpu::default();
         let mut memory = Memory::new(1 << 39);
         let base = 0x10_000;
@@ -13683,14 +13687,21 @@ mod tests {
         // The writer stores versions 1, 2, ... and publishes each after its
         // store, as a guest thread writes code and then submits work.
         let published = AtomicU32::new(0);
-        let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let mut version = 0u32;
-                while !done.load(Ordering::Relaxed) {
-                    version += 1;
+            // The reader can finish before a newly spawned writer runs.
+            // Wait for a batch after each first lookup so the reader
+            // cannot outrun the writer. The next batch races with lookups as
+            // before. Dropping the receiver on a failed assertion also
+            // releases the writer before the scope joins it.
+            let (progress, next) = sync_channel(0);
+            let published = &published;
+            scope.spawn(move || {
+                for version in 1..=SUBMISSIONS * WRITES_PER_BATCH {
                     writer.write_u32(base + 0x100, version).unwrap();
                     published.store(version, Ordering::Release);
+                    if version.is_multiple_of(WRITES_PER_BATCH) && progress.send(()).is_err() {
+                        break;
+                    }
                 }
             });
             let guest = Guest {
@@ -13699,14 +13710,15 @@ mod tests {
                 counter: Some(0),
             };
             let mut seen = 0;
-            for submission in 1..=2000 {
+            for submission in 1..=SUBMISSIONS {
                 let submitted = published.load(Ordering::Acquire);
-                nvn.replayed_submission = submission;
+                nvn.replayed_submission = u64::from(submission);
                 let (first, key) = nvn.stage_code(&guest, gpu).unwrap();
                 // Everything written before the submission is visible.
                 assert!(version_of(&first) >= submitted);
                 assert!(version_of(&first) >= seen);
                 seen = version_of(&first);
+                next.recv().unwrap();
                 // The submission's lookups agree with each other while the
                 // writer keeps going.
                 for _ in 0..4 {
@@ -13715,8 +13727,7 @@ mod tests {
                     assert_eq!(again_key, key);
                 }
             }
-            done.store(true, Ordering::Relaxed);
-            assert!(seen > 1, "the writer made progress");
+            assert!(seen >= (SUBMISSIONS - 1) * WRITES_PER_BATCH);
         });
     }
 
