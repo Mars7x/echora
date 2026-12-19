@@ -1755,7 +1755,9 @@ mod tests {
                 .clear_depth_stencil(key, layer, None, Some(depth), Some(0))
                 .unwrap();
         }
-        let code = spirv(
+        let values = sample_array(
+            &mut renderer,
+            TextureSource::Target(key),
             "enable wgpu_binding_array;
              @group(0) @binding(0) var<storage, read_write> output: array<u32>;
              @group(1) @binding(4) var textures: binding_array<texture_depth_2d_array, 8>;
@@ -1763,8 +1765,12 @@ mod tests {
                  output[0] = bitcast<u32>(textureLoad(textures[1], vec2<i32>(1, 1), 0, 0));
                  output[1] = bitcast<u32>(textureLoad(textures[1], vec2<i32>(1, 1), 1, 0));
              }",
-            naga::ShaderStage::Compute,
         );
+        assert_eq!(values[..2], [0.25, 0.75]);
+    }
+
+    fn sample_array(renderer: &mut Renderer, source: TextureSource, shader: &str) -> [f32; 4] {
+        let code = spirv(shader, naga::ShaderStage::Compute);
         let mut stage = translated(
             Stage::Compute,
             code,
@@ -1794,18 +1800,97 @@ mod tests {
             pool: vec![crate::pool::PoolEntry {
                 texture: 1,
                 sampler: 1,
-                source: TextureSource::Target(key),
+                source,
                 sampler_state: Sampler::default(),
             }]
             .into(),
         };
         let results = renderer.dispatch(&dispatch).unwrap();
         renderer.destroy_program(program).unwrap();
-        let expected: Vec<_> = [0.25_f32, 0.75]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        assert_eq!(results[&0][..8], expected);
+        std::array::from_fn(|i| {
+            f32::from_le_bytes(results[&0][4 * i..4 * i + 4].try_into().unwrap())
+        })
+    }
+
+    #[test]
+    fn compressed_astc_uploads_sample_partial_blocks_layers_and_mips() {
+        use crate::draw::{ImageShape, UploadRegion};
+
+        let Ok(gpu) = Gpu::new() else {
+            return;
+        };
+        if gpu.texture_pool_layout.is_none() || gpu.shader_objects().is_err() {
+            return;
+        }
+        let mut renderer = Renderer::new(gpu).unwrap();
+        let shape = ImageShape::D2 { layers: 2 };
+        for (key, format, mid) in [
+            (1, vk::Format::ASTC_5X5_UNORM_BLOCK, 128.0 / 255.0),
+            (2, vk::Format::ASTC_5X5_SRGB_BLOCK, 0.21586),
+        ] {
+            if !renderer.supports_astc_upload(format, shape, 9, 8, 2) {
+                continue;
+            }
+            // Each void-extent block encodes one solid color. The second row
+            // and column both end in a partial block. The mip fits in one.
+            let mut bytes = Vec::new();
+            let mut regions = Vec::new();
+            for level in 0..2 {
+                let width = 9 >> level;
+                let height = 8 >> level;
+                for layer in 0..2 {
+                    regions.push(UploadRegion {
+                        level,
+                        layer,
+                        width,
+                        height,
+                        depth: 1,
+                        offset: bytes.len() as u64,
+                    });
+                    for block in 0..width.div_ceil(5) * height.div_ceil(5) {
+                        let red = match (level, layer, block) {
+                            (0, 0, 3) | (1, 1, 0) => 128,
+                            (0, 1, 3) => 255,
+                            _ => 0,
+                        };
+                        let mut data = [0xff; 16];
+                        data[..2].copy_from_slice(&[0xfc, 0xfd]);
+                        data[8..10].fill(red);
+                        bytes.extend_from_slice(&data);
+                    }
+                }
+            }
+            let source = TextureSource::Upload {
+                key,
+                generation: 1,
+                width: 9,
+                height: 8,
+                shape,
+                format,
+                texels: std::sync::Arc::new(bytes),
+                levels: regions.into(),
+            };
+            let actual = sample_array(
+                &mut renderer,
+                source,
+                "enable wgpu_binding_array;
+                 @group(0) @binding(0) var<storage, read_write> output: array<f32>;
+                 @group(1) @binding(4) var textures: binding_array<texture_2d_array<f32>, 8>;
+                 @compute @workgroup_size(1) fn main() {
+                    output[0] = textureLoad(textures[1], vec2<i32>(0, 0), 0, 0).r;
+                    output[1] = textureLoad(textures[1], vec2<i32>(8, 7), 0, 0).r;
+                    output[2] = textureLoad(textures[1], vec2<i32>(8, 7), 1, 0).r;
+                    output[3] = textureLoad(textures[1], vec2<i32>(3, 3), 1, 1).r;
+                 }",
+            );
+            eprintln!("sampled {format:?} values {actual:?}");
+            for (value, expected) in actual.into_iter().zip([0.0, mid, 1.0, mid]) {
+                assert!(
+                    (value - expected).abs() < 0.004,
+                    "{format:?} samples {actual:?}"
+                );
+            }
+        }
     }
 
     #[test]

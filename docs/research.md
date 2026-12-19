@@ -169,6 +169,45 @@ Extrapolated, a full build is about 4.5 CPU-hours of region compilation;
 at six parallel jobs it needs roughly 7 GB of memory. Generated output
 belongs on disk: `/tmp` is a RAM-backed tmpfs on the development machine.
 
+## ASTC upload time on Radeon
+
+On Linux, `echora run` requests [RADV ASTC emulation](https://docs.mesa3d.org/drivers/radv.html)
+through `vk_require_astc` unless the parent process chose a value. It sets
+the option on the game process only. The existing Vulkan feature and image
+format checks still apply, including limits on array layers, mip counts
+and mutable linear/sRGB views. The driver version check stays in place.
+A driver that cannot accept a particular image still gets decoded RGBA.
+
+Two paired saved-game runs used a Ryzen 7 5800X3D and Radeon RX 9070 XT
+with Mesa 26.2.7, a fixed experimental translation, the same starting
+save and scripted inputs, audio on, 2560×1440 headless and no frame cap.
+Pair A recorded a thumbnail at each present from 3,800. Pair B reversed
+the order and ran without thumbnails. Upload times cover the entire run
+to 4,655 and include other formats. Each run with emulation uploaded
+645 compressed images (496,579,456 bytes).
+
+| Pair | ASTC decode | Upload time | Interval ending at 3,941 | FPS from 3,800 to 4,600 | FPS from 4,200 to 4,600 |
+|---|---|---:|---:|---:|---:|
+| A | CPU | 21.44 s | 3,423 ms | 9.46 | 9.48 |
+| A | Driver | 0.76 s | 514 ms | 9.75 | 9.50 |
+| B | CPU | 21.37 s | 3,414 ms | 8.87 | 8.80 |
+| B | Driver | 0.83 s | 444 ms | 9.28 | 8.92 |
+
+Most of the benefit occurs while loading. Both thumbnail streams contained
+855 frames with no blanks or consecutive duplicates. Their largest image
+change occurred at 3,941. Draw counts and the timing of earlier transitions
+varied, so the small differences in steady play need more samples.
+
+In the opening sequence the largest interval near present 10,225 fell
+from 10.19 s to 1.56 and 1.62 s in two runs with emulation. From 10,500 to
+10,700 the CPU run averaged 22.19 FPS and the driver runs 22.60 and 21.74.
+Identical settings did not produce identical frames at 10,400, 10,546
+or 10,690. To test sampling independently of game timing, run the
+`compressed_astc_uploads_sample_partial_blocks_layers_and_mips` GPU test
+with `vk_require_astc=true` and `--nocapture`. It prints sampled values for
+each supported format. The local Mesa build printed a Vulkan conformance
+warning with emulation both on and off.
+
 ## Mesh and task shaders
 
 Historical: this is the C++ shader recompiler Echora used before its own
