@@ -214,6 +214,7 @@ impl Queue {
         self.rate / 100 / self.channels * self.channels
     }
 
+    #[cfg(target_os = "linux")]
     fn clear(&mut self) {
         self.samples.clear();
         self.low = usize::MAX;
