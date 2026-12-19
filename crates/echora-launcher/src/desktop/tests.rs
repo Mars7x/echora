@@ -130,7 +130,7 @@ fn game_and_play_are_centred_at_both_widths(cx: &mut TestAppContext) {
         assert!(!has(window, Role::Group, "Last save"));
     }
     window.simulate_keystrokes("ctrl-,");
-    for id in ["game", "display", "controls", "launcher"] {
+    for id in ["game", "display", "controls"] {
         let tab = window.debug_bounds(id).expect("tab");
         assert!(tab.left() >= px(0.) && tab.right() <= px(360.));
         assert!(tab.top() > px(340.));
@@ -242,7 +242,6 @@ fn all_launcher_icons_ship() {
         "video-display",
         "open-menu",
         "input-keyboard",
-        "preferences-desktop",
         "external-link",
     ] {
         assert!(assets::Assets.load(name).unwrap().is_some(), "{name}");
@@ -257,4 +256,23 @@ fn controls_come_from_skaera() {
         .status()
         .expect("run style check");
     assert!(status.success());
+}
+
+#[skaera::test]
+fn an_automatic_build_only_shows_progress(cx: &mut TestAppContext) {
+    let (launcher, window) = open(cx, 840., true);
+    window.update(|_, cx| {
+        launcher.update(cx, |app, cx| {
+            app.startup.automatic = true;
+            app.preparing = Some(Arc::new(prepare::Preparation::default()));
+            app.refocus = true;
+            cx.notify();
+        })
+    });
+    window.run_until_parked();
+    assert!(window.debug_bounds("play").is_none());
+    assert!(window.debug_bounds("main-menu").is_none());
+    assert!(window.debug_bounds("title").is_some());
+    window.simulate_keystrokes("ctrl-,");
+    assert!(!has(window, Role::Dialog, "Settings"));
 }

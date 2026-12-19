@@ -61,7 +61,7 @@ impl Launcher {
         } else {
             let open = Button::new("choose")
                 .label("Open file…")
-                .on_click(cx.listener(|this, _, _, cx| this.pick(false, cx)));
+                .on_click(cx.listener(|this, _, _, cx| this.choose_source(false, cx)));
             StatusPage::new("empty", "Choose a game")
                 .compact(true)
                 .narrow(layout.collapsed())
@@ -71,7 +71,7 @@ impl Launcher {
                 .child(
                     Button::new("choose-folder")
                         .label("Open folder…")
-                        .on_click(cx.listener(|this, _, _, cx| this.pick(true, cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_source(true, cx))),
                 )
                 .into_any_element()
         };
@@ -136,8 +136,6 @@ impl Launcher {
             );
         let actions = if let Some(preparation) = &self.preparing {
             progress(preparation.step().status(), style).into_any_element()
-        } else if self.running {
-            detail("Game running", style).into_any_element()
         } else {
             let play = Button::new("play")
                 .label("Play")

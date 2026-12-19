@@ -36,18 +36,15 @@ fn shortcuts() -> [ShortcutsSection; 2] {
 }
 
 impl Launcher {
-    pub(super) fn pick(&mut self, directory: bool, cx: &mut Context<Self>) {
-        if !self.busy() && self.sheet.is_none() {
-            self.choose_source(directory, cx);
-        }
-    }
-
     pub(super) fn request_dialog(
         &mut self,
         sheet: Sheet,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.progress_only() {
+            return;
+        }
         if self.sheet == Some(sheet) {
             self.dismiss(window, cx);
         } else if self.sheet.is_none() {
@@ -81,7 +78,7 @@ impl Launcher {
         let open = |directory| {
             let target = target.clone();
             move |_: &mut Window, cx: &mut App| {
-                let _ = target.update(cx, |this, cx| this.pick(directory, cx));
+                let _ = target.update(cx, |this, cx| this.choose_source(directory, cx));
             }
         };
         let mut menu = Menu::new();

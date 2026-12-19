@@ -218,7 +218,6 @@ impl Launcher {
                 SettingsTab::Game => ("game", "input-gaming"),
                 SettingsTab::Display => ("display", "video-display"),
                 SettingsTab::Controls => ("controls", "input-keyboard"),
-                SettingsTab::Launcher => ("launcher", "preferences-desktop"),
             };
             PageTab::new(id, tab.label(), symbol)
         });
@@ -239,14 +238,6 @@ impl Launcher {
                             this.change(cx, |s| s.input.vibration = on)
                         }));
                 page.group(PreferencesGroup::new().row(vibration))
-            }
-            SettingsTab::Launcher => {
-                let skip = SwitchRow::new("skip", "Skip launcher", self.settings.launcher.skip)
-                    .subtitle("Start the game directly. Choose Open launcher from Echora’s app menu to come back.")
-                    .on_toggle(cx.listener(|this, &on, _, cx| {
-                        this.change(cx, |s| s.launcher.skip = on)
-                    }));
-                page.group(PreferencesGroup::new().row(skip))
             }
         };
         let content = ScrolledWindow::new("settings-scroll", scroll, &self.view.settings_bar)

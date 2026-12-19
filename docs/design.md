@@ -5,7 +5,19 @@ Skaera targets Wayland. Other platforms keep the GPUI frontend. Both
 frontends use one implementation of installation, settings storage,
 controller input and process management in `echora-launcher`.
 
-## Home
+## Startup
+
+Once installed and prepared, the game opens directly. This also applies
+to old configurations that set `launcher.skip = false`. The normal path
+never creates a setup window or connects to the desktop. When a build
+is needed, show its progress and start the game as soon as it finishes.
+Close setup before waiting for the game to exit. A failed direct launch
+returns to setup with a reason, without retrying in a loop.
+
+The existing **Open launcher** action runs `echora-launcher --show`.
+Use this for an explicit visit to setup, including switching games.
+
+## Setup
 
 **Centred design, chosen from mockups.** Put the selected game's artwork,
 title and Play button in one centred column. Use the compact version on
@@ -42,6 +54,3 @@ from the desktop. The settings switcher moves to the bottom on small screens.
 `cargo test -p echora-launcher` exercises the Linux view with synthetic
 metadata. It also runs `scripts/check-nothing-custom.sh` on the Skaera
 frontend. Check the real window at desktop and phone widths after changes.
-
-The existing desktop action **Open launcher** passes `--show` to bypass
-Skip launcher.

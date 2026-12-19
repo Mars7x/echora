@@ -379,13 +379,11 @@ impl Default for CpuSettings {
     }
 }
 
-/// Launcher behaviour. These never affect a running game, so they have no
-/// [`SettingKey`].
+/// Retained to round-trip settings from earlier versions of the launcher.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LauncherSettings {
-    /// Start the last chosen game straight away instead of showing the
-    /// launcher window.
+    /// Ignored. A prepared game starts directly unless `--show` is set.
     pub skip: bool,
 }
 
@@ -709,7 +707,7 @@ pub fn default_path() -> Option<std::path::PathBuf> {
 /// The local account the runtime exposes to a game.
 pub const LOCAL_USER_ID: [u8; 16] = *b"echora-runtime\0\x01";
 
-/// The save root used by the game runner and the launcher preview.
+/// The save root used by the game runner.
 pub fn save_dir() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
     let env = |key| std::env::var_os(key).map(PathBuf::from);

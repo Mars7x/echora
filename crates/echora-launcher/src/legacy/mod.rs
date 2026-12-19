@@ -76,7 +76,7 @@ impl View {
     }
 }
 
-pub(super) fn run() -> ExitCode {
+pub(super) fn run(startup: Startup) -> ExitCode {
     let buttons = ButtonLayout::from_desktop();
     let motion = ui::motion_enabled();
     Application::new()
@@ -119,7 +119,8 @@ pub(super) fn run() -> ExitCode {
             let font = ui::load_font(cx);
             let opened = cx.open_window(options, |window, cx| {
                 cx.new(|cx| {
-                    let launcher = Launcher::new(View::new(buttons, motion, font), window, cx);
+                    let launcher =
+                        Launcher::new(View::new(buttons, motion, font), startup, window, cx);
                     cx.observe_window_activation(window, |this, window, cx| {
                         if window.is_window_active() {
                             this.view.dragging = false;
@@ -218,6 +219,9 @@ impl Launcher {
     }
 
     fn open_sheet(&mut self, sheet: Sheet, window: &mut Window, cx: &mut Context<Self>) {
+        if self.progress_only() {
+            return;
+        }
         if self.sheet.is_none() {
             self.return_focus = window.focused(cx);
         }
@@ -604,6 +608,9 @@ impl Launcher {
 
     /// Settings and About stay out of the main action.
     fn render_dock(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.progress_only() {
+            return div().into_any_element();
+        }
         div()
             .flex()
             .items_center()
@@ -630,17 +637,10 @@ impl Launcher {
             let active = self.sheet.is_none();
             let play = self
                 .stop(
-                    ui::button(
-                        "play",
-                        if self.running { "Running" } else { "Play" },
-                        Kind::Primary,
-                        Size::Large,
-                    )
-                    .w(u(DOCK_BUTTON)),
+                    ui::button("play", "Play", Kind::Primary, Size::Large).w(u(DOCK_BUTTON)),
                     active,
                     cx,
                 )
-                .when(self.running, |el| el.opacity(0.6))
                 .on_press(cx.listener(|this, _, window, cx| this.play(&Play, window, cx)));
             div().flex().gap(u(space::S)).child(play).into_any_element()
         };
@@ -986,26 +986,6 @@ impl Launcher {
                         ui::titles("Vibration", None),
                         settings.input.vibration,
                         |s| s.input.vibration = !s.input.vibration,
-                        cx,
-                    )],
-                )
-                .into_any_element(),
-            ],
-            SettingsTab::Launcher => vec![
-                ui::group(
-                    None,
-                    vec![switch(
-                        "skip",
-                        ui::titles(
-                            "Skip launcher",
-                            Some(
-                                "Start the game directly. Choose Open launcher from \
-                                     Echora's app menu to come back."
-                                    .into(),
-                            ),
-                        ),
-                        settings.launcher.skip,
-                        |s| s.launcher.skip = !s.launcher.skip,
                         cx,
                     )],
                 )
