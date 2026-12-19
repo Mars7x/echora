@@ -230,12 +230,12 @@ Speed work continues after that.
 
 ### Requirements
 
-- Linux with PipeWire for host audio
+- Linux with PipeWire for host audio and a Wayland session for the launcher
 - Your own dump of the game (update 1.1.1), as a NUP file or a folder
 - A Vulkan GPU, about 16 GB of RAM and about 30 GB of free disk space
 - On AMD GPUs, the Mesa RADV driver 26.1.4 or newer (older versions hang the
   GPU in 3D scenes, so Echora refuses to start on them)
-- Rust 1.88 or newer (CI builds with 1.99.1), `git`, C and C++ compilers, NASM,
+- Rust 1.98 or newer for the full workspace (CI builds with 1.99.1), `git`, C and C++ compilers, NASM,
   `pkg-config` and these system libraries:
 
 ```sh
@@ -259,12 +259,15 @@ target/release/echora-launcher
 
 Choose your game and press Play. The first start translates and builds the
 whole game, which takes about an hour. After that it starts straight away.
+Open the main menu for Settings and Keyboard shortcuts. If you turn on
+Skip launcher, `echora-launcher --show` opens the window again.
 See [Status](#status) for how far a run gets.
 
 ## Documentation
 
 - [Architecture](docs/architecture.md): the crates and how they fit together
 - [Development](docs/development.md): command-line tools and test runs
+- [Launcher design](docs/design.md): Skaera, navigation and layout
 - [Content input](docs/content.md): NUP files and dumps
 - [Roadmap](docs/roadmap.md): milestones and next steps
 - [Research notes](docs/research.md): prior work Echora builds on

@@ -32,6 +32,7 @@ these separately; preserve their notices when redistributing builds.
 | `serde` | 1.0.229 | MIT OR Apache-2.0 |
 | `serde_json` | 1.0.154 | MIT OR Apache-2.0 |
 | `sha2` | 0.10.9 | MIT OR Apache-2.0 |
+| [`skaera`](https://github.com/Mars7x/skaera/blob/08c5b0c64c3e422d4fbed48b7b63aed3348107a7/docs/licensing.md) (Linux launcher) | 0.1.0, `08c5b0c6` | MIT OR Apache-2.0, GPUI-derived code Apache-2.0 |
 | `thiserror` | 2.0.21 | MIT OR Apache-2.0 |
 | `toml` | 1.2.0 | MIT OR Apache-2.0 |
 | `tracing` | 0.1.44 | MIT |
@@ -77,12 +78,19 @@ time; they are not stored in the repository.
 |---|---|---|
 | `av1-1-b8-01-size-*.ivf`, `av1-1-b8-04-cdfupdate.ivf`, `av1-1-b8-05-mv.ivf`, `av1-1-b8-06-mfmv.ivf`, `av1-1-b8-22-svc-L1T2.ivf`, `av1-1-b8-23-film_grain-50.ivf`, `av1-1-b10-23-film_grain-50.ivf`, `av1-1-b8-24-monochrome.ivf`, `av1-1-b10-24-monochrome.ivf` | libaom test vectors | BSD-2-Clause, AOM Patent License 1.0 |
 
-## Bundled fonts
+## Launcher assets and checks
+
+The Linux launcher uses Skaera's Inter Variable (SIL Open Font License
+1.1) and shared icons, including Lucide icons (ISC). Their notices ship
+under `crates/skaera-widgets/assets` in the pinned Skaera source.
+`scripts/check-nothing-custom.sh` adapts Skiff's widget check and carries
+its MIT notice.
 
 `crates/echora-launcher/assets/fonts` holds Inter 4.1 (Regular, SemiBold,
 Bold) by The Inter Project Authors and Cinzel (Regular, Bold) by The Cinzel
 Project Authors, both under the SIL Open Font License 1.1 (`Inter-OFL.txt`
-and `Cinzel-OFL.txt` alongside). They are embedded in the launcher binary.
+and `Cinzel-OFL.txt` alongside). The GPUI frontend embeds these fonts on
+platforms without Skaera.
 
 ## References
 
