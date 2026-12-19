@@ -109,8 +109,7 @@ fn main() -> Result<()> {
         ranges.len().is_multiple_of(2),
         "each range needs a first and last present"
     );
-    for pair in ranges.chunks_exact(2) {
-        let (first, last) = (pair[0], pair[1]);
+    for &[first, last] in ranges.as_chunks::<2>().0 {
         let stats = nvn.pacing(first, last)?;
         let [p50, p95, p99] = stats.percentiles_ms;
         println!(
