@@ -1,8 +1,10 @@
 //! Installation, preparation and launch. Both frontends share the same
 //! game, settings, controller and child process lifecycle.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,8 +13,7 @@ use echora_content::ContentSource;
 use echora_input::button;
 
 use crate::toolkit::{
-    self, Context, FocusHandle, Image, ImageFormat, PathPromptOptions, SharedString, Window,
-    actions,
+    Context, FocusHandle, Image, ImageFormat, PathPromptOptions, SharedString, Window, actions,
 };
 use crate::{install, prepare};
 
@@ -81,11 +82,10 @@ enum SettingsTab {
     Game,
     Display,
     Controls,
-    Launcher,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 4] = [Self::Game, Self::Display, Self::Controls, Self::Launcher];
+    const ALL: [Self; 3] = [Self::Game, Self::Display, Self::Controls];
 
     /// The tab `step` places after this one, wrapping around.
     fn step(self, step: isize) -> Self {
@@ -98,7 +98,6 @@ impl SettingsTab {
             Self::Display => "Display",
             Self::Controls => "Controls",
             Self::Game => "Game",
-            Self::Launcher => "Launcher",
         }
     }
 }
@@ -132,7 +131,7 @@ struct Launcher {
     /// The remembered game is still being read.
     loading: bool,
     settings_tab: SettingsTab,
-    running: bool,
+    startup: Startup,
     /// The game being installed and how far the copy has got.
     installing: Option<Arc<install::Progress>>,
     /// The game being prepared to run (translated and built), before its
@@ -141,38 +140,59 @@ struct Launcher {
     view: view::View,
 }
 
-pub fn run() -> ExitCode {
-    // `--show` opens the window even when the player chose to skip it.
-    let show = std::env::args().skip(1).any(|arg| arg == "--show");
-    if !show && let Some(code) = skip_to_game() {
-        return code;
-    }
-    view::run()
+/// The game process outlives the setup window. Keep its handle until the
+/// event loop has released the desktop and controller resources.
+#[derive(Default)]
+struct Startup {
+    automatic: bool,
+    problem: Option<String>,
+    child: Rc<RefCell<Option<Child>>>,
 }
 
-/// With "Skip launcher" on, starts the last game and waits for it. `None`
-/// means the window should open instead: also when the game fails, so the
-/// player isn't left with nothing on screen.
-fn skip_to_game() -> Option<ExitCode> {
-    let (settings_path, settings) = load_settings();
-    if !settings.launcher.skip {
-        return None;
+pub fn run() -> ExitCode {
+    let show = std::env::args_os().skip(1).any(|arg| arg == "--show");
+    let mut startup = Startup {
+        automatic: !show,
+        ..Startup::default()
+    };
+    // A prepared install never starts the GUI, even when an older settings
+    // file still has launcher.skip = false.
+    if !show
+        && let Some(game) = last_game()
+        && let Some(echora) = echora_binary()
+        && prepare::is_prepared(prepare::command(&echora, &game, true))
+    {
+        let mut command = game_command(&echora, &game, echora_config::default_path().as_deref());
+        let problem = match command.status() {
+            Ok(status) => stop_message(status.code()).map(str::to_owned),
+            Err(error) => Some(format!("Couldn't start the game: {error}")),
+        };
+        let Some(problem) = problem else {
+            return ExitCode::SUCCESS;
+        };
+        // Leave a way to repair a broken install without trying it again.
+        eprintln!("echora-launcher: {problem}");
+        startup.problem = Some(problem);
+        startup.automatic = false;
     }
-    let game = last_game()?;
-    // A game that still needs building opens the launcher, which shows it.
-    if !prepare::is_prepared(prepare::command(&echora_binary()?, &game, true)) {
-        return None;
-    }
-    let mut command = game_command(&game, settings_path.as_deref())?;
-    match command.status() {
-        Ok(status) if status.success() => Some(ExitCode::SUCCESS),
+
+    let child = startup.child.clone();
+    let result = view::run(startup);
+    let Some(mut child) = child.take() else {
+        return result;
+    };
+    match child.wait() {
         Ok(status) => {
-            eprintln!("echora-launcher: the game stopped ({status}); opening the launcher");
-            None
+            if let Some(problem) = stop_message(status.code()) {
+                eprintln!("echora-launcher: {problem}");
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(error) => {
-            eprintln!("echora-launcher: couldn't start the game: {error}");
-            None
+            eprintln!("echora-launcher: couldn't wait for the game: {error}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -198,6 +218,19 @@ fn last_game() -> Option<PathBuf> {
         .and_then(|file| std::fs::read_to_string(file).ok())
         .map(|text| PathBuf::from(text.trim()))
         .filter(|path| path.exists())
+        .or_else(|| installed_game(&install::data_dir()?.join("game")))
+}
+
+/// A fresh configuration can still find a single installed copy. When both
+/// formats exist and no selection was saved, let the player choose.
+fn installed_game(directory: &Path) -> Option<PathBuf> {
+    let file = directory.join("game.nup");
+    let dump = directory.join("dump");
+    match (file.is_file(), dump.is_dir()) {
+        (true, false) => Some(file),
+        (false, true) => Some(dump),
+        _ => None,
+    }
 }
 
 /// The `echora` binary next to the launcher.
@@ -212,13 +245,13 @@ fn echora_binary() -> Option<PathBuf> {
 /// no instruction budget: `run` stops test runs after a billion guest
 /// instructions by default (a few seconds), but a player's game runs until
 /// they close it.
-fn game_command(game: &Path, settings: Option<&Path>) -> Option<Command> {
-    let mut command = Command::new(echora_binary()?);
+fn game_command(echora: &Path, game: &Path, settings: Option<&Path>) -> Command {
+    let mut command = Command::new(echora);
     command.args(run_arguments(game));
     game_environment(&mut command, settings, |name| {
         std::env::var_os(name).is_some()
     });
-    Some(command)
+    command
 }
 
 /// `run GAME --budget MAX`: the largest budget never runs out.
@@ -246,6 +279,17 @@ fn game_environment(command: &mut Command, settings: Option<&Path>, is_set: impl
 }
 
 impl Launcher {
+    fn busy(&self) -> bool {
+        self.loading
+            || self.installing.is_some()
+            || self.preparing.is_some()
+            || self.startup.child.borrow().is_some()
+    }
+
+    fn progress_only(&self) -> bool {
+        self.startup.automatic && self.busy()
+    }
+
     fn empty(
         view: view::View,
         settings_path: Option<PathBuf>,
@@ -265,15 +309,24 @@ impl Launcher {
             sheet_focus: cx.focus_handle(),
             loading: false,
             settings_tab: SettingsTab::Game,
-            running: false,
+            startup: Startup::default(),
             installing: None,
             preparing: None,
         }
     }
 
-    fn new(view: view::View, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        view: view::View,
+        startup: Startup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (settings_path, settings) = load_settings();
         let mut launcher = Self::empty(view, settings_path, settings, cx);
+        launcher.startup = startup;
+        if let Some(problem) = launcher.startup.problem.take() {
+            launcher.notify(problem, cx);
+        }
         // Read the remembered game off the UI thread so the window opens at
         // once; the title fills in when the game has been read.
         if let Some(last) = last_game() {
@@ -286,7 +339,7 @@ impl Launcher {
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.loading = false;
                     match game {
-                        Ok(game) => this.game = Some(game),
+                        Ok(game) => this.select_game(game, false, cx),
                         Err(message) => this.notify(message, cx),
                     }
                     if this.sheet.is_none() {
@@ -301,8 +354,8 @@ impl Launcher {
         launcher
     }
 
-    fn select_game(&mut self, game: Game, cx: &mut Context<Self>) {
-        if let Some(file) = last_game_file() {
+    fn select_game(&mut self, game: Game, remember: bool, cx: &mut Context<Self>) {
+        if remember && let Some(file) = last_game_file() {
             let _ = file
                 .parent()
                 .map(std::fs::create_dir_all)
@@ -310,6 +363,9 @@ impl Launcher {
                 .and_then(|_| std::fs::write(&file, game.path.display().to_string()));
         }
         self.game = Some(game);
+        if self.startup.automatic && self.sheet.is_none() {
+            self.play_selected(cx);
+        }
         self.refocus = self.sheet.is_none();
         cx.notify();
     }
@@ -320,6 +376,9 @@ impl Launcher {
     }
 
     fn choose_source(&mut self, directory: bool, cx: &mut Context<Self>) {
+        if self.busy() || self.sheet.is_some() {
+            return;
+        }
         // The Linux portal can select files or folders in one request.
         // Use distinct requests so a NUP remains selectable.
         let paths = cx.prompt_for_paths(PathPromptOptions {
@@ -350,7 +409,7 @@ impl Launcher {
     /// Copies the chosen NUP or dump into Echora's data folder on another
     /// thread, then switches to the installed copy.
     fn install_game(&mut self, source: PathBuf, cx: &mut Context<Self>) {
-        if self.loading || self.running || self.installing.is_some() || self.preparing.is_some() {
+        if self.busy() {
             return;
         }
         let Some(games) = install::data_dir().map(|dir| dir.join("game")) else {
@@ -377,7 +436,7 @@ impl Launcher {
                 this.installing = None;
                 this.refocus = this.sheet.is_none();
                 match result {
-                    Ok(game) => this.select_game(game, cx),
+                    Ok(game) => this.select_game(game, true, cx),
                     Err(message) => this.notify(message, cx),
                 }
                 cx.notify();
@@ -411,12 +470,11 @@ impl Launcher {
     }
 
     fn play(&mut self, _: &Play, _: &mut Window, cx: &mut Context<Self>) {
-        if self.running
-            || self.sheet.is_some()
-            || self.preparing.is_some()
-            || self.installing.is_some()
-            || self.game.is_none()
-        {
+        self.play_selected(cx);
+    }
+
+    fn play_selected(&mut self, cx: &mut Context<Self>) {
+        if self.busy() || self.sheet.is_some() || self.game.is_none() {
             return;
         }
         let Some(echora) = echora_binary() else {
@@ -479,10 +537,11 @@ impl Launcher {
         let Some(game) = &self.game else {
             return;
         };
-        let Some(mut command) = game_command(&game.path, self.settings_path.as_deref()) else {
+        let Some(echora) = echora_binary() else {
             self.notify("The echora command wasn't found next to the launcher", cx);
             return;
         };
+        let mut command = game_command(&echora, &game.path, self.settings_path.as_deref());
         let child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -490,20 +549,8 @@ impl Launcher {
                 return;
             }
         };
-        self.running = true;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let code = wait_for(child, cx).await;
-            let _ = this.update(cx, |this, cx| {
-                this.running = false;
-                this.refocus = this.sheet.is_none();
-                if let Some(message) = stop_message(code) {
-                    this.notify(message, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.startup.child.replace(Some(child));
+        cx.quit();
     }
 
     fn change(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Settings)) {
@@ -517,23 +564,6 @@ impl Launcher {
             None => self.notify("No configuration folder, so settings aren't saved", cx),
         }
         cx.notify();
-    }
-}
-
-/// Polls the game process without blocking the window.
-/// The game's exit code once it has ended: `Some(0)` for a clean exit, none
-/// when it was killed or could not be waited for.
-async fn wait_for(mut child: Child, cx: &mut toolkit::AsyncApp) -> Option<i32> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.code(),
-            Ok(None) => {
-                cx.background_executor()
-                    .timer(Duration::from_millis(500))
-                    .await
-            }
-            Err(_) => return None,
-        }
     }
 }
 
@@ -590,12 +620,11 @@ fn watch_controllers(window: &mut Window, cx: &mut Context<Launcher>) {
         loop {
             cx.background_executor().timer(PAD_POLL).await;
             let Ok(listening) = this.update_in(cx, |this, window, _| {
-                !this.running && window.is_window_active()
+                !this.progress_only() && window.is_window_active()
             }) else {
                 break;
             };
-            // Only presses count, so a button still held from the game
-            // does nothing when the launcher comes back.
+            // Ignore buttons held while another window had focus.
             let buttons = pads.state().buttons;
             let pressed = if listening { buttons & !held } else { 0 };
             held = buttons;
@@ -737,6 +766,21 @@ mod tests {
     use super::{
         Game, game_environment, run_arguments, split_title, stop_message, supported_build,
     };
+
+    #[test]
+    fn finds_only_an_unambiguous_installation() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        assert_eq!(super::installed_game(dir), None);
+        let dump = dir.join("dump");
+        std::fs::create_dir(&dump).unwrap();
+        assert_eq!(super::installed_game(dir), Some(dump.clone()));
+        let file = dir.join("game.nup");
+        std::fs::write(&file, []).unwrap();
+        assert_eq!(super::installed_game(dir), None);
+        std::fs::remove_dir(dump).unwrap();
+        assert_eq!(super::installed_game(dir), Some(file));
+    }
 
     #[test]
     fn a_refused_driver_gets_its_own_message() {

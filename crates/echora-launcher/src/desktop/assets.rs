@@ -10,7 +10,6 @@ impl AssetSource for Assets {
         let data: &'static [u8] = match path {
             "video-display" => include_bytes!("../../assets/video-display.svg"),
             "input-keyboard" => include_bytes!("../../assets/input-keyboard.svg"),
-            "preferences-desktop" => include_bytes!("../../assets/preferences-desktop.svg"),
             _ => return widgets::icons::Assets.load(path),
         };
         Ok(Some(Cow::Borrowed(data)))

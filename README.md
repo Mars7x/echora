@@ -257,10 +257,13 @@ cargo build --release
 target/release/echora-launcher
 ```
 
-Choose your game and press Play. The first start translates and builds the
-whole game, which takes about an hour. After that it starts straight away.
-Open the main menu for Settings and Keyboard shortcuts. If you turn on
-Skip launcher, `echora-launcher --show` opens the window again.
+Choose your game to install it. Echora translates and builds the whole
+game on first use, which takes about an hour. It then opens the game.
+Later starts go straight to the game. If an update requires another
+build, progress appears automatically.
+
+Use `echora-launcher --show` to open setup, change games or adjust
+settings before you play. Select Play to close setup and start the game.
 See [Status](#status) for how far a run gets.
 
 ## Documentation

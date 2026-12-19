@@ -68,7 +68,7 @@ fn bind_keys(cx: &mut App) {
     ]);
 }
 
-pub(super) fn run() -> ExitCode {
+pub(super) fn run(startup: Startup) -> ExitCode {
     let desktop = widgets::Desktop::request();
     let status = std::rc::Rc::new(std::cell::Cell::new(ExitCode::SUCCESS));
     let window_status = status.clone();
@@ -99,7 +99,7 @@ pub(super) fn run() -> ExitCode {
                         Style::follow_window(window, cx);
                     })
                     .detach();
-                    let launcher = Launcher::new(View::new(cx), window, cx);
+                    let launcher = Launcher::new(View::new(cx), startup, window, cx);
                     window.focus(&launcher.default_focus(cx));
                     launcher
                 })
@@ -168,10 +168,6 @@ impl Launcher {
         self.view.chooser = None;
     }
 
-    fn busy(&self) -> bool {
-        self.running || self.loading || self.installing.is_some() || self.preparing.is_some()
-    }
-
     pub(super) fn default_focus(&self, cx: &App) -> FocusHandle {
         if self.busy() || self.sheet.is_some() {
             return self.focus.clone();
@@ -221,8 +217,12 @@ impl Render for Launcher {
         let header = HeaderBar::new("main-header")
             .px(px(space::M))
             .gap(px(space::S))
-            .title(widgets::navigation::page_title("page-title", "Echora", &style).flex_1())
-            .end(self.main_menu(cx));
+            .title(widgets::navigation::page_title("page-title", "Echora", &style).flex_1());
+        let header = if self.progress_only() {
+            header
+        } else {
+            header.end(self.main_menu(cx))
+        };
         // A scrolling child has no percentage height to centre itself in.
         // Give it at least the viewport between the header and the bottom
         // edge, while letting a tall column scroll at its natural height.
@@ -250,8 +250,8 @@ impl Render for Launcher {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
-            .on_action(cx.listener(|this, _: &ChooseGame, _, cx| this.pick(false, cx)))
-            .on_action(cx.listener(|this, _: &ChooseFolder, _, cx| this.pick(true, cx)))
+            .on_action(cx.listener(|this, _: &ChooseGame, _, cx| this.choose_source(false, cx)))
+            .on_action(cx.listener(|this, _: &ChooseFolder, _, cx| this.choose_source(true, cx)))
             .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
                 this.request_dialog(Sheet::Settings, window, cx)
             }))
