@@ -39,8 +39,8 @@ synthetic fixtures and runs without the game files.
   The cause of the surface difference is still open. The simulation follows
   the player rather than the camera. The water's linear-depth input
   converts depth with a near plane of 1 and a far plane of 25,000, which
-  puts the traced water pixel 2.08 units from the camera. Its single normal
-  map is ASTC decoded on the CPU, and the water animates between frames.
+  puts the traced water pixel 2.08 units from the camera. In this test the CPU
+  decoded its single ASTC normal map, and the water animated between frames.
   Between presents 10,350 and 10,699, matched to console footage
   262.8–274.5 s, Echora's upper frame matched the console within about
   2 levels. The middle of the frame was 3–7 levels darker with a slope

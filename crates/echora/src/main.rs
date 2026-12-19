@@ -190,6 +190,24 @@ fn main() -> ExitCode {
     }
 }
 
+/// Set defaults on the child only, before the Vulkan loader reads its
+/// options. Respect a caller's explicit choice, including an empty value.
+fn graphics_defaults(command: &mut std::process::Command, inherited: impl Fn(&str) -> bool) {
+    for (key, value) in [
+        ("ECHORA_GPU", "1"),
+        // Ask the translator to expand tensor matrix multiplies.
+        ("EDEN_NX2_TENSOR", "1"),
+        // Mesa can decode ASTC during upload. The renderer still checks
+        // device features and image support before sending packed blocks.
+        #[cfg(target_os = "linux")]
+        ("vk_require_astc", "true"),
+    ] {
+        if !inherited(key) {
+            command.env(key, value);
+        }
+    }
+}
+
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Inspect { input, json } => {
@@ -429,17 +447,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .arg(&report)
                 .env("ECHORA_ROMFS", romfs_path)
                 .env("ECHORA_SETTINGS", host_paths::settings_file()?);
-            // Draws run on the host GPU (Vulkan) unless the environment
-            // chooses otherwise; every configurable backend is a GPU one.
-            if std::env::var_os("ECHORA_GPU").is_none() {
-                command.env("ECHORA_GPU", "1");
-            }
-            // The shader translator rejects tensor matrix multiplies unless
-            // asked to expand them; the game's movie and upscaling passes
-            // use them, so runs expand them unless the environment chooses.
-            if std::env::var_os("EDEN_NX2_TENSOR").is_none() {
-                command.env("EDEN_NX2_TENSOR", "1");
-            }
+            graphics_defaults(&mut command, |name| std::env::var_os(name).is_some());
             // Compiled shaders are kept beside the translation, for the
             // same program's next run.
             if std::env::var_os("ECHORA_SHADER_CACHE").is_none() {
@@ -1556,5 +1564,34 @@ fn print_inventory(inv: &ContentInventory) {
     }
     for n in &inv.notes {
         println!("note: {n}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::graphics_defaults;
+    use std::process::Command;
+
+    #[test]
+    fn runner_graphics_defaults_preserve_overrides() {
+        let mut defaults = Command::new("echora-run");
+        graphics_defaults(&mut defaults, |_| false);
+        let value = |key: &str| {
+            defaults
+                .get_envs()
+                .find(|(name, _)| name == &key)
+                .and_then(|(_, value)| value)
+                .and_then(|value| value.to_str())
+        };
+        assert_eq!(value("ECHORA_GPU"), Some("1"));
+        assert_eq!(value("EDEN_NX2_TENSOR"), Some("1"));
+        assert_eq!(
+            value("vk_require_astc"),
+            cfg!(target_os = "linux").then_some("true")
+        );
+
+        let mut explicit = Command::new("echora-run");
+        graphics_defaults(&mut explicit, |_| true);
+        assert_eq!(explicit.get_envs().count(), 0);
     }
 }
