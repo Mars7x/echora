@@ -7,6 +7,7 @@ mod home;
 mod preferences;
 
 use super::*;
+use echora_config::InternalResolutionSetting;
 use skaera::{
     App, Application, Bounds, Entity, FocusHandle, KeyBinding, KeyDownEvent, Keystroke, Pixels,
     ScrollHandle, WeakEntity, WindowBackgroundAppearance, WindowBounds, WindowDecorations,

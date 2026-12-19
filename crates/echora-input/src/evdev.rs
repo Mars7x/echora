@@ -358,6 +358,23 @@ pub fn rumble(device: u32, low: f32, high: f32) {
         .retain(|_, rumbler| rumbler.set(strong, weak));
 }
 
+/// Stop all sides of all active controllers. Guest device numbers include
+/// the pad identifier, so muting only the first two leaves other pads active.
+pub fn stop_rumble() {
+    if let Some(gamepads) = GAMEPADS.get() {
+        gamepads
+            .motors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        gamepads
+            .rumblers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, rumbler| rumbler.set(0, 0));
+    }
+}
+
 /// The gamepads, watched from the first call on.
 pub fn gamepads() -> &'static Gamepads {
     GAMEPADS.get_or_init(|| {

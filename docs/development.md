@@ -42,6 +42,14 @@ from `~/.config/echora/settings.toml` (`ECHORA_SETTINGS` overrides the
 path), `ECHORA_CACHE_DIR` moves the cache and `ECHORA_LOG=debug` adds
 logging.
 
+In a window, Esc or the controller's + and − together open
+[System Options](design.md#system-options-during-play). The presenter
+stops at a frame boundary and holds the machine's physical counter while
+the menu is open. One reduced copy of the scene supplies the backdrop.
+Subsequent menu updates use a separate Vulkan image. They do not advance
+the game's present count. A headless run retains its normal clock.
+Environment overrides for window mode and resolution still take priority.
+
 `cargo test --workspace` runs the tests, which need no game files
 ([testing](testing.md)). Tests that need the real game are ignored by
 default:

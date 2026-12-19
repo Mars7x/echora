@@ -2228,6 +2228,7 @@ version = "0.1.0"
 name = "echora-runtime"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "astc-decode",
  "crc32fast",
@@ -2252,6 +2253,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tiny-skia",
  "twox-hash",
  "unsafe-libopus",
  "winit",

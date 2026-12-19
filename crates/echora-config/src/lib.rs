@@ -1,5 +1,4 @@
-//! Echora's settings model, shared by the launcher and the runtime. Settings
-//! are changed in the launcher; there is no in-game settings interface.
+//! Echora's settings model, shared by setup and the in-game menu.
 //!
 //! Settings are stored as versioned TOML. What the user *requested* is kept
 //! separate from what is *effective* on the current host: unsupported choices
@@ -12,6 +11,8 @@ use std::path::Path;
 
 use echora_resolution::{AspectPolicy, Extent, InternalResolution, Ratio};
 use serde::{Deserialize, Serialize};
+
+pub mod choices;
 
 pub const SCHEMA_VERSION: u32 = 2;
 
@@ -423,21 +424,24 @@ impl SettingKey {
     pub fn apply_class(self) -> ApplyClass {
         use ApplyClass::*;
         match self {
-            Self::FrameLimit | Self::Volume | Self::Vibration => Immediate,
+            Self::FrameLimit
+            | Self::Volume
+            | Self::Vibration
+            | Self::OcarinaOfTimeSmaa
+            | Self::OcarinaOfTimeSharpening => Immediate,
             Self::WindowSize
             | Self::WindowMode
             | Self::Monitor
-            | Self::InternalResolution
             | Self::Aspect
             | Self::Vsync
             | Self::AudioDevice => ResourceRecreation,
             // Guest GPU objects live in the backend; rebuilding them under a
             // different device is not supported, so these wait for a restart.
             Self::Backend | Self::GraphicsDevice => GameRestart,
-            Self::Workers
-            | Self::OcarinaOfTimeDynamicResolution
-            | Self::OcarinaOfTimeSmaa
-            | Self::OcarinaOfTimeSharpening => GameRestart,
+            // Changing scale would invalidate guest targets already in use.
+            Self::Workers | Self::InternalResolution | Self::OcarinaOfTimeDynamicResolution => {
+                GameRestart
+            }
         }
     }
 }
@@ -865,7 +869,7 @@ mod tests {
         assert!(enabled.addons.ocarina_of_time.smaa);
         assert_eq!(
             defaults.changes(&enabled),
-            [(SettingKey::OcarinaOfTimeSmaa, ApplyClass::GameRestart)]
+            [(SettingKey::OcarinaOfTimeSmaa, ApplyClass::Immediate)]
         );
         assert_eq!(Settings::from_toml(&enabled.to_toml()).unwrap(), enabled);
     }
@@ -878,7 +882,7 @@ mod tests {
         assert!(!disabled.addons.ocarina_of_time.sharpening);
         assert_eq!(
             legacy.changes(&disabled),
-            [(SettingKey::OcarinaOfTimeSharpening, ApplyClass::GameRestart)]
+            [(SettingKey::OcarinaOfTimeSharpening, ApplyClass::Immediate)]
         );
         assert_eq!(Settings::from_toml(&disabled.to_toml()).unwrap(), disabled);
     }
@@ -941,10 +945,7 @@ mod tests {
         assert_eq!(
             changes,
             [
-                (
-                    SettingKey::InternalResolution,
-                    ApplyClass::ResourceRecreation
-                ),
+                (SettingKey::InternalResolution, ApplyClass::GameRestart),
                 (SettingKey::Backend, ApplyClass::GameRestart),
                 (SettingKey::Volume, ApplyClass::Immediate),
             ]

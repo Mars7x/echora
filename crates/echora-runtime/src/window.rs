@@ -14,7 +14,7 @@ use echora_gpu::present::WindowHandle;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
@@ -105,10 +105,21 @@ pub struct Shared {
     size: AtomicU64,
     /// Held buttons (see [`button`]).
     pub buttons: AtomicU64,
+    pub(crate) menu: crate::menu::Input,
+    change_mode: OnceLock<EventLoopProxy<WindowMode>>,
     failed: AtomicBool,
 }
 
 impl Shared {
+    /// Request a mode change on the thread that owns the window.
+    pub(crate) fn set_mode(&self, mode: WindowMode) {
+        if std::env::var_os("ECHORA_FULLSCREEN").is_none()
+            && let Some(proxy) = self.change_mode.get()
+        {
+            let _ = proxy.send_event(mode);
+        }
+    }
+
     /// The native window, once the window thread has created it (waits for
     /// up to five seconds).
     pub fn handle(&self) -> Option<WindowHandle> {
@@ -143,6 +154,8 @@ pub fn shared() -> Option<&'static Shared> {
                 u64::from(width) << 32 | u64::from(height)
             }),
             buttons: AtomicU64::new(0),
+            menu: crate::menu::Input::default(),
+            change_mode: OnceLock::new(),
             failed: AtomicBool::new(false),
         }));
         std::thread::Builder::new()
@@ -159,7 +172,7 @@ pub fn shared() -> Option<&'static Shared> {
 }
 
 fn run(shared: &'static Shared) -> Result<(), String> {
-    let mut builder = EventLoop::builder();
+    let mut builder = EventLoop::<WindowMode>::with_user_event();
     // The event loop runs on its own thread, which winit allows on Linux
     // and Windows.
     #[cfg(target_os = "linux")]
@@ -170,10 +183,12 @@ fn run(shared: &'static Shared) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     winit::platform::windows::EventLoopBuilderExtWindows::with_any_thread(&mut builder, true);
     let event_loop = builder.build().map_err(|error| error.to_string())?;
+    let _ = shared.change_mode.set(event_loop.create_proxy());
     let mut app = App {
         shared,
         window: None,
         alt_held: false,
+        control_held: false,
     };
     event_loop
         .run_app(&mut app)
@@ -184,6 +199,7 @@ struct App {
     shared: &'static Shared,
     window: Option<Window>,
     alt_held: bool,
+    control_held: bool,
 }
 
 /// The window's initial size: ECHORA_WINDOW_SIZE=WIDTHxHEIGHT, else the
@@ -254,36 +270,41 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+/// Exclusive fullscreen keeps the monitor's current mode. Platforms
+/// without exclusive modes (including Wayland) use borderless fullscreen.
+fn fullscreen(event_loop: &ActiveEventLoop, mode: WindowMode) -> Option<Fullscreen> {
+    match mode {
+        WindowMode::Windowed => None,
+        WindowMode::BorderlessFullscreen => Some(Fullscreen::Borderless(None)),
+        WindowMode::ExclusiveFullscreen => {
+            let video = event_loop.primary_monitor().and_then(|monitor| {
+                let size = monitor.size();
+                let refresh = monitor.refresh_rate_millihertz()?;
+                monitor.video_modes().find(|video| {
+                    video.size() == size && video.refresh_rate_millihertz() == refresh
+                })
+            });
+            Some(video.map_or(Fullscreen::Borderless(None), Fullscreen::Exclusive))
+        }
+    }
+}
+
+impl ApplicationHandler<WindowMode> for App {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, mode: WindowMode) {
+        if let Some(window) = &self.window {
+            window.set_fullscreen(fullscreen(event_loop, mode));
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
         }
         let (width, height) = initial_size();
-        let mut attributes = Window::default_attributes()
+        let attributes = Window::default_attributes()
+            .with_fullscreen(fullscreen(event_loop, configured_mode()))
             .with_title("Echora")
             .with_inner_size(winit::dpi::PhysicalSize::new(width, height));
-        // ECHORA_FULLSCREEN=1 overrides the settings' window mode. Exclusive
-        // fullscreen uses the monitor's current mode.
-        match configured_mode() {
-            WindowMode::Windowed => {}
-            WindowMode::BorderlessFullscreen => {
-                attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));
-            }
-            WindowMode::ExclusiveFullscreen => {
-                let video = event_loop.primary_monitor().and_then(|monitor| {
-                    let size = monitor.size();
-                    let refresh = monitor.refresh_rate_millihertz()?;
-                    monitor.video_modes().find(|video| {
-                        video.size() == size && video.refresh_rate_millihertz() == refresh
-                    })
-                });
-                attributes = attributes.with_fullscreen(Some(match video {
-                    Some(video) => Fullscreen::Exclusive(video),
-                    None => Fullscreen::Borderless(None),
-                }));
-            }
-        }
         let window = match event_loop.create_window(attributes) {
             Ok(window) => window,
             Err(error) => {
@@ -310,6 +331,15 @@ impl ApplicationHandler for App {
                 STOP_REQUESTED.store(true, Ordering::Relaxed);
             }
             WindowEvent::Resized(size) => self.publish_size(size),
+            WindowEvent::Focused(false) => {
+                self.shared.buttons.store(0, Ordering::Relaxed);
+                self.alt_held = false;
+                self.control_held = false;
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.control_held = modifiers.state().control_key();
+                self.alt_held = modifiers.state().alt_key();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return;
@@ -317,11 +347,10 @@ impl ApplicationHandler for App {
                 // F11 (or Alt+Enter) switches between the window and
                 // borderless fullscreen.
                 let toggle = code == KeyCode::F11 || (code == KeyCode::Enter && self.alt_held);
-                if matches!(code, KeyCode::AltLeft | KeyCode::AltRight) {
-                    self.alt_held = event.state == ElementState::Pressed;
-                }
-                if toggle && event.state == ElementState::Pressed && !event.repeat {
-                    if let Some(window) = &self.window {
+                if toggle && event.state == ElementState::Pressed {
+                    if !event.repeat
+                        && let Some(window) = &self.window
+                    {
                         let fullscreen = window.fullscreen().is_none();
                         window.set_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
                     }
@@ -330,6 +359,9 @@ impl ApplicationHandler for App {
                 let bit = button_for(code);
                 if event.state == ElementState::Pressed {
                     self.shared.buttons.fetch_or(bit, Ordering::Relaxed);
+                    self.shared
+                        .menu
+                        .key_down(code, self.control_held, event.repeat);
                 } else {
                     self.shared.buttons.fetch_and(!bit, Ordering::Relaxed);
                 }

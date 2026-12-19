@@ -26,6 +26,7 @@ const NEUTRAL_WEIGHTS_TARGET: u64 = u64::MAX - 7;
 
 #[derive(Debug, Default)]
 pub(crate) struct GraphicsAddons {
+    pub(crate) supported: bool,
     neutral_smaa_weights: bool,
     disable_ndsr_sharpening: bool,
 }
@@ -39,10 +40,17 @@ impl GraphicsAddons {
         let supported = modules.iter().any(|placed| {
             placed.module.name == "main" && matches_ocarina_build(program_id, &placed.module)
         });
-        Self {
-            neutral_smaa_weights: supported && !options.smaa,
-            disable_ndsr_sharpening: supported && !options.sharpening,
-        }
+        let mut addons = Self {
+            supported,
+            ..Self::default()
+        };
+        addons.apply(options);
+        addons
+    }
+
+    pub(crate) fn apply(&mut self, options: &OcarinaOfTimeAddons) {
+        self.neutral_smaa_weights = self.supported && !options.smaa;
+        self.disable_ndsr_sharpening = self.supported && !options.sharpening;
     }
 
     /// Both resolve shaders read the gain for their sharpening filter from

@@ -8884,6 +8884,33 @@ impl Renderer {
         self.queue_target_archive_read(THUMBNAIL_KEY)
     }
 
+    /// Upload an opaque host image for presentation, retaining the displayed
+    /// target's transfer curve. This leaves the application's frame available
+    /// for the next present. The returned key belongs to the renderer.
+    pub fn stage_overlay(
+        &mut self,
+        displayed: u64,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<u64, String> {
+        let target = self
+            .existing_target(displayed)
+            .ok_or("no such display target")?;
+        let format = if is_srgb(target.format) {
+            vk::Format::R8G8B8A8_SRGB
+        } else {
+            vk::Format::R8G8B8A8_UNORM
+        };
+        let size = u64::from(width) * u64::from(height);
+        if size == 0 || size.checked_mul(4) != Some(rgba.len() as u64) {
+            return Err("invalid RGBA overlay dimensions".into());
+        }
+        self.target(OVERLAY_KEY, width, height, format)?;
+        self.restore_target_archive(OVERLAY_KEY, rgba)?;
+        Ok(OVERLAY_KEY)
+    }
+
     pub fn restore_target_archive(&mut self, key: u64, bytes: &[u8]) -> Result<(), String> {
         let (copy, size) = self.archive_copy(key)?;
         if bytes.len() as u64 != size {
@@ -12016,6 +12043,28 @@ mod tests {
     }
 
     #[test]
+    fn overlay_is_separate_from_the_displayed_frame() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        for format in [vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_SRGB] {
+            renderer.target(5, 2, 1, format).unwrap();
+            let game = [103, 24, 3, 255, 4, 56, 215, 255];
+            renderer.restore_target_archive(5, &game).unwrap();
+            assert!(renderer.stage_overlay(5, 1, 1, &[]).is_err());
+            let ui = [60, 80, 100, 255];
+            let key = renderer.stage_overlay(5, 1, 1, &ui).unwrap();
+            assert_eq!(
+                is_srgb(renderer.existing_target(key).unwrap().format),
+                is_srgb(format)
+            );
+            assert_eq!(renderer.read_target_bytes(key, 4).unwrap(), ui);
+            renderer.discard_target(key);
+            assert_eq!(renderer.read_target_bytes(5, 4).unwrap(), game);
+        }
+    }
+
+    #[test]
     fn thumbnail_reads_scale_frames_without_waiting() {
         let Some(mut renderer) = renderer() else {
             return;
@@ -12863,6 +12912,8 @@ const STAGING_KEYS: u64 = u64::MAX - 0x10;
 /// (after the present staging target, the readback one and eight block
 /// attachments).
 const THUMBNAIL_KEY: u64 = STAGING_KEYS + 10;
+/// Host UI pixels never alias an application texture or use its render scale.
+const OVERLAY_KEY: u64 = STAGING_KEYS + 11;
 
 /// How a presented frame fills the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

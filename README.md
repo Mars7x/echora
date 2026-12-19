@@ -264,13 +264,19 @@ build, progress appears automatically.
 
 Use `echora-launcher --show` to open setup, change games or adjust
 settings before you play. Select Play to close setup and start the game.
+
+During play, press **Esc** or hold **+ and −** together on a controller
+to open **System Options**. Use the arrows or D-pad to change settings,
+then press Enter or A to save and resume. Esc or B discards edits.
+The menu marks changes that take effect the next time the game starts.
+
 See [Status](#status) for how far a run gets.
 
 ## Documentation
 
 - [Architecture](docs/architecture.md): the crates and how they fit together
 - [Development](docs/development.md): command-line tools and test runs
-- [Launcher design](docs/design.md): Skaera, navigation and layout
+- [Setup and System Options](docs/design.md) covers Skaera, navigation and in-game settings
 - [Content input](docs/content.md): NUP files and dumps
 - [Roadmap](docs/roadmap.md): milestones and next steps
 - [Research notes](docs/research.md): prior work Echora builds on

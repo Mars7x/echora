@@ -9,6 +9,7 @@
 //! sync, master volume, and vibration on or off.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use echora_config::{InternalResolutionSetting, Settings, WindowMode};
 
@@ -69,14 +70,53 @@ fn scale_for(
     }
 }
 
+// Keep the audio thread independent of the presentation thread. Startup
+// settings remain an immutable snapshot for the scheduler and guest setup.
+struct Live {
+    volume: AtomicU32,
+    vibration: AtomicBool,
+    wait_for_vsync: AtomicBool,
+}
+
+fn live() -> &'static Live {
+    static VALUES: OnceLock<Live> = OnceLock::new();
+    VALUES.get_or_init(|| Live {
+        volume: AtomicU32::new(get().audio.volume),
+        vibration: AtomicBool::new(get().input.vibration),
+        wait_for_vsync: AtomicBool::new(get().display.vsync != echora_config::VsyncMode::Off),
+    })
+}
+
+pub(crate) fn apply(settings: &Settings) {
+    live()
+        .volume
+        .store(settings.audio.volume, Ordering::Relaxed);
+    live()
+        .vibration
+        .store(settings.input.vibration, Ordering::Relaxed);
+    live().wait_for_vsync.store(
+        settings.display.vsync != echora_config::VsyncMode::Off,
+        Ordering::Relaxed,
+    );
+    if !settings.input.vibration {
+        // Release both motors even if the last guest request was nonzero.
+        crate::input::stop_rumble();
+    }
+}
+
+/// Whether the guest should wait for the display to release its textures.
+pub(crate) fn wait_for_vsync() -> bool {
+    live().wait_for_vsync.load(Ordering::Relaxed)
+}
+
 /// Master volume as a factor (0..=1).
 pub fn master_volume() -> f32 {
-    get().audio.volume.min(100) as f32 / 100.0
+    live().volume.load(Ordering::Relaxed).min(100) as f32 / 100.0
 }
 
 /// A vibration request, unless vibration is turned off.
 pub fn rumble(device: u32, low: f32, high: f32) {
-    if get().input.vibration {
+    if live().vibration.load(Ordering::Relaxed) {
         crate::input::rumble(device, low, high);
     }
 }

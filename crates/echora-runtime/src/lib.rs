@@ -32,6 +32,7 @@ pub mod input;
 pub mod ipc;
 pub mod loader;
 pub mod logging;
+mod menu;
 pub mod npdm;
 pub mod nvdrv;
 #[allow(clippy::unwrap_used)] // ported NVN code: unwraps follow presence checks

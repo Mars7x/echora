@@ -13,6 +13,7 @@ these separately; preserve their notices when redistributing builds.
 
 | Package | Version | License |
 |---|---|---|
+| `ab_glyph` | 0.2.32 | Apache-2.0 |
 | `anyhow` | 1.0.104 | MIT OR Apache-2.0 |
 | `ash` | 0.38.0 | MIT OR Apache-2.0 |
 | `astc-decode` | 0.3.1 | MIT OR Apache-2.0 |
@@ -34,6 +35,7 @@ these separately; preserve their notices when redistributing builds.
 | `sha2` | 0.10.9 | MIT OR Apache-2.0 |
 | [`skaera`](https://github.com/Mars7x/skaera/blob/08c5b0c64c3e422d4fbed48b7b63aed3348107a7/docs/licensing.md) (Linux launcher) | 0.1.0, `08c5b0c6` | MIT OR Apache-2.0, GPUI-derived code Apache-2.0 |
 | `thiserror` | 2.0.21 | MIT OR Apache-2.0 |
+| `tiny-skia` | 0.11.4 | BSD-3-Clause |
 | `toml` | 1.2.0 | MIT OR Apache-2.0 |
 | `tracing` | 0.1.44 | MIT |
 | `tracing-subscriber` | 0.3.23 | MIT |
@@ -78,7 +80,7 @@ time; they are not stored in the repository.
 |---|---|---|
 | `av1-1-b8-01-size-*.ivf`, `av1-1-b8-04-cdfupdate.ivf`, `av1-1-b8-05-mv.ivf`, `av1-1-b8-06-mfmv.ivf`, `av1-1-b8-22-svc-L1T2.ivf`, `av1-1-b8-23-film_grain-50.ivf`, `av1-1-b10-23-film_grain-50.ivf`, `av1-1-b8-24-monochrome.ivf`, `av1-1-b10-24-monochrome.ivf` | libaom test vectors | BSD-2-Clause, AOM Patent License 1.0 |
 
-## Launcher assets and checks
+## Interface assets and checks
 
 The Linux launcher uses Skaera's Inter Variable (SIL Open Font License
 1.1) and shared icons, including Lucide icons (ISC). Their notices ship
@@ -91,6 +93,10 @@ Bold) by The Inter Project Authors and Cinzel (Regular, Bold) by The Cinzel
 Project Authors, both under the SIL Open Font License 1.1 (`Inter-OFL.txt`
 and `Cinzel-OFL.txt` alongside). The GPUI frontend embeds these fonts on
 platforms without Skaera.
+
+System Options embeds [Belleza Regular](https://github.com/googlefonts/belleza/tree/af3974fe84e2cfd236455a14d2c708264b692167),
+Copyright 2012 The Belleza Project Authors, under the
+[SIL Open Font License 1.1](crates/echora-runtime/assets/Belleza-OFL.txt).
 
 ## References
 
