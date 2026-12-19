@@ -23,7 +23,7 @@ use gpui::{
     Window, actions, canvas, deferred,
 };
 
-use crate::ui;
+use super::ui;
 
 actions!(
     nav,
@@ -89,13 +89,7 @@ fn keyboard_and_controller(
         .on_action(move |_: &Activate, window, cx| listener(&(), window, cx))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Direction {
-    Left,
-    Up,
-    Right,
-    Down,
-}
+use super::Direction;
 
 impl Direction {
     fn reverse(self) -> Self {

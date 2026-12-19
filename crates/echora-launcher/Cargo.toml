@@ -1,9 +1,9 @@
 [package]
 name = "echora-launcher"
-description = "Echora launcher (GPUI)"
+description = "Echora launcher"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.98"
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -16,8 +16,15 @@ path = "src/main.rs"
 echora-config.workspace = true
 echora-content.workspace = true
 echora-input.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+skaera = { git = "https://github.com/Mars7x/skaera.git", rev = "08c5b0c64c3e422d4fbed48b7b63aed3348107a7" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+skaera = { git = "https://github.com/Mars7x/skaera.git", rev = "08c5b0c64c3e422d4fbed48b7b63aed3348107a7", features = ["test-support"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
 gpui = "0.2.2"
-image = { version = "0.25.1", default-features = false, features = ["jpeg"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

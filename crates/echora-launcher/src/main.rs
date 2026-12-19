@@ -1,18 +1,17 @@
-//! The Echora launcher: choose the game, adjust the settings the runtime
-//! applies (`echora-config`), and start it.
-//!
-//! Built with GPUI, so the same front end runs on Linux and Windows.
-//! `--show` opens the window even when "Skip launcher" is on. The keyboard
-//! and controllers reach every control.
+//! Choose a game, adjust settings and play. The Linux launcher uses
+//! Skaera on Wayland. Other platforms retain the original GPUI frontend.
+
+#[cfg(not(target_os = "linux"))]
+use gpui as toolkit;
+#[cfg(target_os = "linux")]
+use skaera as toolkit;
 
 mod app;
-mod chrome;
 mod install;
-mod nav;
 mod prepare;
-mod save_preview;
-mod ui;
 
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    skaera::sandbox::dispatch();
     app::run()
 }
