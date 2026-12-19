@@ -156,6 +156,23 @@ the present rate and divide `nvn.gpu_notes` timing totals by their draw
 count to check changes in CPU work per draw. Movie decoding is measured
 separately with `ECHORA_MOVIE_RATE`.
 
+Set `ECHORA_PRESENT_INTERVALS=1` when recording the report. Compare frame
+pacing over the same scene in each run. Check that loading and gameplay
+start at the same presents before reusing a range. This example separates
+two parts of the opening.
+
+```sh
+cargo run -p echora-runtime --example frame_times -- report.json 10400 10500 10500 10700
+```
+
+Each pair of present numbers measures the time between those presents.
+Omit the ranges for the whole run. The example reports the rate over
+elapsed time, median, 95th and 99th percentile intervals, the slowest
+interval and its ending present, and the count longer than 16,667 µs.
+This rounds the 60 Hz budget up to the timestamp resolution.
+These are guest presents. A repeated picture can still count as a present.
+Check captures separately for repeated or missing frames.
+
 On a Radeon RX 9070 XT with RADV 26.2.7, two runs in each mode averaged
 16.67 FPS with individual DMA-BUF imports and 16.95 FPS with packed imports.
 The number of shared buffers per submission fell from 846–849 to 97–99.
