@@ -660,6 +660,7 @@ impl Renderer {
 
     /// What has been counted under `name` since the last `take_stats`
     /// (the same name may be held at several addresses).
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn counted(&self, name: &str) -> u64 {
         self.stats.get(name).copied().unwrap_or(0)
             + self
