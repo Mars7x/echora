@@ -437,6 +437,35 @@ synthetic fixtures and runs without the game files.
 
 ## Performance
 
+### Direct launch on Wayland
+
+Two Linux launches used the same save and input script on a Ryzen 7 5800X3D
+and Radeon RX 9070 XT with Mesa 26.2.7. Each launch opened the game directly
+in a separate Wayland compositor with a virtual 1600 × 900 output. The game
+used 1× internal resolution, VSync off and a muted PipeWire sink.
+
+| Build | Presents | FPS | Median interval | 95th percentile | Longest interval |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Earlier | 3500–3750 | 15.94 | 54.71 ms | 91.96 ms | 102.15 ms |
+| Tuned | 3500–3750 | 17.54 | 57.17 ms | 73.82 ms | 86.20 ms |
+| Earlier | 3800–4060 | 10.86 | 96.36 ms | 130.92 ms | 482.96 ms |
+| Tuned | 3800–4060 | 13.67 | 71.07 ms | 94.56 ms | 437.33 ms |
+
+The earlier build used `87fcefa4`. The tuned build used a translation
+from `61a2aab5` and the host from `c07d0383`, trained on the opening and
+the saved route. This pair measures the combined changes on one run of
+each build. Every interval exceeded the 16.67 ms budget for 60 FPS.
+Both runs had their longest outdoor interval at present 3941.
+
+FPS is the number of intervals divided by elapsed time between the indicated
+game presents. The percentiles use linear interpolation between sorted
+intervals. Both measurements end before the first visit to System Options.
+With private copies of the save and settings, the test paused with **Esc**,
+changed the volume from 100% to 95%, applied and resumed. Reopening the
+menu and cancelling a second edit preserved the applied value.
+
+### Other measurements
+
 - A 1440p saved-route profile attributed 26,734 of 81,875 Vulkan
   submissions to replay input dependencies and 13,225 to early submissions
   after writes that a CPU consumer might need. Letting sync polls use known
