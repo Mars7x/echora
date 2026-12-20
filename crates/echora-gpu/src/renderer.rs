@@ -1610,6 +1610,24 @@ impl Renderer {
         }
     }
 
+    /// Set the usual GPU predicate. A report known to be the most recent
+    /// write of its word can sometimes rule out a draw on the CPU too.
+    /// Do not reuse this observation after the word may have changed, or
+    /// if an active condition may have read an earlier value.
+    pub fn set_sample_condition(
+        &mut self,
+        buffer: vk::Buffer,
+        offset: u64,
+        inverted: bool,
+        report: Option<crate::SampleReport>,
+    ) -> bool {
+        self.set_condition(Some((buffer, offset, inverted)));
+        !self.slot.condition_active
+            && report
+                .and_then(|id| self.completed_sample_count(id))
+                .is_some_and(|count| u32::try_from(count).is_ok() && (count != 0) == inverted)
+    }
+
     /// Whether beginning the wanted condition must first write reports
     /// (outside a rendering pass): one still waiting goes to the word it
     /// reads (a condition on an earlier, written report needs none).

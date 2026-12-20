@@ -421,6 +421,38 @@ frame duration was 0.10 for the current frame and 0.76 for the next.
 This suggests measuring work across present boundaries. It does not
 establish which operation caused the delay.
 
+## Skipping draws after an occlusion report
+
+An occlusion report writes a sample count followed by a timestamp. The
+renderer keeps a bounded history of the counts it can read when reusing
+a fence slot. Each entry identifies one report, even when a later report
+uses the same address. Reading an entry never waits for the GPU.
+
+The queue still sets the [Vulkan rendering condition](https://docs.vulkan.org/refpages/latest/refpages/source/VkConditionalRenderingBeginInfoEXT.html).
+For a comparison against zero, a completed count that fits in the
+32-bit predicate can sometimes establish that the draw will fail.
+The queue checks that the corresponding aligned report is still the
+last writer of that word at the condition and at the draw. It excludes
+pools reachable by page-table writes, and invalidates reports on
+overlapping uploads or GPU writes. If a condition is already active,
+the GPU may have sampled an earlier value and keeps making the decision.
+
+A diagnostic run copied back the predicate at 18,826 decisions across
+11 intervals on the saved route. Every prediction agreed with the GPU
+word. Comparing upload contents with and without early rejection, all
+80 omitted ASTC uploads (38,926,688 bytes) had belonged to rejected
+draws. A texture required later by a visible draw still gets uploaded
+on first use. Timing below comes from separate runs with these checks
+disabled.
+
+On the same Radeon system with the same saved input and thumbnail
+capture, presents 3,800–4,600 improved from 12.73 to 13.88 FPS. The
+95th percentile fell from 95.57 to 88.69 ms, and the longest interval
+at 3,941 fell from 373.54 to 214.15 ms. Of 32 groups of 25 intervals,
+29 were faster. None of the 800 intervals met 16.67 ms in either run.
+The route was visible throughout that window. Motion, lighting and
+the timing of later scene changes varied across runs.
+
 ## Small compute reductions
 
 A saved outdoor route ran one compute program about once a frame. Four

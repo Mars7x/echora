@@ -2604,11 +2604,77 @@ pub(crate) mod tests {
         draw.blends = &blend;
         draw.uniforms = &blue;
         if renderer.gpu.buffer_device_address {
+            let scissor = draw.fixed.scissor;
+            draw.fixed.scissor = [0, 0, 4, 4];
+            verify_completed_counts(&mut renderer, &draw);
+            draw.fixed.scissor = scissor;
             verify_pulled_vertex_positions(&mut renderer, draw);
         }
         renderer.destroy_program(partial).unwrap();
         renderer.destroy_program(alternate).unwrap();
         renderer.destroy_program(program).unwrap();
+    }
+
+    // A strip covering the left half of a 4x4 single-sample target.
+    fn verify_completed_counts(renderer: &mut Renderer, draw: &Draw<'_>) {
+        let (buffer, _) = renderer.resident_buffer(97, 64).unwrap();
+        renderer.samples_reset().unwrap();
+        renderer.draw(draw).unwrap();
+        let first = renderer
+            .tracked_sample_report(buffer, 0, 10)
+            .unwrap()
+            .unwrap();
+        renderer.end_pass();
+        renderer.draw(draw).unwrap();
+        let second = renderer
+            .tracked_sample_report(buffer, 16, 11)
+            .unwrap()
+            .unwrap();
+        renderer.samples_reset().unwrap();
+        let empty = renderer
+            .tracked_sample_report(buffer, 32, 12)
+            .unwrap()
+            .unwrap();
+        assert_eq!(renderer.completed_sample_count(first), None);
+        let token = renderer.read_resident(97, 0, 48).unwrap();
+        renderer.flush().unwrap();
+        let data = renderer.take_reads(&[token]);
+        for _ in 0..=crate::renderer::SLOTS {
+            renderer.recording_commands().unwrap();
+            renderer.flush().unwrap();
+        }
+        for (i, (report, count)) in [(first, 8), (second, 16), (empty, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let pair = &data[&token][16 * i..16 * i + 16];
+            let actual = u64::from_le_bytes(pair[..8].try_into().unwrap());
+            assert_eq!(renderer.completed_sample_count(report), Some(actual));
+            assert_eq!(pair[8..], (10 + i as u64).to_le_bytes());
+            if renderer.gpu.occlusion_query_precise {
+                assert_eq!(actual, count);
+            } else {
+                assert_eq!(actual == 0, count == 0);
+            }
+            if renderer.supports_conditions() {
+                let at = (16 * i) as u64;
+                assert!(!renderer.set_sample_condition(buffer, at, true, None));
+                assert_eq!(
+                    renderer.set_sample_condition(buffer, at, true, Some(report)),
+                    actual != 0
+                );
+                assert_eq!(
+                    renderer.set_sample_condition(buffer, at, false, Some(report)),
+                    actual == 0
+                );
+                renderer.apply_condition().unwrap();
+                // Already begun. A second set of the same predicate need
+                // not make a second read of the current word.
+                assert!(!renderer.set_sample_condition(buffer, at, false, Some(report)));
+                renderer.set_condition(None);
+            }
+        }
+        renderer.flush().unwrap();
     }
 
     fn verify_pulled_vertex_positions(renderer: &mut Renderer, draw: Draw<'_>) {
