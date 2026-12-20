@@ -1330,6 +1330,10 @@ impl Machine {
         if address_result != 0 {
             return Ok(Some(address_result));
         }
+        // The mutex must be aligned, but the key names the containing
+        // word. Wait and Signal both round it down before queue lookup
+        // and memory access (Atmosphere 6b0c077 kern_svc_condition_variable.cpp).
+        let key = key & !3;
         if (KERNEL_VIRTUAL_ADDRESS_BASE..KERNEL_VIRTUAL_ADDRESS_END).contains(&key) {
             return Ok(Some(0xd401));
         }
@@ -1388,6 +1392,7 @@ impl Machine {
     /// its mutex if free, or becomes a waiter of the current owner. Once no
     /// waiter remains on `key`, the key word is cleared.
     fn signal_condition(&mut self, key: u64, count: i32) -> Result<(), Trap> {
+        let key = key & !3;
         // Only this key's waiters are looked up and sorted.
         let mut waiters = self.synchronization_waits.condition_waiters(key);
         waiters.sort_by_cached_key(|(id, wait)| {
@@ -7015,6 +7020,53 @@ mod tests {
             assert_eq!(m.synchronization_waits.waiting_count(), usize::from(parked));
             assert_eq!(m.memory.resident_bytes(), resident);
         }
+    }
+
+    #[test]
+    fn condition_wait_and_signal_share_the_word_containing_the_key() {
+        let mut m = mutex_test_machine();
+        let child = mutex_test_child(&mut m, 28, true);
+        m.finish_block().unwrap();
+        assert_eq!(m.current_thread_id(), 2);
+
+        let mutex = 0xa020;
+        let key = 0xa030;
+        m.memory.write_u32(mutex, child).unwrap();
+        m.memory.write_u64(key, u64::MAX).unwrap();
+        m.core.cpu.regs[..4].copy_from_slice(&[mutex, key + 3, u64::from(child), u64::MAX]);
+        m.svc(0x1c).unwrap();
+        m.core.cpu.pc += 4;
+        m.finish_block().unwrap();
+        assert_eq!(m.current_thread_id(), 1);
+        assert_eq!(m.memory.read_u32(mutex).unwrap(), 0);
+        assert_eq!(m.memory.read_u64(key).unwrap(), 0xffff_ffff_0000_0001);
+
+        // A different byte of the same word identifies the same queue.
+        m.core.cpu.regs[..2].copy_from_slice(&[key + 1, 1]);
+        m.svc(0x1d).unwrap();
+        assert_eq!(m.memory.read_u64(key).unwrap(), 0xffff_ffff_0000_0000);
+        assert_eq!(m.memory.read_u32(mutex).unwrap(), child);
+        m.finish_block().unwrap();
+        assert_eq!(m.current_thread_id(), 2);
+        assert_eq!(m.core.cpu.regs[0], 0);
+        assert_eq!(m.core.cpu.regs[1], key + 3);
+    }
+
+    #[test]
+    fn condition_key_in_the_last_byte_of_a_page_only_touches_the_last_word() {
+        let mut m = mutex_test_machine();
+        let mutex = 0xa000;
+        let key = mutex + PAGE_SIZE - 4;
+        let owner = m.layout.main_thread_handle as u32;
+        m.memory.write_u64(key - 4, u64::MAX).unwrap();
+        m.memory.write_u32(mutex, owner).unwrap();
+        m.core.cpu.regs[..4].copy_from_slice(&[mutex, key + 3, u64::from(owner), 0]);
+        m.svc(0x1c).unwrap();
+        assert_eq!(m.core.cpu.regs[0], 0xea01);
+        assert_eq!(m.memory.read_u64(key - 4).unwrap(), 0x0000_0001_ffff_ffff);
+        m.core.cpu.regs[..2].copy_from_slice(&[key + 2, 1]);
+        m.svc(0x1d).unwrap();
+        assert_eq!(m.memory.read_u64(key - 4).unwrap(), 0xffff_ffff);
     }
 
     #[test]
