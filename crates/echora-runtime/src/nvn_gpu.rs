@@ -1933,6 +1933,11 @@ fn c0_storage_table(nvn: u32) -> u32 {
     }
 }
 
+fn stage_writes_page_table(stage: &Translated) -> bool {
+    stage.push_fields & echora_shader_abi::PUSH_PAGE_TABLE != 0
+        && stage.push_fields & echora_shader_abi::PUSH_PAGE_TABLE_READ_ONLY == 0
+}
+
 /// The binding of the uniform buffer a stage reads as constant bank `bank`.
 fn uniform_binding(stage: &Translated, bank: u32) -> Option<u32> {
     stage
@@ -3612,19 +3617,28 @@ impl Nvn {
         }
         if builtin
             && let Ok(stage) = &translated
-            && stage.stage == Stage::Compute
-            && stage.push_fields & echora_shader_abi::PUSH_PAGE_TABLE != 0
-            && stage.push_fields & echora_shader_abi::PUSH_PAGE_TABLE_READ_ONLY == 0
+            && stage_writes_page_table(stage)
         {
             let id = Arc::as_ptr(stage) as usize;
-            if let Some(plan) = shader::Reduction::from_program(&code, jump_targets.as_deref()) {
-                backend.reductions.insert(id, plan);
+            if stage.stage == Stage::Compute {
+                if let Some(plan) = shader::Reduction::from_program(&code, jump_targets.as_deref())
+                {
+                    backend.reductions.insert(id, plan);
+                }
+                if let Some(writes) = shader::handle_reads::GlobalWrites::from_program(&code) {
+                    let local = [compute[0], compute[1], compute[2]].map(|size| size.max(1));
+                    backend.global_writes.insert(id, (writes, local));
+                }
             }
-            if let Some(writes) = shader::handle_reads::GlobalWrites::from_program(&code) {
-                let local = [compute[0], compute[1], compute[2]].map(|size| size.max(1));
-                backend.global_writes.insert(id, (writes, local));
-            }
-            if let Some(writes) = shader::handle_reads::UniformWriteRanges::from_program(&code) {
+            let writes = if stage.stage == Stage::Compute {
+                shader::handle_reads::UniformWriteRanges::from_compute_program(
+                    &code,
+                    constants_for_translation,
+                )
+            } else {
+                shader::handle_reads::UniformWriteRanges::from_program(&code)
+            };
+            if let Some(writes) = writes {
                 backend.uniform_writes.insert(id, writes);
             }
         }
@@ -11094,7 +11108,48 @@ impl Nvn {
             return Some(shared.into());
         }
 
-        let mut virtual_ranges = backend.uniform_writes.get(&key)?.intervals(constant)?;
+        let ranges = backend.uniform_writes.get(&key)?.intervals(constant)?;
+        self.project_uniform_writes(ranges)
+    }
+
+    /// Each writing stage must supply a plan and all its pointer words.
+    /// Read only the bytes captured for this draw, after storage addresses
+    /// and other driver constants have been patched. In particular, do not
+    /// read through an in-flight uniform binding on the CPU.
+    fn draw_shared_writes(
+        &self,
+        stages: &[Arc<Translated>],
+        uniforms: &echora_gpu::FastMap<(usize, u32), Vec<u8>>,
+        table: u64,
+    ) -> Option<BoundedWrites> {
+        let backend = self.gpu.as_ref()?;
+        if backend.page_table?.1.address != table {
+            return None;
+        }
+        let mut ranges = Vec::new();
+        for (index, stage) in stages.iter().enumerate() {
+            if !stage_writes_page_table(stage) {
+                continue;
+            }
+            let key = Arc::as_ptr(stage) as usize;
+            let plan = backend.uniform_writes.get(&key)?;
+            ranges.extend(plan.intervals(|bank, offset| {
+                let binding = uniform_binding(stage, u32::from(bank))?;
+                let bytes = uniforms.get(&(index, binding))?;
+                shader_word(bytes, usize::from(offset))
+            })?);
+        }
+        if ranges.is_empty() {
+            return None;
+        }
+        self.project_uniform_writes(ranges)
+    }
+
+    fn project_uniform_writes(
+        &self,
+        mut virtual_ranges: Vec<std::ops::Range<u64>>,
+    ) -> Option<BoundedWrites> {
+        let backend = self.gpu.as_ref()?;
         let (stamp, _) = backend.page_table?;
         if stamp != (backend.share_generation, self.pool_epoch) {
             return None;
@@ -13229,11 +13284,8 @@ impl Nvn {
         // Stages store through the table (a vertex program writing texels
         // back for the CPU): later CPU reads of those ranges wait for them.
         // Stages that only read through it (the translator says) do not.
-        let writes_page_table = page_table.address != 0
-            && stages.iter().any(|stage| {
-                stage.push_fields & echora_shader_abi::PUSH_PAGE_TABLE != 0
-                    && stage.push_fields & echora_shader_abi::PUSH_PAGE_TABLE_READ_ONLY == 0
-            });
+        let writes_page_table =
+            page_table.address != 0 && stages.iter().any(|stage| stage_writes_page_table(stage));
         phase(self, "stat: draw us geometry", &mut since);
         let geometry_bytes = streams.iter().map(VertexStream::len).sum::<usize>();
         if geometry_bytes > 1 << 20 && draw_var_os(switches, "ECHORA_GPU_FLOW").is_some() {
@@ -13688,6 +13740,11 @@ impl Nvn {
                 let _ = std::fs::write(directory.join(format!("{prefix}-{index}.done")), listing);
             }
         }
+        let bounded_writes = if writes_page_table {
+            self.draw_shared_writes(stages, uniforms, page_table.address)
+        } else {
+            None
+        };
         let backend = self.gpu.as_mut().unwrap();
         if traced_program {
             let line = format!(
@@ -14092,7 +14149,10 @@ impl Nvn {
             }
         }
         if let Some(serial) = table_write_serial {
-            backend.record_page_table_write(serial, None);
+            if bounded_writes.is_some() {
+                backend.stat("stat: draws with bounded page table writes", 1);
+            }
+            backend.record_page_table_write(serial, bounded_writes);
         }
         for (alias, plane) in block_writes {
             backend.renderer.copy_block_plane((alias, 0, 0), plane)?;
