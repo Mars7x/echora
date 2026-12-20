@@ -481,6 +481,26 @@ run medians fell from 16.39 ms to 1.39 ms with both changes. Minor page
 faults in a steady iteration fell from 2,769 to zero. This test isolates
 the repeated operation and excludes the rest of the game.
 
+### Replacing partially reused mappings
+
+A live allocation inside a previous scratch buffer could prevent reuse
+of a new buffer elsewhere indefinitely. When switching buffers, the
+Linux backend now walks the gaps between mappings. It releases only the
+free parts of the old buffer outside the new one. A live page, its aliases
+and any overlapping part of the new buffer remain intact.
+
+A trace of physical unmaps on the saved route recorded 1,035 buffers
+of 11,616,256 bytes. Applying the old selection rule to that trace
+gave 60 first uses and 975 repeated uses blocked by the same 100 KiB
+of live memory in an older 356 KiB buffer.
+
+A pinned test used those buffer sizes and checked the values on all 25
+live pages through an alias after each cycle. As above, the test decoded
+three packets and checked the output and cursors. Across four pairs with
+the same warmup and sample counts, the median of run medians fell from
+7.67 ms to 1.39 ms. Median minor faults per iteration fell from 2,769 to
+zero. The test isolates the streaming work that can overlap rendering.
+
 ## Mesh and task shaders
 
 Historical: this is the C++ shader recompiler Echora used before its own
