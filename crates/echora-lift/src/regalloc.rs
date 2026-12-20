@@ -907,6 +907,115 @@ fn split_units(
     }
 }
 
+/// A loop containing a short-circuit comparison can visit several
+/// windows on every iteration. Keep the loop's registers in locals and
+/// reuse the structured emitter's budget checks. The ordinary window
+/// arms remain available for restarts and short budgets.
+pub(super) struct ComparisonLoops {
+    pub code: String,
+    pub entries: BTreeMap<u64, u64>,
+}
+
+pub(super) fn comparison_loops<'a>(
+    blocks: impl Iterator<Item = &'a BasicBlock>,
+    runs: &BTreeMap<u64, byte_runs::Run>,
+    spin_heads: &BTreeSet<u64>,
+    inlined: &BTreeSet<u64>,
+) -> Option<ComparisonLoops> {
+    // Limit a duplicate body to two 1 KiB windows' worth of code.
+    const MAX_INSTRUCTIONS: usize = 2 * (1 << SPLIT_WINDOW_BITS) / 4;
+    let no_tables = BTreeMap::new();
+    let blocks: BTreeMap<_, _> = blocks.map(|b| (b.start, b)).collect();
+    let direct: BTreeMap<_, Vec<_>> = blocks
+        .iter()
+        .map(|(&start, block)| {
+            // Only direct edges can join the loop. A call on an
+            // inlined exit still returns through its original window.
+            let next = if is_call(block) {
+                Vec::new()
+            } else {
+                successors(block, &no_tables)
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            };
+            (start, next)
+        })
+        .collect();
+    let keys = blocks.keys().copied().collect();
+    let mut result = ComparisonLoops {
+        code: String::new(),
+        entries: BTreeMap::new(),
+    };
+    'loops: for mut group in components(&keys, &direct) {
+        // Only an outer loop that repeats the comparison after its
+        // early exit. The inner word-at-a-time path already stays in
+        // one window. Bound both code size and structuring work.
+        if !(2..=FUNCTION_BLOCK_LIMIT).contains(&group.len()) {
+            continue;
+        }
+        let Some(run) = group
+            .iter()
+            .filter_map(|pc| runs.get(pc))
+            .find(|run| group.contains(&run.exit))
+        else {
+            continue;
+        };
+        let entry = direct
+            .iter()
+            .filter(|(pc, _)| !group.contains(pc))
+            .flat_map(|(_, to)| to)
+            .find(|target| group.contains(target) && !inlined.contains(target))
+            .copied()
+            .unwrap_or(run.exit);
+        // A window may inline its only path to a successor. Keep
+        // such tails with their predecessor here too. Handing off
+        // there would leave no arm at which to resume.
+        let mut pending: Vec<_> = group.iter().copied().collect();
+        while let Some(pc) = pending.pop() {
+            for &target in &direct[&pc] {
+                if inlined.contains(&target) && group.insert(target) {
+                    if group.len() > FUNCTION_BLOCK_LIMIT || !blocks.contains_key(&target) {
+                        continue 'loops;
+                    }
+                    pending.push(target);
+                }
+            }
+        }
+        let own: Vec<_> = group.iter().map(|pc| blocks[pc]).collect();
+        if !plain(&own, spin_heads)
+            || own.iter().map(|b| b.instructions.len()).sum::<usize>() > MAX_INSTRUCTIONS
+        {
+            continue;
+        }
+        let mut text = String::new();
+        let Some((entries, inner)) = emit_with(
+            &mut text,
+            entry,
+            &own,
+            &no_tables,
+            &BTreeMap::new(),
+            &blocks,
+            &BTreeSet::new(),
+        ) else {
+            continue;
+        };
+        if text.len() > function_bytes() {
+            continue;
+        }
+        // A failed budget check resumes the window at that loop
+        // head. Preserve exactly the original set of resumable PCs.
+        if entries.iter().chain(&inner).any(|pc| inlined.contains(pc)) {
+            continue;
+        }
+        result
+            .entries
+            .extend(entries.into_iter().map(|head| (head, entry)));
+        result.code.push_str(&text);
+    }
+    (!result.entries.is_empty()).then_some(result)
+}
+
 /// The strongly connected components of the graph `next` restricted to
 /// `set`, in topological order (Tarjan's, iteratively).
 fn components(set: &BTreeSet<u64>, next: &BTreeMap<u64, Vec<u64>>) -> Vec<BTreeSet<u64>> {
