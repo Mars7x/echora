@@ -53,8 +53,9 @@ What works today:
   effects, and played through your sound device (the launcher turns it on).
 - The game's threads run on up to six CPU cores by default, and the game's
   GPU commands are turned into Vulkan work on a thread of their own.
-- The launcher installs the game, changes settings and starts it, with a
-  mouse, keyboard or controller.
+- Setup installs the game. Later launches go straight to the game.
+  Press **Esc** or hold **+ and −** together on a controller to open
+  **System Options** while playing.
 
 What doesn't work yet:
 
@@ -65,10 +66,10 @@ What doesn't work yet:
   wait for GPU writes and distinguish new texture samples from values
   retained since an earlier report. The patched renderer reached present
   10,700 on Radeon in a bounded run through the opening forest.
-- Gameplay past the opening scene. Around the flight through Kokiri Forest
-  the graphics driver sometimes crashes, and memory use keeps growing after
-  that point. The renderer now retires finalized uploads, releases shared
-  image archives after their last use, and preserves untouched blocks when
+- A full playthrough remains unverified. Early gameplay can still hang or
+  crash, and memory use has grown during the flight through Kokiri Forest.
+  The renderer now retires finalized uploads, releases shared image
+  archives after their last use, and preserves untouched blocks when
   drawing or clearing part of a compressed texture. Large packed color
   textures can upload in bands through the existing staging ring. This
   path also decodes oversized guest mip levels in bands. A readback test
@@ -76,11 +77,12 @@ What doesn't work yet:
   final partial row. A Radeon run through present 10,600 confirmed that the
   192 MiB forest texture used this path. Memory growth later in the opening
   still needs measurement.
-- Sustained 60 FPS. The first 3D scene runs at about 23 FPS by default and
-  about 26 FPS with the opt-in code generation options. In a separate
-  scripted route from a saved game into Kokiri Forest, a guarded 1440p
-  test averaged 9.68 FPS over its final 900 presents. See the
-  [performance notes](docs/limitations.md#performance) for the test scope.
+- Sustained 60 FPS. On the same saved route in a
+  [Wayland test](docs/limitations.md#direct-launch-on-wayland), the tuned
+  build averaged 13.67 FPS in the forest and the earlier build averaged
+  10.86 FPS. Both took over 400 ms to present a frame at the same point.
+  The [performance notes](docs/limitations.md#performance)
+  also cover longer runs and other scenes.
 - Platforms. The game only runs on Linux at the moment. The rest of the
   project builds and passes its tests on Windows too.
 
