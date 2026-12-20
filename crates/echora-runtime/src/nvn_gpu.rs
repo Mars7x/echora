@@ -8671,6 +8671,8 @@ impl Nvn {
     /// suitable, wait for the producer before reading the bytes on the CPU.
     fn draw_uniform_source(
         &mut self,
+        stage: &Arc<Translated>,
+        bank: u32,
         range: std::ops::Range<u64>,
     ) -> Result<UniformSource, String> {
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -8697,6 +8699,18 @@ impl Nvn {
             }
         });
         if mode == 0 || (mode != 2 && !pending) || self.gpu_writes_pending(&range) {
+            return Ok(UniformSource::Copy(serial));
+        }
+        // The descriptor pool is populated on the CPU before the draw.
+        // In-place bindings bypass guest_uniforms, so they cannot supply
+        // a word that shader_pool_handles still has to read. The ordinary
+        // path synchronizes the read and exposes the same bytes to both.
+        if stage.texture_pool_bindings != 0
+            && backend
+                .handle_reads
+                .get(&(Arc::as_ptr(stage) as usize))
+                .is_some_and(|reads| reads.may_read_bank(bank))
+        {
             return Ok(UniformSource::Copy(serial));
         }
         let alignment = backend.renderer.uniform_offset_alignment();
@@ -8778,7 +8792,7 @@ impl Nvn {
                 if let Ok(guest) = self.gpu_to_guest(bind.x[3], size)
                     && let Some(end) = guest.checked_add(size)
                     && let UniformSource::Copy(Some(writes)) =
-                        self.draw_uniform_source(guest..end)?
+                        self.draw_uniform_source(stage, bank, guest..end)?
                 {
                     serial = serial.max(writes);
                 }
@@ -12269,7 +12283,7 @@ impl Nvn {
                             uniform_time += started.elapsed();
                         }
                         let writes = if let Some(end) = guest.checked_add(size) {
-                            match self.draw_uniform_source(guest..end)? {
+                            match self.draw_uniform_source(stage, descriptor.index, guest..end)? {
                                 UniformSource::Shared(buffer, offset, span) => {
                                     read_spans.push(span);
                                     uniforms_in_place.insert(
