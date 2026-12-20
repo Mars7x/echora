@@ -5,6 +5,7 @@
 
 use std::ffi::c_void;
 
+pub use echora_shader::compute::reduction::Reduction;
 pub use echora_shader::compute::{BoundStorageImage, SampleType, SampledTexture};
 pub use echora_shader::handle_reads;
 pub use echora_shader::jump_tables::{JumpTables, JumpTargets};

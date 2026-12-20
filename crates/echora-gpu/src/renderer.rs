@@ -721,6 +721,9 @@ pub struct Renderer {
     /// The GPU page table (`set_page_table`): its buffer and the entries
     /// written there.
     page_table: Option<PageTableBuffer>,
+    /// A private page table and its one page for small reductions. Cache
+    /// allocation failure on devices without mappable local memory.
+    reduction_page: Option<Option<(HostBuffer, u64)>>,
     /// Buffers from completed submissions, ready for a table of the same size.
     free_page_tables: Vec<RecycledPageTable>,
     /// Spans the driver refused to import (file-backed memory, on drivers
@@ -1394,6 +1397,7 @@ impl Renderer {
             addressed_file: AddressedFile::Unset,
             dropped_shared_span: false,
             page_table: None,
+            reduction_page: None,
             free_page_tables: Vec::new(),
             import_refused: Default::default(),
             shared: Vec::new(),
@@ -2064,21 +2068,196 @@ impl Renderer {
     /// guest file. Previous imports remain valid until the table replaces
     /// their device addresses.
     pub fn shares_device_range(&self, file: i32, offset: u64, length: u64, device: u64) -> bool {
+        self.imported_buffer_at(file, offset, length, device)
+            .is_some()
+    }
+
+    /// Find the buffer *and* offset named by this particular page table.
+    /// Several imports can cover the same file bytes while an older table
+    /// still references a previous import.
+    fn imported_buffer_at(
+        &self,
+        file: i32,
+        offset: u64,
+        length: u64,
+        device: u64,
+    ) -> Option<(vk::Buffer, u64)> {
         let after = self.addressed.partition_point(|span| span.start <= offset);
         self.addressed[..after]
             .iter()
             .rev()
             .take_while(|span| span.start + MAX_SHARED_SPAN >= offset)
             .chain(&self.superseded)
-            .any(|span| {
-                span.offset(file, offset, length)
-                    .is_some_and(|inside| span.address + inside == device)
+            .find_map(|span| {
+                let at = span.offset(file, offset, length)?;
+                (span.address + at == device).then_some((span.buffer, at))
             })
-            || self.packed.iter().any(|group| {
-                group
-                    .offset(file, offset, length)
-                    .is_some_and(|inside| group.address + inside == device)
+            .or_else(|| {
+                self.packed.iter().find_map(|group| {
+                    let at = group.offset(file, offset, length)?;
+                    (group.address + at == device).then_some((group.buffer, at))
+                })
             })
+    }
+
+    /// Record a reduction on one contiguous interval in imported guest memory.
+    /// Only for direct dispatches whose complete global access pattern has been
+    /// proved by the translator. The shader and the number of additions stay
+    /// unchanged. Returning false leaves the original path to the caller.
+    pub fn dispatch_local_reduction(
+        &mut self,
+        dispatch: &mut crate::compute::Dispatch<'_>,
+        gpu_range: std::ops::Range<u64>,
+        file: i32,
+        offset: u64,
+    ) -> Result<bool, String> {
+        use echora_shader_abi::{PAGE_SHIFT, PAGE_SIZE, PageTable};
+
+        let Some(length) = gpu_range.end.checked_sub(gpu_range.start) else {
+            return Ok(false);
+        };
+        let Ok(first_page) = u32::try_from(gpu_range.start >> PAGE_SHIFT) else {
+            return Ok(false);
+        };
+        let inside = gpu_range.start & (PAGE_SIZE - 1);
+        if !self.gpu.buffer_device_address
+            || length == 0
+            || length > PAGE_SIZE - inside
+            || (offset | length | inside) & 3 != 0
+            || offset.checked_add(length).is_none()
+            || dispatch.indirect.is_some()
+            || !dispatch.storage.is_empty()
+            || !dispatch.storage_in_place.is_empty()
+            || !dispatch.images.is_empty()
+            || !dispatch.pool.is_empty()
+            || dispatch.program.pool
+            || dispatch.program.stages.len() != 1
+            || dispatch.program.stages[0].stage != crate::shader::Stage::Compute
+            || self.page_table.is_none()
+            || dispatch.page_table != self.page_table_binding()
+            || dispatch.program.abi_stages.is_empty()
+            || dispatch
+                .program
+                .stages
+                .iter()
+                .flat_map(|stage| &stage.descriptors)
+                .any(|d| {
+                    !matches!(
+                        d.kind(),
+                        crate::shader::DescriptorKind::Texture
+                            | crate::shader::DescriptorKind::UniformBuffer
+                    )
+                })
+        {
+            return Ok(false);
+        }
+        let Some(page) = first_page.checked_sub(dispatch.page_table.first_page) else {
+            return Ok(false);
+        };
+        let Some(&base) = self.page_table_entries().get(page as usize) else {
+            return Ok(false);
+        };
+        let Some(device) = base.checked_add(inside).filter(|_| base != 0) else {
+            return Ok(false);
+        };
+        let Some((host, at)) = self.imported_buffer_at(file, offset, length, device) else {
+            return Ok(false);
+        };
+        // The first word never changes after creation. Only GPU commands
+        // touch the second page, so the same allocation can serve every
+        // dispatch even with several command buffers in flight.
+        if self.reduction_page.is_none() {
+            let usage = vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::STORAGE_BUFFER;
+            let local = vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let page = self
+                .mapped_buffer(2 * PAGE_SIZE, usage, true, &[local])
+                .ok()
+                .and_then(|page| {
+                    if let Some(address) = self.buffer_address(page.buffer).filter(|a| *a != 0) {
+                        page.write(0, &(address + PAGE_SIZE).to_le_bytes());
+                        Some((page, address))
+                    } else {
+                        page.destroy(self.device());
+                        None
+                    }
+                });
+            self.reduction_page = Some(page);
+        }
+        let Some(Some((local, address))) = self.reduction_page.as_ref() else {
+            return Ok(false);
+        };
+        let local = local.buffer;
+        let table = PageTable {
+            address: *address,
+            first_page,
+            page_count: 1,
+        };
+        let region = vk::BufferCopy {
+            src_offset: at,
+            dst_offset: PAGE_SIZE + inside,
+            size: length,
+        };
+        self.end_condition();
+        let commands = self.commands()?;
+        let stages = vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST;
+        let earlier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+        // SAFETY: both buffers have transfer usage and live through the
+        // submission. The validated interval fits each, outside rendering.
+        unsafe {
+            let device = self.device();
+            device.cmd_pipeline_barrier(
+                commands,
+                stages,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[earlier],
+                &[],
+                &[],
+            );
+            device.cmd_copy_buffer(commands, host, local, &[region]);
+        }
+        // The normal compute barriers order each transfer with the shader,
+        // including when the dispatch starts a new submission.
+        let original = std::mem::replace(&mut dispatch.page_table, table);
+        let submitted = self.dispatch_deferred(dispatch);
+        dispatch.page_table = original;
+        let reads = submitted?;
+        debug_assert!(reads.is_empty());
+        let commands = self.commands()?;
+        let later = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::MEMORY_WRITE
+                    | vk::AccessFlags::MEMORY_READ
+                    | vk::AccessFlags::HOST_READ,
+            );
+        let back = vk::BufferCopy {
+            src_offset: region.dst_offset,
+            dst_offset: at,
+            size: length,
+        };
+        // SAFETY: reverse the same copy, publish the results to later work
+        // and to host readers waiting for this submission.
+        unsafe {
+            let device = self.device();
+            device.cmd_copy_buffer(commands, local, host, &[back]);
+            device.cmd_pipeline_barrier(
+                commands,
+                vk::PipelineStageFlags::TRANSFER,
+                stages,
+                vk::DependencyFlags::empty(),
+                &[later],
+                &[],
+                &[],
+            );
+        }
+        Ok(true)
     }
 
     /// Record a copy of `bytes` into resident buffer `key` at `at` (before
@@ -9726,6 +9905,9 @@ impl Drop for Renderer {
                 self.gpu.device.free_memory(memory, None);
             }
         }
+        if let Some((page, _)) = self.reduction_page.take().flatten() {
+            page.destroy(self.device());
+        }
         if let Some(table) = self.page_table.take() {
             table.buffer.destroy(&self.gpu.device);
         }
@@ -10532,6 +10714,231 @@ mod tests {
         renderer.release_file_range(file, gap, page);
         assert!(renderer.packed.is_empty());
         assert!(renderer.superseded_spans().2);
+    }
+
+    fn reduction_input() -> Vec<u8> {
+        use echora_shader_abi::PAGE_SIZE;
+        let lo = PAGE_SIZE - 8;
+        let hi = PAGE_SIZE + 8;
+        let mut expected = vec![0xa5; 2 * PAGE_SIZE as usize];
+        let mut put = |at: u64, value: u32| {
+            expected[at as usize..at as usize + 4].copy_from_slice(&value.to_le_bytes())
+        };
+        for at in [lo, hi] {
+            put(at, 10);
+            put(at + 4, 20);
+        }
+        expected
+    }
+
+    // Use the same shader and transfers on a driver allocation and a real
+    // shared file. Return the expected final words, including untouched bytes.
+    fn reduce_pages(renderer: &mut Renderer, address: u64, fd: i32) -> Option<Vec<u8>> {
+        use crate::compute::Dispatch;
+        use echora_shader::compute::{Layout, translate};
+        use echora_shader::decode::{Address, Instruction, Op, Pred, Reg, Space, Src, UniformReg};
+        use echora_shader_abi::{PAGE_SHIFT, PAGE_SIZE};
+        use std::sync::Arc;
+        let guest = 0x3_1234_5000u64;
+        let (table, _) = renderer
+            .set_page_table(
+                (guest >> PAGE_SHIFT) as u32,
+                &[address, address + PAGE_SIZE],
+            )
+            .unwrap();
+        let lo = PAGE_SIZE - 8;
+        let hi = PAGE_SIZE + 8;
+        let atomic = |offset| Op::Atomic {
+            d: Reg::ZERO,
+            space: Space::Global,
+            address: Address {
+                reg: Reg::ZERO,
+                wide: true,
+                scale: 1,
+                uniform: Some((UniformReg(8), true)),
+                offset,
+            },
+            data: Reg(3),
+            compare: None,
+            operation: 0,
+            kind: 0,
+        };
+        let code = [
+            Op::Mov {
+                d: Reg(3),
+                src: Src::Imm(2),
+                lanes: 15,
+            },
+            Op::Uldc {
+                d: UniformReg(8),
+                src: Src::Const { bank: 0, offset: 0 },
+                size: 5,
+            },
+            atomic(0),
+            atomic(4),
+            Op::Exit {
+                condition: Pred::TRUE,
+            },
+        ]
+        .map(|op| Instruction {
+            raw: 0,
+            guard: Pred::TRUE,
+            uniform: matches!(op, Op::Uldc { .. }),
+            op,
+        });
+        let stage = Arc::new(translate(&code, &Layout::workgroup([1, 1, 1])).unwrap());
+        let binding = stage.descriptors[0].binding;
+        let program = renderer.create_program(vec![stage]).unwrap();
+        let mut dispatch = Dispatch {
+            program: &program,
+            groups: [3, 1, 1],
+            uniforms: FastMap::default(),
+            storage: FastMap::default(),
+            storage_in_place: FastMap::default(),
+            textures: FastMap::default(),
+            images: FastMap::default(),
+            image_formats: FastMap::default(),
+            indirect: None,
+            page_table: table,
+            pool: Default::default(),
+        };
+        let edge = guest + PAGE_SIZE - 4;
+        assert!(
+            !renderer
+                .dispatch_local_reduction(&mut dispatch, edge..edge + 8, fd, lo + 4)
+                .unwrap()
+        );
+        let start = guest + hi;
+        let range = start..start + 8;
+        // An offset in the correct file but on the wrong page, a missing
+        // page, or a different table cannot stand in for the guest mapping.
+        for (bad, offset) in [
+            (range.clone(), lo),
+            (range.clone(), hi + 4),
+            (start + PAGE_SIZE..start + PAGE_SIZE + 8, hi),
+            (start + 1..start + 9, hi + 1),
+        ] {
+            assert!(
+                !renderer
+                    .dispatch_local_reduction(&mut dispatch, bad, fd, offset)
+                    .unwrap()
+            );
+        }
+        dispatch.page_table.first_page += 1;
+        assert!(
+            !renderer
+                .dispatch_local_reduction(&mut dispatch, range, fd, hi)
+                .unwrap()
+        );
+        dispatch.page_table = table;
+        for (n, at) in [lo, lo, hi, lo, hi, hi, lo].into_iter().enumerate() {
+            let va = guest + at;
+            dispatch.uniforms.insert(binding, va.to_le_bytes().to_vec());
+            if n == 3 {
+                renderer.dispatch_deferred(&dispatch).unwrap();
+                renderer.submit_frame().unwrap();
+            } else if !renderer
+                .dispatch_local_reduction(&mut dispatch, va..va + 8, fd, at)
+                .unwrap()
+            {
+                assert_eq!(n, 0);
+                renderer.destroy_program(program).unwrap();
+                return None;
+            }
+            assert_eq!(dispatch.page_table, table);
+        }
+        renderer.flush().unwrap();
+        renderer.destroy_program(program).unwrap();
+        let mut expected = reduction_input();
+        for (at, count) in [(lo, 4), (hi, 3)] {
+            for (index, initial) in [10u32, 20].into_iter().enumerate() {
+                let i = at as usize + index * 4;
+                expected[i..i + 4].copy_from_slice(&(initial + count * 6).to_le_bytes());
+            }
+        }
+        Some(expected)
+    }
+
+    #[test]
+    fn local_reductions_preserve_neighbors_and_restore_the_page_table() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        if renderer.gpu.shader_objects().is_err() || !renderer.gpu.buffer_device_address {
+            return;
+        }
+        let input = reduction_input();
+        let key = 1;
+        let file = 23;
+        // Exercise real transfers and atomics on systems without udmabuf.
+        // Give the span sole ownership of a resident buffer during dispatch.
+        renderer.resident_buffer(key, input.len() as u64).unwrap();
+        renderer.upload_resident(key, 0, &input).unwrap();
+        let address = renderer.resident_address(key).unwrap();
+        let (buffer, memory, size) = renderer.resident.remove(&key).unwrap();
+        renderer.addressed.push(AddressedSpan {
+            file,
+            start: 0,
+            size,
+            buffer,
+            memory,
+            address,
+            #[cfg(target_os = "linux")]
+            imported: 0,
+        });
+        let Some(expected) = reduce_pages(&mut renderer, address, file) else {
+            return;
+        };
+        let span = renderer.addressed.pop().unwrap();
+        renderer
+            .resident
+            .insert(key, (span.buffer, span.memory, span.size));
+        let token = renderer.read_resident(key, 0, size).unwrap();
+        renderer.flush().unwrap();
+        let actual = renderer.take_reads(&[token]).remove(&token).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual.iter().zip(&expected).position(|(a, b)| a != b), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_reductions_order_repeated_dispatches_and_preserve_neighbors() {
+        use echora_shader_abi::PAGE_SIZE;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::FileExt;
+        let Ok(gpu) = Gpu::new() else { return };
+        if gpu.shader_objects().is_err() || !gpu.buffer_device_address {
+            return;
+        }
+        // SAFETY: valid name and flags. File owns the descriptor hereafter.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"echora-reduction".as_ptr(),
+                libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC,
+            )
+        };
+        assert!(fd >= 0);
+        let backing = unsafe { std::fs::File::from_raw_fd(fd) };
+        backing.set_len(2 * PAGE_SIZE).unwrap();
+        // SAFETY: the file is open and permits seals.
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) },
+            0
+        );
+        let mut renderer = Renderer::new(gpu).unwrap();
+        let Some(address) = renderer
+            .address_span(backing.as_raw_fd(), 0, 2 * PAGE_SIZE)
+            .unwrap()
+        else {
+            return;
+        };
+        backing.write_all_at(&reduction_input(), 0).unwrap();
+        let Some(expected) = reduce_pages(&mut renderer, address, fd) else {
+            return;
+        };
+        let mut actual = vec![0; expected.len()];
+        backing.read_exact_at(&mut actual, 0).unwrap();
+        assert_eq!(actual.iter().zip(&expected).position(|(a, b)| a != b), None);
     }
 
     #[test]
