@@ -1301,6 +1301,13 @@ fn upload_band_rows(row_bytes: u64, row_alignment: u32) -> u32 {
     (RING_SIZE / row_bytes / group * group) as u32
 }
 
+/// The operation that consumes a guest's indirect count before the
+/// resulting arguments are read by a draw or dispatch.
+pub(crate) enum CountReader {
+    Compute,
+    Copy,
+}
+
 impl Renderer {
     pub fn new(gpu: Gpu) -> Result<Self, String> {
         let gpu = std::sync::Arc::new(gpu);
@@ -7494,6 +7501,53 @@ impl Renderer {
         self.memory_barrier()
     }
 
+    /// Order writes to indirect counts before expanding or copying them.
+    /// A full barrier already covers both paths. Check before asking for
+    /// the command buffer, which invalidates that state for the next use.
+    /// Each path still needs its own barrier after writing the arguments.
+    #[track_caller]
+    pub(crate) fn count_commands(
+        &mut self,
+        reader: CountReader,
+    ) -> Result<vk::CommandBuffer, String> {
+        let ordered = self.recording && self.full_barrier_recorded;
+        let commands = self.commands()?;
+        let (stage, access) = match reader {
+            CountReader::Compute => {
+                // Otherwise a previous condition could gate the count program.
+                self.end_condition();
+                (
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::AccessFlags::SHADER_READ,
+                )
+            }
+            CountReader::Copy => (
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_READ,
+            ),
+        };
+        if !ordered {
+            let written = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(access);
+            // SAFETY: recording outside rendering. Both operations run
+            // on the same graphics and compute queue as earlier writes.
+            unsafe {
+                self.gpu.device.cmd_pipeline_barrier(
+                    commands,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    stage,
+                    vk::DependencyFlags::empty(),
+                    &[written],
+                    &[],
+                    &[],
+                );
+            }
+            *self.stats.entry("stat: barriers in draw").or_default() += 1;
+        }
+        Ok(commands)
+    }
+
     /// A full memory barrier; everything written before is visible after.
     #[track_caller]
     pub(crate) fn memory_barrier(&mut self) -> Result<(), String> {
@@ -10540,6 +10594,60 @@ mod tests {
         }
         let reads = renderer.take_reads(&[token]);
         assert_eq!(reads[&token], 0x1234_5678_u32.to_le_bytes());
+    }
+
+    #[test]
+    fn only_an_immediately_preceding_full_barrier_orders_an_indirect_count() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        let (source, _) = renderer.resident_buffer(1, 16).unwrap();
+        let mut reads = Vec::new();
+        for compute in [false, true] {
+            if compute && !renderer.gpu.buffer_device_address {
+                continue;
+            }
+            for (count, already_ordered) in [(17u32, true), (73, false), (9, true)] {
+                renderer.guest_barrier(0x11).unwrap();
+                renderer.fill_resident(1, 0, 4, count).unwrap();
+                let words = [0u32, 1, 1].map(u32::to_le);
+                let target = renderer
+                    .ring_upload(crate::draw::words_as_bytes(&words), 16)
+                    .unwrap();
+                if already_ordered {
+                    renderer.guest_barrier(0x12).unwrap();
+                }
+                let key = "stat: barriers in draw";
+                let before = renderer.stats.get(key).copied().unwrap_or(0);
+                if compute {
+                    assert!(
+                        renderer
+                            .bounded_indirect(
+                                (source, 0),
+                                target,
+                                crate::mesh_count::IndirectCounts::Mesh
+                            )
+                            .unwrap()
+                    );
+                } else {
+                    renderer
+                        .copy_indirect_counts((source, 0), target, 4)
+                        .unwrap();
+                }
+                assert_eq!(
+                    renderer.stats[key] - before,
+                    if already_ordered { 1 } else { 2 }
+                );
+                reads.push((renderer.defer_ring_read(target.1, 12), count));
+            }
+        }
+        renderer.flush().unwrap();
+        let tokens: Vec<_> = reads.iter().map(|&(token, _)| token).collect();
+        let copied = renderer.take_reads(&tokens);
+        for (token, count) in reads {
+            let expected = [count, 1, 1].map(u32::to_le);
+            assert_eq!(copied[&token], crate::draw::words_as_bytes(&expected));
+        }
     }
 
     #[test]

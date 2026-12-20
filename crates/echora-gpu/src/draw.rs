@@ -2158,7 +2158,7 @@ impl Renderer {
         (ring, at): (vk::Buffer, u64),
         size: u64,
     ) -> Result<(), String> {
-        let commands = self.commands()?;
+        let commands = self.count_commands(crate::renderer::CountReader::Copy)?;
         let copy = vk::BufferCopy {
             src_offset: offset,
             dst_offset: at,
@@ -2167,22 +2167,8 @@ impl Renderer {
         let barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ);
-        // The count an earlier pass wrote is read by the copy.
-        let written = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
         // SAFETY: recording, outside rendering; both ranges exist.
         unsafe {
-            *self.stats.entry("stat: barriers in draw").or_default() += 1;
-            self.gpu.device.cmd_pipeline_barrier(
-                commands,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[written],
-                &[],
-                &[],
-            );
             self.gpu
                 .device
                 .cmd_copy_buffer(commands, buffer, ring, &[copy]);
