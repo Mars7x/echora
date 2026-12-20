@@ -1304,6 +1304,11 @@ impl UniformDefinitions {
             return None;
         }
         let pointer = Self::pointer_word(base)?;
+        // The high addition must still be able to read the original
+        // high word after this instruction writes its low result.
+        if d.0 == pointer + 1 {
+            return None;
+        }
         let base = self.pointers[usize::from(pointer)]?;
         Some(PointerCarry {
             base,
@@ -1728,7 +1733,7 @@ mod uniform_range_tests {
             condition: Pred::TRUE,
         });
         let write = store(Reg(2), false, 0);
-        for base_register in [4, 8] {
+        for base_register in [3, 4, 8] {
             let mut base = load(base_register, 32, 5);
             base.guard = Pred::TRUE;
             let low = uniform(Op::Iadd3 {
@@ -1762,6 +1767,15 @@ mod uniform_range_tests {
                 extended: true,
             });
             for low in [low, shifted_low] {
+                if base_register == 3 {
+                    // The low sum replaces UR4, the high half of UR3:UR4.
+                    // The high addition now reads the sum in place of the
+                    // original high word, even though its carry is intact.
+                    assert!(
+                        UniformWriteRanges::compile_reaching(&[base, low, high, write]).is_none()
+                    );
+                    continue;
+                }
                 // The call goes straight to the exit on lanes that take it.
                 let plan =
                     UniformWriteRanges::compile_reaching(&[base, low, call(32), high, write, exit])
