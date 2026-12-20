@@ -236,6 +236,7 @@ const SPLIT_PROGRAMS: &[(&str, Generator)] = &[
 /// `SPLIT_PROGRAMS`.
 const OTHER_PROGRAMS: &[(&str, Generator)] = &[
     ("flag", flag_code),
+    ("byte_runs", byte_run_code),
     ("fp_status", fp_status_code),
     ("vector_unary", vector_unary_code),
     ("vector_int", vector_int_code),
@@ -1045,6 +1046,118 @@ fn main() {
     golden(&out_dir);
     if std::env::var_os("CARGO_FEATURE_CODESIZE").is_some() {
         codesize(&out_dir);
+    }
+}
+
+/// Unrolled four-byte and eight-byte comparisons for tests/byte_runs.rs. A call to
+/// each variant makes it eligible for the structured emitter as well.
+fn byte_run_code(out: &mut String) {
+    const BASE: u64 = 0x280_0000;
+    let mut words = Vec::new();
+    let mut entries = Vec::new();
+    for width in [4, 8] {
+        for (select, clear, terminate, ccmp) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, true, false),
+            (true, true, true, true),
+        ] {
+            // Keep the comparisons together within one dispatch window.
+            words.resize(words.len().next_multiple_of(128), 0xd503_201f);
+            // Put the last case's zero-result arms in a separate window.
+            if width == 8 && ccmp {
+                words.resize(words.len() + 52, 0xd503_201f);
+            }
+            entries.push(BASE + 4 * words.len() as u64);
+            words.extend([0x9400_0002, 0xd400_00e1]); // BL comparison; SVC #7
+            let mut exits = Vec::new();
+            let mut clear_result = Vec::new();
+            for offset in 0..width {
+                words.push(0x3940_000b | (offset << 10)); // LDRB W11, [X0, offset]
+                if clear {
+                    clear_result.push(words.len());
+                    words.push(0x3400_000b); // CBZ W11, clear
+                }
+                words.push(0x3940_002e | (offset << 10)); // LDRB W14, [X1, offset]
+                words.push(0x6b0e_017f); // CMP W11, W14
+                if select {
+                    words.push(0x5a85_84af); // CSNEG W15, W5, W5, HI
+                    words.push(0x1a8f_014a); // CSEL W10, W10, W15, EQ
+                }
+                if ccmp && (width == 4 || offset == 0) {
+                    words.push(0x7100_017f); // CMP W11, #0
+                    words.push(0x7a4e_116b); // CCMP W11, W14, #11, NE
+                } else if terminate {
+                    exits.push(words.len());
+                    words.push(0x3400_000b); // CBZ W11, return
+                    words.push(0x6b0e_017f); // CMP W11, W14
+                }
+                exits.push(words.len());
+                words.push(0x5400_0001); // B.NE return
+            }
+            words.push(0x5280_0e2c); // MOV W12, #113 (no branch taken)
+            for i in exits {
+                let skip = words.len() - i;
+                words[i] |= (skip as u32) << 5;
+            }
+            words.push(0xd65f_03c0); // RET
+            for i in clear_result {
+                let skip = (words.len() - i) as u32;
+                words[i] |= skip << 5;
+                words.push(0x2a1f_03ea); // MOV W10, WZR
+                words.push(0x1400_0000 | (skip.wrapping_neg() & 0x03ff_ffff)); // B right load
+            }
+        }
+    }
+    let region = CodeRegion {
+        name: "byte_runs".into(),
+        base: BASE,
+        bytes: words
+            .iter()
+            .flat_map(|word: &u32| word.to_le_bytes())
+            .collect(),
+    };
+    let translation = discover(&[region], &entries, words.len()).expect("byte runs");
+    writeln!(out, "pub const BASE: u64 = {BASE:#x};").expect("write");
+    writeln!(out, "pub const ENTRIES: &[u64] = &{entries:#x?};").expect("write");
+    writeln!(out, "pub const WORDS: &[u32] = &{words:#x?};").expect("write");
+    for (name, functions) in [("windows", false), ("structured", true)] {
+        let (root, regions) = emit_rust_split_with(
+            &translation,
+            16,
+            EmitOptions {
+                functions,
+                function_table: functions,
+                call_summaries: functions,
+                transitive_summaries: functions,
+                regalloc: functions,
+                regalloc_lazy_pc: functions,
+                window_memory: true,
+                split_ticks: true,
+                untagged_blocks: true,
+                fused_flags: true,
+                ..EmitOptions::default()
+            },
+        );
+        let runs = regions
+            .iter()
+            .map(|(_, source)| source.matches("'bytes: {").count())
+            .sum::<usize>();
+        assert!(
+            regions
+                .iter()
+                .any(|(_, text)| text.contains("load_u64(left)"))
+        );
+        assert!(
+            regions
+                .iter()
+                .any(|(_, text)| text.contains("load_u32(left)"))
+        );
+        writeln!(out, "pub mod {name} {{\npub const RUNS: usize = {runs};").expect("write");
+        for (region, source) in regions {
+            writeln!(out, "pub mod gen_r_{region:x} {{\n{source}\n}}").expect("write");
+        }
+        writeln!(out, "{root}\n}}").expect("write");
     }
 }
 

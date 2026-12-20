@@ -24,6 +24,8 @@ const WINDOW_BITS: u32 = 12;
 /// otherwise produce single functions too large to compile in bounded memory.
 pub(crate) const SPLIT_WINDOW_BITS: u32 = 10;
 
+#[path = "byte_runs.rs"]
+mod byte_runs;
 #[path = "regalloc.rs"]
 mod regalloc;
 pub use regalloc::{
@@ -6051,7 +6053,7 @@ fn emit_function(
 ) {
     let mut cases = String::new();
     let outer = IN_FUNCTION.replace(true);
-    emit_split_cases(&mut cases, blocks, inlined, spin_heads);
+    emit_split_cases(&mut cases, blocks, inlined, spin_heads, &BTreeMap::new());
     IN_FUNCTION.set(outer);
     cases.push_str("            _ => return Ok(()),\n");
     let locals = RegisterLocals::of(&cases);
@@ -6269,8 +6271,9 @@ fn emit_split_cases(
     blocks: &[BasicBlock],
     inlined: &BTreeSet<u64>,
     spin_heads: &BTreeSet<u64>,
+    runs: &BTreeMap<u64, byte_runs::Run>,
 ) {
-    let bodies: BTreeMap<u64, String> = blocks
+    let mut bodies: BTreeMap<u64, String> = blocks
         .iter()
         .map(|block| {
             let mut body = String::new();
@@ -6347,6 +6350,19 @@ fn emit_split_cases(
             )
             .unwrap();
         }
+        // The fast arm covers the entire comparison run. Preserve the
+        // ordinary arm for short budgets and the original entry points
+        // for branches or boundary restarts in the middle of the run.
+        let run = runs.get(&block.start);
+        if let Some(run) = run {
+            writeln!(output,"                if m.steps + {} <= m.stop.load(std::sync::atomic::Ordering::Relaxed) {{",run.longest).unwrap();
+            let original = bodies
+                .insert(block.start, run.body("m.steps"))
+                .expect("every block in the window has a body");
+            expand_block_copying(output, &bodies, inlined, block.start, &mut None);
+            bodies.insert(block.start, original);
+            output.push_str("                } else {\n");
+        }
         // Spin-wait heads keep their dispatch (`crate::spin`).
         let mut copying =
             (THREADED_SUCCESSORS.get() && !spin_heads.contains(&block.start)).then(|| Copying {
@@ -6360,6 +6376,9 @@ fn emit_split_cases(
             output.push_str(&arm_charges(&arm));
         } else {
             expand_block_copying(output, &bodies, inlined, block.start, &mut copying);
+        }
+        if run.is_some() {
+            output.push_str("                }\n");
         }
         if entered.is_some() {
             output.push_str("                }\n");
@@ -6918,7 +6937,9 @@ pub struct EmitOptions {
     /// right after it when NZCV is dead at the end of their block
     /// (`crate::liveness`): the branch tests the operands directly and NZCV
     /// is not computed. Where it is dead, nothing reads it before it is
-    /// written again, so no guest-visible state changes.
+    /// written again, so no guest-visible state changes. Also recognize
+    /// sequences of byte comparisons where each continuing edge makes
+    /// the next comparison overwrite all remaining flags (`byte_runs`).
     pub fused_flags: bool,
     /// With `inline_vector`: check an inlined vector float operation's
     /// operands and results a whole vector at a time
@@ -8619,6 +8640,25 @@ pub fn emit_rust_split_to_regions<E>(
             REGALLOC_CAPPED.with_borrow_mut(BTreeSet::clear);
             region_functions(region, &mut functions_first, &mut resumes);
         }
+        // A short zero-result arm can sit in another window and branch
+        // straight back. Inspect its instructions too. Keep the comparison
+        // itself within its dispatch window so both successors retain
+        // exactly their original entry points or inline expansions.
+        let runs = if SPLIT_TICKS.get()
+            && UNTAGGED_BLOCKS.get()
+            && !DEFERRED_CHARGES.get()
+            && !STEPS_LOCAL.get()
+            && !CACHED_STOP.get()
+        {
+            let mut runs = byte_runs::runs(
+                region_windows.iter().flat_map(|(_, blocks)| blocks.iter()),
+                &spin_heads,
+            );
+            runs.retain(|pc, run| pc >> SPLIT_WINDOW_BITS == (run.next - 4) >> SPLIT_WINDOW_BITS);
+            runs
+        } else {
+            BTreeMap::new()
+        };
         // Where each window's text starts in `source` (`regalloc_crates`).
         let mut window_starts: Vec<(u64, usize)> = Vec::new();
         for (window, blocks) in region_windows {
@@ -8662,7 +8702,7 @@ pub fn emit_rust_split_to_regions<E>(
                     .collect();
                 emit_structured_cases(&mut cases, blocks, analysis, tree, &spin_heads, &skip);
             } else {
-                emit_split_cases(&mut cases, blocks, &inlined, &spin_heads);
+                emit_split_cases(&mut cases, blocks, &inlined, &spin_heads, &runs);
             }
             // Dense dispatch: each arm is the block's offset in the window in
             // instructions; the matched value is the offset rotated right by

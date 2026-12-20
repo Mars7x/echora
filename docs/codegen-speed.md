@@ -2304,3 +2304,34 @@ The `window-memory` and block bookkeeping changes above need
    rebuild on their own.
 3. One full rebuild of the game's translation; compare frames and speed
    with the previous build.
+
+## Short-circuit byte comparisons
+
+With `fused-flags`, a sequence of two to eight consecutive byte comparisons
+can use one computation of the final registers and flags. Each continuing
+edge must prove equality, and every pair must have the same operands,
+destinations and exit. The lifter checks the register dependencies, signed
+result selection, zero-result branches and conditional flag values. A
+zero-result branch can sit in a neighboring dispatch window. The test and
+both loads must still be in the original window for the window optimization.
+
+On x86-64 the four- and eight-pair forms can each use one load per input
+when both loads stay on their respective starting pages. The first differing
+byte or tested terminator chooses the exit. This can fetch extra bytes of
+ordinary RAM on the same page. At a page edge, and on other architectures,
+the scalar path stops loading at the first exit. The selected edge determines
+the exact instruction charge, including any side branch. The original blocks
+remain available for limited budgets, host checks and side entrances.
+Tracing disables the optimization.
+
+In one Linux x86-64 test of the default lift options at region opt-level 1,
+a synthetic table lookup used 15,097 comparison lengths sampled on an
+outdoor route. Fourteen alternating pairs of 271,746 lookups per run
+gave median time reductions of 35.2–35.4% across lower, higher and
+zero-terminated keys. The test compared the final register and stack digest
+and retired instruction counts. These timings cover one search step.
+Full-frame timing also includes guest scheduling and GPU replay.
+
+Run `cargo test -p echora-aot-tests --test byte_runs` to check both window
+and structured emission against the interpreter, including page edges,
+branch outcomes and instruction budgets.

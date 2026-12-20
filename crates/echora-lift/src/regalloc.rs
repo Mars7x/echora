@@ -154,6 +154,7 @@ fn bodies(blocks: &[&BasicBlock], inlined_calls: &BTreeSet<u64>) -> Option<BTree
 /// Writes a lifted function's structured tree.
 struct Emitter<'a> {
     bodies: &'a BTreeMap<u64, String>,
+    byte_runs: &'a BTreeMap<u64, String>,
     successors: &'a BTreeMap<u64, Vec<Option<u64>>>,
     /// The blocks that test the stop word, with the most instructions any
     /// path from their start runs before the next such test or a call.
@@ -193,7 +194,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn body(&self, key: u64) -> &'a str {
-        &self.bodies[&pc_of(key)]
+        self.byte_runs
+            .get(&key)
+            .unwrap_or_else(|| &self.bodies[&pc_of(key)])
     }
 
     /// Marks that what follows runs after the block `key` ended.
@@ -1244,6 +1247,29 @@ fn emit_entered(
             counts.insert(block.start | tag, block.instructions.len() as u64);
         }
     }
+    // The collapsed path has two successors. Keep side entrances and
+    // resume points intact. Only blocks unreachable from every entry
+    // after this rewrite may disappear from this structured function.
+    let runs = byte_runs::runs(own.iter().copied(), &BTreeSet::new());
+    let mut byte_runs = BTreeMap::new();
+    if !runs.is_empty() {
+        for (pc, run) in runs {
+            graph.insert(pc, vec![Some(run.exit), Some(run.next)]);
+            counts.insert(pc, run.longest);
+            byte_runs.insert(pc, run.body("*n"));
+        }
+        let mut live = BTreeSet::new();
+        let mut pending = base.clone();
+        while let Some(pc) = pending.pop() {
+            if live.insert(pc)
+                && let Some(edges) = graph.get(&pc)
+            {
+                pending.extend(edges.iter().flatten().copied());
+            }
+        }
+        graph.retain(|pc, _| live.contains(pc));
+        counts.retain(|pc, _| live.contains(pc));
+    }
     let edges: Vec<(u64, Vec<Option<u64>>)> = graph
         .iter()
         .map(|(key, targets)| (*key, targets.clone()))
@@ -1336,6 +1362,7 @@ fn emit_entered(
             &calls,
             &returns,
             &unique_blocks(own, &emitted),
+            &byte_runs,
             &inlined_calls,
         )
         .map(|entries| (entries, inner));
@@ -1350,6 +1377,7 @@ fn emit_entered(
         &calls,
         &returns,
         &unique_blocks(own, &emitted),
+        &byte_runs,
         &inlined_calls,
     )
     .map(|entries| (entries, inner))
@@ -1957,6 +1985,7 @@ fn emit_tree(
     calls: &BTreeSet<u64>,
     returns: &BTreeSet<u64>,
     unique: &[&BasicBlock],
+    byte_runs: &BTreeMap<u64, String>,
     inlined_calls: &BTreeSet<u64>,
 ) -> Option<Vec<u64>> {
     let mut bodies = bodies(unique, inlined_calls)?;
@@ -2020,6 +2049,7 @@ fn emit_tree(
     };
     let mut emitter = Emitter {
         bodies: &bodies,
+        byte_runs,
         successors: graph,
         checks: &checks,
         sp_checks,
