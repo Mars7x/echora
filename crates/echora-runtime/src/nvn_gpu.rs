@@ -1944,6 +1944,15 @@ fn shader_word(bytes: &[u8], offset: usize) -> Option<u32> {
     ))
 }
 
+/// Indirect workgroup counts replace bytes 4..16 of the driver uniform
+/// on the GPU. Its CPU copy cannot prove a write address using those words.
+fn dispatch_word(bytes: &[u8], offset: u16, indirect_grid: bool) -> Option<u32> {
+    if indirect_grid && (1..16).contains(&offset) {
+        return None;
+    }
+    shader_word(bytes, usize::from(offset))
+}
+
 /// The translator sizes a bank through its last referenced word.
 fn set_shader_word(bytes: &mut [u8], offset: usize, word: u32) {
     if let Some(destination) = bytes.get_mut(offset..offset + 4) {
@@ -8262,7 +8271,11 @@ impl Nvn {
                 indirect.is_none().then_some(groups),
                 |bank, offset| {
                     let binding = uniform_binding(&stage, u32::from(bank))?;
-                    shader_word(uniforms.get(&binding)?, usize::from(offset))
+                    dispatch_word(
+                        uniforms.get(&binding)?,
+                        offset,
+                        indirect.is_some() && grid_uniform == Some(binding),
+                    )
                 },
             )
         } else {
@@ -14553,7 +14566,19 @@ mod program_tests {
 
 #[cfg(test)]
 mod range_tests {
-    use super::{add_range, remove_range};
+    use super::{add_range, dispatch_word, remove_range};
+
+    #[test]
+    fn indirect_dispatch_counts_cannot_bound_gpu_writes() {
+        let bytes = [0xab; 20];
+        for at in [4, 8, 12] {
+            assert_eq!(dispatch_word(&bytes, at, true), None);
+            assert_eq!(dispatch_word(&bytes, at, false), Some(0xabab_abab));
+        }
+        assert_eq!(dispatch_word(&bytes, 0, true), Some(0xabab_abab));
+        assert_eq!(dispatch_word(&bytes, 16, true), Some(0xabab_abab));
+        assert_eq!(dispatch_word(&bytes, 20, true), None);
+    }
 
     #[test]
     fn ranges_merge_and_split() {
