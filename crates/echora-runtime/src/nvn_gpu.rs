@@ -6114,28 +6114,25 @@ impl Nvn {
                     return;
                 }
                 for z in 0..level_depth {
+                    if stride == 0 && 16 % block == 0 {
+                        let from = z as usize * slice_bytes;
+                        crate::nvn_format::unpack_block_linear_slice(
+                            raw.get(layer_base as usize..).unwrap_or_default(),
+                            &mut data[from..from + slice_bytes],
+                            info,
+                            [level_width, level_height],
+                            level_shape,
+                            first_block_row,
+                            z,
+                        );
+                        continue;
+                    }
                     for row in 0..rows {
                         let from = z as usize * slice_bytes + row as usize * row_bytes;
                         let line = &mut data[from..from + row_bytes];
                         let row = first_block_row + row;
                         if stride != 0 {
                             copy_block(line, u64::from(row) * stride);
-                            continue;
-                        }
-                        // Blocks dividing 16 bytes: the row's 16-byte runs.
-                        if 16 % block == 0 {
-                            for (start, offset) in crate::nvn_format::block_linear_row_runs(
-                                info,
-                                level_width,
-                                level_height,
-                                level_shape,
-                                row,
-                                z,
-                            ) {
-                                let start = start as usize;
-                                let end = (start + 16).min(row_bytes);
-                                copy_block(&mut line[start..end], layer_base + offset);
-                            }
                             continue;
                         }
                         // Copy complete blocks at consecutive storage addresses.
