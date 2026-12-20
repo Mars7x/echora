@@ -401,6 +401,7 @@ mod local_calls;
 pub(crate) mod matrix;
 mod memory;
 mod mesh;
+pub mod reduction;
 mod structure;
 mod texture;
 mod uniform_prefix;

@@ -549,6 +549,7 @@ pub struct Backend {
     /// keeps each addressed translation alive.
     handle_reads: HashMap<usize, Arc<shader::handle_reads::HandleReads>>,
     global_writes: HashMap<usize, (shader::handle_reads::GlobalWrites, [u32; 3])>,
+    reductions: HashMap<usize, shader::Reduction>,
     uniform_writes: HashMap<usize, shader::handle_reads::UniformWriteRanges>,
     /// Last unbounded store and bounded writes in submission order.
     unbounded_write_serial: u64,
@@ -999,6 +1000,7 @@ impl Backend {
             fragment_jump_variants: HashMap::default(),
             handle_reads: HashMap::default(),
             global_writes: HashMap::default(),
+            reductions: HashMap::default(),
             uniform_writes: HashMap::default(),
             unbounded_write_serial: 0,
             queue_reads: QueueReads::default(),
@@ -3363,7 +3365,7 @@ impl Nvn {
             compute,
             mesh,
             native_pointers,
-            JumpKey(jump_targets),
+            JumpKey(jump_targets.clone()),
         );
         let parts = (head, sampled_textures, storage_images);
         if let Some(found) = backend.translations.get(TranslationKey::view(&parts)) {
@@ -3599,6 +3601,9 @@ impl Nvn {
             && stage.push_fields & echora_shader_abi::PUSH_PAGE_TABLE_READ_ONLY == 0
         {
             let id = Arc::as_ptr(stage) as usize;
+            if let Some(plan) = shader::Reduction::from_program(&code, jump_targets.as_deref()) {
+                backend.reductions.insert(id, plan);
+            }
             if let Some(writes) = shader::handle_reads::GlobalWrites::from_program(&code) {
                 let local = [compute[0], compute[1], compute[2]].map(|size| size.max(1));
                 backend.global_writes.insert(id, (writes, local));
@@ -8224,7 +8229,37 @@ impl Nvn {
             }
         }
         let groups = [command.x[1], command.x[2], command.x[3]].map(|count| count as u32);
-        let bounded = if writes_page_table {
+        let reduction = if writes_page_table
+            && indirect.is_none()
+            && stage.texture_pool_bindings == 0
+            && stage.descriptors.iter().all(|d| {
+                matches!(
+                    d.kind(),
+                    DescriptorKind::Texture | DescriptorKind::UniformBuffer
+                )
+            })
+            && let Some(plan) = self
+                .gpu
+                .as_ref()
+                .unwrap()
+                .reductions
+                .get(&(Arc::as_ptr(&stage) as usize))
+            && !super::debug_var("ECHORA_LOCAL_REDUCTIONS").is_ok_and(|v| v == "0")
+            && let Some(range) = plan.range(|bank, offset| {
+                let binding = uniform_binding(&stage, u32::from(bank))?;
+                shader_word(uniforms.get(&binding)?, usize::from(offset))
+            })
+            && let Ok(guest) = self.gpu_to_guest(range.start, range.end - range.start)
+            && let Some(shared) =
+                self.shared_table_range(range.start, guest, range.end - range.start)
+        {
+            Some((range, shared))
+        } else {
+            None
+        };
+        let bounded = if let Some((_, shared)) = &reduction {
+            Some(vec![*shared].into())
+        } else if writes_page_table {
             self.compute_shared_writes(
                 &stage,
                 indirect.is_none().then_some(groups),
@@ -8237,7 +8272,7 @@ impl Nvn {
             None
         };
         let backend = self.gpu.as_mut().unwrap();
-        let dispatch = echora_gpu::compute::Dispatch {
+        let mut dispatch = echora_gpu::compute::Dispatch {
             program: &backend.compute_programs[&program_key],
             groups,
             uniforms,
@@ -8270,11 +8305,23 @@ impl Nvn {
             );
             backend.renderer.label(label);
         }
-        let tokens: HashMap<u32, u64> = backend
-            .renderer
-            .dispatch_deferred_with_grid_uniform(&dispatch, grid_uniform)?
-            .into_iter()
-            .collect();
+        let tokens: HashMap<u32, u64> = if let Some((range, shared)) = reduction
+            && !super::debug_var("ECHORA_LOCAL_REDUCTIONS").is_ok_and(|v| v == "bounds")
+            && backend.renderer.dispatch_local_reduction(
+                &mut dispatch,
+                range,
+                shared.file,
+                shared.start,
+            )? {
+            backend.stat("stat: local reductions", 1);
+            HashMap::default()
+        } else {
+            backend
+                .renderer
+                .dispatch_deferred_with_grid_uniform(&dispatch, grid_uniform)?
+                .into_iter()
+                .collect()
+        };
         if writes_page_table {
             let serial = backend.renderer.recorded_serial();
             let uniform_writes = bounded

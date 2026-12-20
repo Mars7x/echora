@@ -322,6 +322,60 @@ frame duration was 0.10 for the current frame and 0.76 for the next.
 This suggests measuring work across present boundaries. It does not
 establish which operation caused the delay.
 
+## Small compute reductions
+
+A saved outdoor route ran one compute program about once a frame. Four
+adjacent words received many atomic additions from the GPU. Those words
+lived in imported system memory. On a Radeon, repeating a synthetic
+four-word floating-point reduction over 96 invocations took 239–264 µs
+per dispatch in system memory and 37–49 µs in local memory, including
+the copies. Each timed batch contained 24 dispatches and ended with a
+wait and a check of all four sums.
+
+The built-in translator recognizes a contiguous run of 32-bit integer
+or floating-point additions. Each operation must discard its return
+value. Its address comes from an unconditional constant-buffer load
+and an optional 64-bit addition with a checked carry chain. Branches
+cannot enter between the load and the last addition. Other global
+accesses, unknown operations, unresolved jumps and calls disqualify a
+program. Indirect dispatches and writable resource descriptors also
+keep the ordinary path.
+
+The runtime resolves the interval from the bound uniform bytes and
+checks the page table against the imported file. The renderer copies
+a single aligned interval to device-local memory, executes the original
+shader with a private one-page mapping and copies the result back.
+The two [buffer copies](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdCopyBuffer.html)
+and the dispatch use [memory barriers](https://docs.vulkan.org/guide/latest/synchronization_examples.html)
+in the same queue. Crossing a page, changing a mapping or failing to
+allocate the local page leaves the original dispatch in place. The CPU
+still waits for the submission that contains the final write.
+
+On the saved route with detailed GPU timestamps between presents 4,000
+and 4,655, that program went from 2.101 to 0.255 ms per present. The
+total exclusive GPU time fell from 28.22 to 26.27 ms. The runs averaged
+2,798 and 2,819 draws per present. Over 3,800–4,600, throughput rose
+from 9.24 to 9.52 FPS with timing enabled. These measurements include
+the experimental mode for uniform reads after stores of unknown size.
+The CPU still limits performance, and shader timings alone cannot
+predict the frame rate.
+
+With the default bounds checks and GPU timestamps off, one pair on the
+same executable measured 10.72 FPS with local reductions disabled and
+10.96 with them enabled over presents 3,800–4,600. The 95th percentile
+fell from 112.48 to 110.87 ms. The loading transitions before this
+window occurred more than 400 presents apart. The shared transition at
+3,941 took 436 and 421 ms. More pairs would help estimate the size of
+the throughput gain.
+
+The synthetic integer and floating-point dispatches passed on RADV
+with the Khronos 1.4.313 layer and [synchronization validation](https://vulkan.lunarg.com/doc/view/1.4.313.0/linux/antora/guide/latest/validation_overview.html)
+enabled. The integer test also checked the bytes around the sums and
+the original page table. The distribution's 1.3.275 layer crashed in
+shader object creation on the same hardware, before execution. The
+backtrace ended in the layer during `vkCreateShadersEXT`. The tests
+also ran with a software Vulkan device.
+
 ## Repeated streaming decompression
 
 With the saved route and profiling starting at present 3,800, the host
