@@ -43,6 +43,34 @@ pub(super) struct DrawBindings {
     stage_variants: Vec<Arc<Translated>>,
     /// Stage index, driver constant offset, GPU address and size.
     storage_entries: Vec<(usize, u32, u64, u64)>,
+    storage: echora_gpu::FastMap<(usize, u32), Vec<u8>>,
+    storage_in_place: echora_gpu::FastMap<(usize, u32), (vk::Buffer, u64, u64)>,
+    uniforms_in_place: echora_gpu::FastMap<(usize, u32), (vk::Buffer, u64, u64)>,
+    storage_written: HashMap<(usize, u32), (u64, u64)>,
+    sampled_textures: [Vec<shader::SampledTexture>; 3],
+}
+
+impl DrawBindings {
+    /// Keep allocation capacity across draws. Clear all bindings even when
+    /// a draw returns early, before the next program can reuse these slots.
+    fn clear(&mut self) {
+        self.spare_uniforms
+            .extend(self.uniforms.drain().map(|(_, mut bytes)| {
+                bytes.clear();
+                bytes
+            }));
+        self.guest_uniforms.clear();
+        self.textures.clear();
+        self.stage_variants.clear();
+        self.storage_entries.clear();
+        self.storage.clear();
+        self.storage_in_place.clear();
+        self.uniforms_in_place.clear();
+        self.storage_written.clear();
+        for stage in &mut self.sampled_textures {
+            stage.clear();
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1785,6 +1813,143 @@ fn storage_contains(base: u64, size: u64, address: u64, length: u64) -> bool {
         .is_some_and(|end| end <= size)
 }
 
+/// Queue-local fixed-function state decoded when the guest binds it.
+/// Keep the original commands alongside it for logging and capture. The
+/// viewport, stencil reference and masks, and blend constants are dynamic.
+#[derive(Clone, Debug)]
+pub(super) struct RasterBindings {
+    cull: u64,
+    front_face: u64,
+    polygon: (vk::PolygonMode, bool),
+    depth_test: bool,
+    depth_write: bool,
+    depth_compare: vk::CompareOp,
+    stencil_test: bool,
+    stencil: [StencilFace; 2],
+    alpha_to_coverage: bool,
+    logic_op: u64,
+    blends: [Blend; MAX_COLOR_TARGETS],
+    unknown_factors: Vec<(usize, [u64; 4])>,
+}
+
+impl Default for RasterBindings {
+    fn default() -> Self {
+        Self {
+            cull: 0,
+            front_face: 1,
+            polygon: polygon_raster(2, 0),
+            depth_test: false,
+            depth_write: true,
+            depth_compare: compare_op(2),
+            stencil_test: false,
+            stencil: Self::stencil_ops(&BTreeMap::new()),
+            alpha_to_coverage: false,
+            logic_op: 3,
+            blends: [Blend::default(); MAX_COLOR_TARGETS],
+            unknown_factors: Vec::new(),
+        }
+    }
+}
+
+impl RasterBindings {
+    fn stencil_ops(props: &BTreeMap<String, super::Args>) -> [StencilFace; 2] {
+        std::array::from_fn(|face| {
+            let function = super::stencil_face_property(props, "StencilFunc", face);
+            let ops = super::stencil_face_property(props, "StencilOp", face);
+            StencilFace {
+                fail: ops.map_or(vk::StencilOp::KEEP, |args| stencil_op(args.x[1])),
+                depth_fail: ops.map_or(vk::StencilOp::KEEP, |args| stencil_op(args.x[2])),
+                pass: ops.map_or(vk::StencilOp::KEEP, |args| stencil_op(args.x[3])),
+                compare: function.map_or(vk::CompareOp::ALWAYS, |args| compare_op(args.x[1])),
+                compare_mask: 0,
+                write_mask: 0,
+                reference: 0,
+            }
+        })
+    }
+
+    pub(super) fn bind(&mut self, kind: &'static str, command: &Command) -> &'static str {
+        static EMPTY: BTreeMap<String, super::Args> = BTreeMap::new();
+        let props = command.states.first().unwrap_or(&EMPTY);
+        let value = |name: &str, default| props.get(name).map_or(default, |args| args.x[0]);
+        macro_rules! keys {
+            ($name:literal, $($slot:literal),*) => {
+                [$(concat!($name, "/", $slot)),*]
+            };
+        }
+        match kind {
+            "BindPolygonState" => {
+                self.polygon =
+                    polygon_raster(value("PolygonMode", 2), value("PolygonOffsetEnables", 0));
+                self.cull = value("CullFace", 0);
+                self.front_face = value("FrontFace", 1);
+            }
+            "BindDepthStencilState" => {
+                self.depth_test = value("DepthTestEnable", 0) != 0;
+                self.depth_write = value("DepthWriteEnable", 1) != 0;
+                self.depth_compare = compare_op(value("DepthFunc", 2));
+                self.stencil_test = value("StencilTestEnable", 0) != 0;
+                self.stencil = Self::stencil_ops(props);
+            }
+            "BindMultisampleState" => {
+                self.alpha_to_coverage = value("AlphaToCoverageEnable", 0) != 0;
+            }
+            "BindColorState" => {
+                self.logic_op = value("LogicOp", 3);
+                let keys = keys!("BlendEnable", 0, 1, 2, 3, 4, 5, 6, 7);
+                for (blend, key) in self.blends.iter_mut().zip(keys) {
+                    blend.enable = props.get(key).is_some_and(|args| args.x[1] as u8 != 0);
+                }
+            }
+            "BindChannelMaskState" => {
+                let keys = keys!("ChannelMask", 0, 1, 2, 3, 4, 5, 6, 7);
+                for (blend, key) in self.blends.iter_mut().zip(keys) {
+                    blend.write_mask = props
+                        .get(key)
+                        .map_or(vk::ColorComponentFlags::RGBA, channel_write_mask);
+                }
+            }
+            "BindBlendState" => {
+                let slot = value("BlendTarget", 0);
+                if slot < MAX_COLOR_TARGETS as u64 {
+                    self.bind_blend(slot as usize, props);
+                }
+                return bind_key(kind, None, slot);
+            }
+            _ => unreachable!(),
+        }
+        kind
+    }
+
+    /// A blend bind replaces only the selected target's factors and equations.
+    /// Per-target enables and masks come from separate state objects.
+    fn bind_blend(&mut self, slot: usize, props: &BTreeMap<String, super::Args>) {
+        let blend = &mut self.blends[slot];
+        *blend = Blend {
+            enable: blend.enable,
+            write_mask: blend.write_mask,
+            ..Default::default()
+        };
+        self.unknown_factors.retain(|(target, _)| *target != slot);
+        if let Some(func) = props.get("BlendFunc") {
+            if let [Some(src), Some(dst), Some(src_alpha), Some(dst_alpha)] =
+                func.x.map(blend_factor)
+            {
+                blend.color.0 = src;
+                blend.color.1 = dst;
+                blend.alpha.0 = src_alpha;
+                blend.alpha.1 = dst_alpha;
+            } else {
+                self.unknown_factors.push((slot, func.x));
+            }
+        }
+        if let Some(equation) = props.get("BlendEquation") {
+            blend.color.2 = blend_op(equation.x[0]);
+            blend.alpha.2 = blend_op(equation.x[1]);
+        }
+    }
+}
+
 /// The SDK selects the polygon offset enable bit for the raster mode.
 fn polygon_raster(mode: u64, offset_enables: u64) -> (vk::PolygonMode, bool) {
     let (mode, bit) = match mode {
@@ -2003,17 +2168,10 @@ impl Nvn {
         {
             return Ok((width, height, format));
         }
-        let (width, height) = self.texture_extent(texture)?;
-        let object = self.object(texture, "Texture")?;
-        let target = object
-            .builder
-            .get("Target")
-            .map_or(1, |value| value.x[0] as u32);
-        let (height, _) = texture_height_and_depth(target, height, 1);
-        let format = object
-            .builder
-            .get("Format")
-            .map_or(0, |value| value.x[0] as u32);
+        let properties = self.texture_properties(texture)?;
+        let (width, height) = properties.extent(texture)?;
+        let (height, _) = texture_height_and_depth(properties.target, height, 1);
+        let format = properties.format.unwrap_or(0) as u32;
         let vk_format =
             vk_format(format).ok_or_else(|| format!("render target format {format}"))?;
         Ok((width, height, vk_format))
@@ -4518,10 +4676,8 @@ impl Nvn {
         if !super::mip_targets() {
             return 1;
         }
-        self.objects
-            .get(&texture)
-            .and_then(|object| object.builder.get("Levels"))
-            .map_or(1, |value| (value.x[0] as u32).clamp(1, 16))
+        self.texture_properties(texture)
+            .map_or(1, |properties| properties.levels.clamp(1, 16))
     }
 
     /// Guest address of a texture object's storage. A virtual pool has no
@@ -4530,7 +4686,7 @@ impl Nvn {
     /// A texture's storage and NVN format: what tells two textures over one
     /// structure (or one memory) apart.
     pub(super) fn texture_identity(&self, texture: u64) -> Option<(u64, u64)> {
-        let format = self.objects.get(&texture)?.builder.get("Format")?.x[0];
+        let format = self.texture_properties(texture).ok()?.format?;
         Some((self.texture_storage(texture)?, format))
     }
 
@@ -5397,17 +5553,14 @@ impl Nvn {
             }
         }
         let object = self.object(texture, "Texture")?;
-        let get = |key: &str| object.builder.get(key).map(|value| value.x[0] as u32);
-        let format = get("Format").unwrap_or(0);
+        let properties = self.texture_properties(texture)?;
+        let format = properties.format.unwrap_or(0) as u32;
         let info =
             crate::nvn_format::info(format).ok_or_else(|| format!("texture format {format}"))?;
-        let width = get("Width").unwrap_or(1);
-        let target = get("Target").unwrap_or(1);
-        let (height, depth_or_layers) = texture_height_and_depth(
-            target,
-            get("Height").unwrap_or(1),
-            get("Depth").unwrap_or(1),
-        );
+        let width = properties.width.unwrap_or(1);
+        let target = properties.target;
+        let (height, depth_or_layers) =
+            texture_height_and_depth(target, properties.height.unwrap_or(1), properties.depth);
         let astc = info.name.starts_with("ASTC");
         let mut vk_format = match vk_format(format) {
             Some(vk_format) => vk_format,
@@ -5472,7 +5625,7 @@ impl Nvn {
             _ => ImageShape::D2 { layers: 1 },
         };
         let (depth, layers) = (shape.depth(), shape.layers());
-        let levels_set = get("Levels").unwrap_or(1);
+        let levels_set = properties.levels;
         let layout = super::texture_layout_layers(
             &object.builder,
             info,
@@ -5555,7 +5708,7 @@ impl Nvn {
         let level_count = if stride != 0 {
             1
         } else {
-            let levels = get("Levels").unwrap_or(1).clamp(1, 16);
+            let levels = levels_set.clamp(1, 16);
             levels.min(32 - width.max(height).max(depth).leading_zeros())
         };
         let compressed_astc = astc_vk_format(format).filter(|&format| {
@@ -6250,19 +6403,14 @@ impl Nvn {
 
     /// Combine the bound depth-stencil state's operations with the current
     /// queue's stencil masks and reference for each face.
-    fn stencil_faces(&self, depth_state: &BTreeMap<String, super::Args>) -> [StencilFace; 2] {
+    fn stencil_faces(&self) -> [StencilFace; 2] {
         std::array::from_fn(|face| {
             let values = self.render.stencil_values[face];
-            let function = super::stencil_face_property(depth_state, "StencilFunc", face);
-            let ops = super::stencil_face_property(depth_state, "StencilOp", face);
             StencilFace {
-                fail: ops.map_or(vk::StencilOp::KEEP, |args| stencil_op(args.x[1])),
-                depth_fail: ops.map_or(vk::StencilOp::KEEP, |args| stencil_op(args.x[2])),
-                pass: ops.map_or(vk::StencilOp::KEEP, |args| stencil_op(args.x[3])),
-                compare: function.map_or(vk::CompareOp::ALWAYS, |args| compare_op(args.x[1])),
                 compare_mask: values.compare_mask,
                 write_mask: values.write_mask,
                 reference: values.reference,
+                ..self.render.raster.stencil[face]
             }
         })
     }
@@ -6582,16 +6730,12 @@ impl Nvn {
     /// The image a texture renders into, with the array layers used by
     /// uploads and sampling.
     fn render_shape(&self, texture: u64) -> ImageShape {
-        let Ok(object) = self.object(texture, "Texture") else {
+        let Ok(properties) = self.texture_properties(texture) else {
             return ImageShape::D2 { layers: 1 };
         };
-        let get = |name: &str| object.builder.get(name).map(|value| value.x[0] as u32);
-        let target = get("Target").unwrap_or(1);
-        let (_, depth) = texture_height_and_depth(
-            target,
-            get("Height").unwrap_or(1),
-            get("Depth").unwrap_or(1),
-        );
+        let target = properties.target;
+        let (_, depth) =
+            texture_height_and_depth(target, properties.height.unwrap_or(1), properties.depth);
         match target {
             0 | 3 => ImageShape::D1 { layers: depth },
             // TARGET_3D: a volume of all its slices (the fog's froxel
@@ -7347,7 +7491,7 @@ impl Nvn {
                     let &handle = self
                         .render
                         .bound_textures
-                        .get(5, u64::from(slot))
+                        .handle(5, u64::from(slot))
                         .ok_or_else(|| {
                             format!("texture 5/{slot} is not bound: {}", layout(self))
                         })?;
@@ -11475,16 +11619,7 @@ impl Nvn {
         }
         let mut bindings = std::mem::take(&mut self.draw_bindings);
         let result = self.gpu_draw_with_bindings(core, command, &mut bindings);
-        bindings
-            .spare_uniforms
-            .extend(bindings.uniforms.drain().map(|(_, mut bytes)| {
-                bytes.clear();
-                bytes
-            }));
-        bindings.guest_uniforms.clear();
-        bindings.textures.clear();
-        bindings.stage_variants.clear();
-        bindings.storage_entries.clear();
+        bindings.clear();
         self.draw_bindings = bindings;
         result
     }
@@ -11739,18 +11874,16 @@ impl Nvn {
             textures,
             stage_variants,
             storage_entries,
+            storage,
+            storage_in_place,
+            uniforms_in_place,
+            storage_written,
+            sampled_textures,
         } = bindings;
         uniforms.reserve(program.uniforms);
         guest_uniforms.reserve(program.uniforms);
         textures.reserve(program.textures);
-        let mut sampled_textures: [Vec<shader::SampledTexture>; 3] = Default::default();
         let mut fragment_constants = None;
-        let mut storage = echora_gpu::FastMap::default();
-        let mut storage_in_place = echora_gpu::FastMap::default();
-        let mut uniforms_in_place = echora_gpu::FastMap::default();
-        // Copied storage buffers a stage writes: guest address and GPU
-        // address, by (stage index, binding).
-        let mut storage_written = HashMap::default();
         let (mut uniform_time, mut texture_time) = Default::default();
         let mut uniform_bytes = 0u64;
         // Time per kind of binding (the statistics' "draw us binding ...").
@@ -11961,7 +12094,7 @@ impl Nvn {
                         let &handle = self
                             .render
                             .bound_textures
-                            .get(u64::from(nvn), u64::from(slot))
+                            .handle(u64::from(nvn), u64::from(slot))
                             .ok_or_else(|| format!("texture {nvn}/{slot} is not bound"))?;
                         if self.is_default_null_texture(handle) {
                             textures.insert(
@@ -12083,7 +12216,7 @@ impl Nvn {
         self.graphics_stage_variants(
             core,
             &program,
-            &sampled_textures,
+            sampled_textures,
             fragment_constants,
             stage_variants,
         )?;
@@ -12766,31 +12899,20 @@ impl Nvn {
             })
             .unwrap_or([0.0, 1.0]);
         // Fixed-function state from the record-time snapshots.
-        let arg = |props: &BTreeMap<String, super::Args>, key: &str, index: usize| {
-            props.get(key).map(|args| args.x[index])
-        };
-        let polygon = self.render.properties("BindPolygonState");
-        let (polygon_mode, offset_enabled) = polygon_raster(
-            arg(polygon, "PolygonMode", 0).unwrap_or(2),
-            arg(polygon, "PolygonOffsetEnables", 0).unwrap_or(0),
-        );
-        let depth_state = self.render.properties("BindDepthStencilState");
-        let color_state = self.render.properties("BindColorState");
-        // NVN uses Vulkan's numbering for the sixteen ROP operations.
-        // COPY selects the ordinary per-target blend and write-mask path.
-        let logic_op = match arg(color_state, "LogicOp", 0).unwrap_or(3) {
+        let raster = &self.render.raster;
+        let (polygon_mode, offset_enabled) = raster.polygon;
+        let logic_op = match raster.logic_op {
             3 => None,
             op @ 0..=15 => Some(vk::LogicOp::from_raw(op as i32)),
             op => return Err(format!("unknown color logic operation {op}")),
         };
-        let mask_state = self.render.properties("BindChannelMaskState");
         let fixed = Fixed {
             topology,
             primitive_restart,
             // ECHORA_GPU_NO_CULL=<fragment key>[,...] (debugging): those
             // programs' draws cull nothing (shows whether culling is what
             // drops a draw's triangles).
-            cull: match arg(polygon, "CullFace", 0).unwrap_or(0) {
+            cull: match raster.cull {
                 _ if draw_var(switches, "ECHORA_GPU_NO_CULL").is_ok_and(|keys| {
                     keys.split(',')
                         .any(|key| key == format!("{:016x}", keys_for_note[1]))
@@ -12810,7 +12932,7 @@ impl Nvn {
             // the other way (tests the facing convention against the
             // picture).
             front_face: match (
-                arg(polygon, "FrontFace", 0).unwrap_or(1),
+                raster.front_face,
                 draw_var_os(switches, "ECHORA_GPU_INVERT_FACE").is_some(),
             ) {
                 (0, false) | (1.., true) => vk::FrontFace::CLOCKWISE,
@@ -12819,18 +12941,18 @@ impl Nvn {
             polygon_mode,
             // ECHORA_GPU_NODEPTH=<fragment key>[,...] (debugging): those
             // programs draw without the depth test.
-            depth_test: arg(depth_state, "DepthTestEnable", 0).unwrap_or(0) != 0
+            depth_test: raster.depth_test
                 && !draw_var(switches, "ECHORA_GPU_NODEPTH").is_ok_and(|keys| {
                     keys.split(',')
                         .any(|key| key == format!("{:016x}", keys_for_note[1]))
                 }),
             // Earlier command archives stored only the fields explicitly
             // set after reset. Use the guest's reset values for absent fields.
-            depth_write: arg(depth_state, "DepthWriteEnable", 0).unwrap_or(1) != 0,
+            depth_write: raster.depth_write,
             // ECHORA_GPU_EQUAL_AS_LEQUAL=<fragment key>[,...] (debugging):
             // those programs' EQUAL depth tests as LESS_OR_EQUAL (tells a
             // depth that differs by rounding from one never written).
-            depth_compare: match compare_op(arg(depth_state, "DepthFunc", 0).unwrap_or(2)) {
+            depth_compare: match raster.depth_compare {
                 vk::CompareOp::EQUAL
                     if draw_var(switches, "ECHORA_GPU_EQUAL_AS_LEQUAL").is_ok_and(|keys| {
                         keys.split(',')
@@ -12875,15 +12997,8 @@ impl Nvn {
                     let float = |index: usize| f32::from_bits(bind.v[index] as u32);
                     [float(1), float(2), float(0)]
                 }),
-            stencil: (arg(depth_state, "StencilTestEnable", 0).unwrap_or(0) != 0)
-                .then(|| self.stencil_faces(depth_state)),
-            // MultisampleState SetAlphaToCoverageEnable(state, enable).
-            alpha_to_coverage: arg(
-                self.render.properties("BindMultisampleState"),
-                "AlphaToCoverageEnable",
-                0,
-            )
-            .is_some_and(|enable| enable != 0),
+            stencil: raster.stencil_test.then(|| self.stencil_faces()),
+            alpha_to_coverage: raster.alpha_to_coverage,
             logic_op,
             // SetBlendColor(cmd, const float rgba[4]): the four floats
             // captured at record time; NVN's default is zero.
@@ -12919,54 +13034,21 @@ impl Nvn {
                 .split(',')
                 .any(|item| item.trim() == format!("{:016x}", keys.1))
         });
-        let mut unknown_factors = Vec::new();
-        let mut blends = [Blend::default(); MAX_COLOR_TARGETS];
-        macro_rules! target_state_keys {
-            ($($slot:literal),*) => {
-                [$([
-                    concat!("BlendEnable/", $slot),
-                    concat!("BindBlendState/", $slot),
-                    concat!("ChannelMask/", $slot),
-                ]),*]
-            };
-        }
-        const TARGET_STATE_KEYS: [[&str; 3]; MAX_COLOR_TARGETS] =
-            target_state_keys!(0, 1, 2, 3, 4, 5, 6, 7);
-        for (blend, [enable_key, state_key, mask_key]) in
-            blends[..bound].iter_mut().zip(TARGET_STATE_KEYS)
-        {
-            // SetBlendEnable(state, index, enable): each index's latest.
-            if let Some(enable) = color_state.get(enable_key) {
-                blend.enable = enable.x[1] as u8 != 0 && !no_blend;
-            }
-            let blend_state = self.render.properties(state_key);
-            if let Some(func) = blend_state.get("BlendFunc") {
-                let factors = func.x.map(blend_factor);
-                if let [Some(src), Some(dst), Some(src_alpha), Some(dst_alpha)] = factors {
-                    blend.color.0 = src;
-                    blend.color.1 = dst;
-                    blend.alpha.0 = src_alpha;
-                    blend.alpha.1 = dst_alpha;
-                } else {
-                    unknown_factors.push(func.x);
-                }
-            }
-            if let Some(equation) = blend_state.get("BlendEquation") {
-                blend.color.2 = blend_op(equation.x[0]);
-                blend.alpha.2 = blend_op(equation.x[1]);
-            }
-            if let Some(mask) = mask_state.get(mask_key) {
-                blend.write_mask = channel_write_mask(mask);
+        let mut blends = raster.blends;
+        if no_blend {
+            for blend in &mut blends[..bound] {
+                blend.enable = false;
             }
         }
         let blends = &blends[..bound];
-        // A target with factors NVN defines but the device path does not
-        // map keeps the default (ONE, ZERO), never a guessed factor.
-        for factors in unknown_factors {
-            self.gpu.as_mut().unwrap().note(format!(
-                "blend factors {factors:#x?} not supported: target drawn unblended (program {:016x})",
-                keys.1
-            ));
+        // Warn only when a target with unknown factors actually participates.
+        for &(target, factors) in &raster.unknown_factors {
+            if target < bound {
+                self.gpu.as_mut().unwrap().note(format!(
+                    "blend factors {factors:#x?} not supported: target drawn unblended (program {:016x})",
+                    keys.1
+                ));
+            }
         }
         if draw_var_os(switches, "ECHORA_GPU_FLOW").is_some() {
             let line = format!(
@@ -14553,6 +14635,46 @@ fn without_vertex_trace_addresses(
 /// (dispatches use their program key).
 fn draw_loop_trace_key(keys: (u64, u64), stage: usize) -> u64 {
     keys.0 ^ keys.1.rotate_left(21) ^ (stage as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::{DrawBindings, shader, vk};
+
+    #[test]
+    fn next_draw_reuses_storage_without_inheriting_descriptors_or_writes() {
+        let mut bindings = DrawBindings::default();
+        let key = (1, 5);
+        let shared = (vk::Buffer::null(), 256, 32);
+        bindings.uniforms.insert(key, vec![4; 32]);
+        bindings.guest_uniforms.insert(key, (0x1000, 32));
+        bindings.storage.insert(key, vec![7; 32]);
+        bindings.storage_entries.push((1, 128, 0x2000, 32));
+        bindings.storage_in_place.insert(key, shared);
+        bindings.uniforms_in_place.insert(key, shared);
+        bindings.storage_written.insert(key, (0x1000, 0x2000));
+        for stage in &mut bindings.sampled_textures {
+            stage.push(shader::SampledTexture {
+                bank: 2,
+                offset: 4,
+                view: 1,
+                sample_type: shader::SampleType::Unsigned,
+            });
+        }
+        let capacity = bindings.uniforms_in_place.capacity();
+        bindings.clear();
+        assert_eq!(bindings.spare_uniforms.len(), 1);
+        assert!(bindings.spare_uniforms[0].is_empty());
+        assert!(bindings.uniforms.is_empty() && bindings.guest_uniforms.is_empty());
+        assert!(bindings.storage.is_empty() && bindings.storage_entries.is_empty());
+        assert!(bindings.uniforms_in_place.is_empty() && bindings.storage_in_place.is_empty());
+        assert!(bindings.storage_written.is_empty());
+        assert!(bindings.sampled_textures.iter().all(Vec::is_empty));
+        assert!(capacity > 0);
+        assert_eq!(bindings.uniforms_in_place.capacity(), capacity);
+        bindings.clear();
+        assert_eq!(bindings.spare_uniforms.len(), 1);
+    }
 }
 
 #[cfg(test)]
@@ -17030,6 +17152,137 @@ mod target_tests {
     }
 
     #[test]
+    fn raster_bindings_replace_only_their_own_fields_and_follow_the_queue() {
+        use super::{Blend, vk};
+        let mut memory = Memory::new(1 << 39);
+        let mut cpu = Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut nvn = Nvn {
+            gpu_checked: true,
+            ..Nvn::default()
+        };
+        let args = |x| Args {
+            x,
+            ..Default::default()
+        };
+        let bind = |nvn: &mut Nvn, guest: &mut Guest, name, props| {
+            nvn.execute_command(
+                &Command {
+                    name,
+                    x: [0; 8],
+                    v: [0; 8],
+                    captured: Vec::new(),
+                    states: vec![props].into(),
+                },
+                guest,
+            )
+            .unwrap();
+        };
+        nvn.switch_render_queue(1, &mut guest).unwrap();
+        let blend = |factors| {
+            BTreeMap::from([
+                ("BlendTarget".into(), args([3, 0, 0, 0])),
+                ("BlendFunc".into(), args(factors)),
+                ("BlendEquation".into(), args([3, 2, 0, 0])),
+            ])
+        };
+        bind(
+            &mut nvn,
+            &mut guest,
+            "nvnCommandBufferBindBlendState",
+            blend([5, 6, 2, 1]),
+        );
+        bind(
+            &mut nvn,
+            &mut guest,
+            "nvnCommandBufferBindColorState",
+            BTreeMap::from([
+                ("BlendEnable/3".into(), args([3, 1, 0, 0])),
+                ("LogicOp".into(), args([7, 0, 0, 0])),
+            ]),
+        );
+        bind(
+            &mut nvn,
+            &mut guest,
+            "nvnCommandBufferBindChannelMaskState",
+            BTreeMap::from([(
+                "ChannelMask/3".into(),
+                Args {
+                    x: [3, 1, 0, 0],
+                    v: [0, 1],
+                },
+            )]),
+        );
+        let saved = nvn.render.raster.blends[3];
+        assert_eq!(nvn.render.raster.blends[0], Blend::default());
+        assert_eq!(nvn.render.raster.logic_op, 7);
+        assert!(saved.enable);
+        assert_eq!(
+            saved.write_mask,
+            vk::ColorComponentFlags::R | vk::ColorComponentFlags::A
+        );
+        assert_eq!(
+            saved.color,
+            (
+                vk::BlendFactor::SRC_ALPHA,
+                vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+                vk::BlendOp::REVERSE_SUBTRACT
+            )
+        );
+        assert_eq!(
+            saved.alpha,
+            (
+                vk::BlendFactor::ONE,
+                vk::BlendFactor::ZERO,
+                vk::BlendOp::SUBTRACT
+            )
+        );
+        nvn.switch_render_queue(2, &mut guest).unwrap();
+        assert_eq!(nvn.render.raster.blends[3], Blend::default());
+        nvn.switch_render_queue(1, &mut guest).unwrap();
+        assert_eq!(nvn.render.raster.blends[3], saved);
+        bind(
+            &mut nvn,
+            &mut guest,
+            "nvnCommandBufferBindBlendState",
+            blend([16, 6, 2, 1]),
+        );
+        assert_eq!(nvn.render.raster.unknown_factors, [(3, [16, 6, 2, 1])]);
+        assert_eq!(nvn.render.raster.blends[3].color.0, vk::BlendFactor::ONE);
+        bind(
+            &mut nvn,
+            &mut guest,
+            "nvnCommandBufferBindBlendState",
+            blend([5, 6, 2, 1]),
+        );
+        assert!(nvn.render.raster.unknown_factors.is_empty());
+        assert_eq!(nvn.render.raster.blends[3], saved);
+        bind(
+            &mut nvn,
+            &mut guest,
+            "nvnCommandBufferBindColorState",
+            BTreeMap::new(),
+        );
+        assert!(!nvn.render.raster.blends[3].enable);
+        assert_eq!(nvn.render.raster.logic_op, 3);
+        assert_eq!(nvn.render.raster.blends[3].write_mask, saved.write_mask);
+        bind(
+            &mut nvn,
+            &mut guest,
+            "nvnCommandBufferBindChannelMaskState",
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            nvn.render.raster.blends[3].write_mask,
+            vk::ColorComponentFlags::RGBA
+        );
+    }
+
+    #[test]
     fn stencil_binds_preserve_settings_for_each_face() {
         use super::vk;
         use crate::nvn::snapshot_states;
@@ -17114,7 +17367,7 @@ mod target_tests {
         nvn.switch_render_queue(2, &mut guest).unwrap();
         assert_eq!(nvn.render.stencil_values[0].write_mask, 0xff);
         nvn.switch_render_queue(1, &mut guest).unwrap();
-        let [front, back] = nvn.stencil_faces(nvn.render.properties("BindDepthStencilState"));
+        let [front, back] = nvn.stencil_faces();
         assert_eq!(front.compare, vk::CompareOp::EQUAL);
         assert_eq!(back.compare, vk::CompareOp::NOT_EQUAL);
         assert_eq!(
@@ -19312,8 +19565,8 @@ mod pool_tests {
             );
             backend.in_place_writes.push(base..base + 0x10);
         }
-        nvn.render.bound_textures.insert((0, 0), 2);
-        nvn.render.bound_textures.insert((0, 1), 9);
+        nvn.render.bound_textures.insert((0, 0), [2, 0, 0]);
+        nvn.render.bound_textures.insert((0, 1), [9, 0, 0]);
 
         let first = nvn.pool_entries(&mut core, 0, &[]).unwrap();
         assert_eq!(first.len(), 2);
@@ -20272,7 +20525,7 @@ mod pool_tests {
         )
         .unwrap();
 
-        assert_eq!(nvn.render.bound_textures.get(0, 1), Some(&handle));
+        assert_eq!(nvn.render.bound_textures.handle(0, 1), Some(&handle));
         assert_eq!(core.memory.read_u64(base + 8).unwrap(), 0);
         assert!(
             nvn.gpu
@@ -20548,7 +20801,7 @@ mod pool_tests {
             counter: Some(0),
         };
         let handle = 19;
-        nvn.render.bound_textures.insert((0, 0), handle);
+        nvn.render.bound_textures.insert((0, 0), [handle, 0, 0]);
         nvn.binding_memo.1.insert(
             handle,
             super::super::ResolvedBinding {
@@ -20699,10 +20952,9 @@ mod replay_input_wait_tests {
     fn bind_uniform(nvn: &mut Nvn, address: u64, size: u64) {
         nvn.render.bound_uniforms.insert(
             (1, 1),
-            command(
-                "nvnCommandBufferBindUniformBuffer",
-                [0, 1, 1, address, size, 0, 0, 0],
-            ),
+            super::super::BindingArgs {
+                x: [0, 1, 1, address, size, 0],
+            },
         );
     }
 
