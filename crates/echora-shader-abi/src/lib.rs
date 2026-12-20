@@ -284,6 +284,14 @@ pub struct Translated {
     pub texture_pool_bindings: u32,
 }
 
+impl Translated {
+    /// Whether the stage may store through the guest page table. A
+    /// translator must explicitly rule writes out for a table user.
+    pub fn may_write_page_table(&self) -> bool {
+        self.push_fields & PUSH_PAGE_TABLE != 0 && self.push_fields & PUSH_PAGE_TABLE_READ_ONLY == 0
+    }
+}
+
 /// The push-constant block every translated program shares, 128 bytes at
 /// offset 0 (the size Vulkan guarantees). Field offsets are fixed by the
 /// ABI; a program declares only the ranges it reads.

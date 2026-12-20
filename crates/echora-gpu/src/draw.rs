@@ -31,6 +31,7 @@ pub struct Program {
     /// Stages that read the ABI push-constant fields (`PUSH_ABI_FIELDS`):
     /// they take the whole block; `push_stages` excludes them.
     pub(crate) abi_stages: vk::ShaderStageFlags,
+    writes_page_table: bool,
     /// A stage reads the texture pool: set 1 is the renderer's pool set
     /// (`Renderer::bind_pool`).
     pub(crate) pool: bool,
@@ -180,6 +181,8 @@ pub(crate) struct GraphicsState {
     pool_set: Option<vk::DescriptorSet>,
     // Dynamic vertex input remains set across shader object bindings.
     vertex_input: Option<VertexInput>,
+    /// At least one draw in this submission may write mapped guest memory.
+    pub(crate) guest_writes: bool,
     // Per-draw working space, kept to reuse its allocations.
     scratch: DrawScratch,
 }
@@ -224,6 +227,7 @@ impl GraphicsState {
         self.program = None;
         self.raster = None;
         self.blends.clear();
+        self.guest_writes = false;
         self.vertex_input = None;
         self.reset_program_bindings();
     }
@@ -1039,6 +1043,7 @@ impl Renderer {
             }
         }
         Ok(Program {
+            writes_page_table: stages.iter().any(|stage| stage.may_write_page_table()),
             frag_color_components: stages
                 .iter()
                 .find(|stage| stage.stage == Stage::Fragment)
@@ -1815,6 +1820,7 @@ impl Renderer {
         }
         if abi.is_some() {
             self.record_page_table_read(draw.page_table.address);
+            self.graphics.guest_writes |= program.writes_page_table && draw.page_table.address != 0;
         }
         // SAFETY: recording inside rendering; every handle is live.
         unsafe {
@@ -2292,7 +2298,8 @@ pub(crate) mod tests {
         let has_pool = renderer.gpu.texture_pool_layout.is_some();
         let fragment_data = Arc::get_mut(&mut fragment).unwrap();
         fragment_data.texture_pool_bindings = u32::from(has_pool);
-        fragment_data.push_fields = echora_shader_abi::PUSH_PAGE_TABLE;
+        fragment_data.push_fields =
+            echora_shader_abi::PUSH_PAGE_TABLE | echora_shader_abi::PUSH_PAGE_TABLE_READ_ONLY;
         let program = renderer
             .create_program(vec![translated(Stage::Vertex, vertex, vec![]), fragment])
             .unwrap();
@@ -2685,43 +2692,41 @@ pub(crate) mod tests {
             VertexLayout, VertexNumeric,
         };
 
-        let vertex = echora_shader::compute::translate(
-            &[
-                Instruction {
-                    raw: 0,
-                    guard: Pred::TRUE,
-                    op: Op::Ald {
-                        d: Reg(0),
-                        offset: Reg::ZERO,
-                        vertex: Reg::ZERO,
-                        address: 0x80,
-                        count: 4,
-                        patch: false,
-                        output: false,
-                    },
-                    uniform: false,
+        let position = [
+            Instruction {
+                raw: 0,
+                guard: Pred::TRUE,
+                op: Op::Ald {
+                    d: Reg(0),
+                    offset: Reg::ZERO,
+                    vertex: Reg::ZERO,
+                    address: 0x80,
+                    count: 4,
+                    patch: false,
+                    output: false,
                 },
-                Instruction {
-                    raw: 0,
-                    guard: Pred::TRUE,
-                    op: Op::Ast {
-                        data: Reg(0),
-                        offset: Reg::ZERO,
-                        vertex: Reg::ZERO,
-                        address: 0x70,
-                        count: 4,
-                        patch: false,
-                    },
-                    uniform: false,
-                },
-                echora_shader::decode(0x94d | 7 << 12 | 7 << 87),
-            ],
-            &Layout {
-                stage: Stage::Vertex,
-                ..Layout::workgroup([1, 1, 1])
+                uniform: false,
             },
-        )
-        .unwrap();
+            Instruction {
+                raw: 0,
+                guard: Pred::TRUE,
+                op: Op::Ast {
+                    data: Reg(0),
+                    offset: Reg::ZERO,
+                    vertex: Reg::ZERO,
+                    address: 0x70,
+                    count: 4,
+                    patch: false,
+                },
+                uniform: false,
+            },
+            echora_shader::decode(0x94d | 7 << 12 | 7 << 87),
+        ];
+        let layout = Layout {
+            stage: Stage::Vertex,
+            ..Layout::workgroup([1, 1, 1])
+        };
+        let vertex = echora_shader::compute::translate(&position, &layout).unwrap();
         let program = renderer
             .create_program(vec![Arc::new(vertex), draw.program.stages[1].clone()])
             .unwrap();
@@ -2808,6 +2813,98 @@ pub(crate) mod tests {
         draw.program = &program;
         draw.vertex_fetch[0].address = guest + crosses_page as u64;
         assert_eq!(render(renderer, &draw), aligned_pixels);
+        // A draw that only reads the page table needs no dependency on
+        // the host. Keep readbacks out of both submissions.
+        let barriers = |renderer: &Renderer| {
+            renderer
+                .stats
+                .get("stat: barriers in submit_current")
+                .copied()
+                .unwrap_or(0)
+        };
+        renderer.flush().unwrap();
+        let before = barriers(renderer);
+        renderer.draw(&draw).unwrap();
+        renderer.flush().unwrap();
+        assert_eq!(barriers(renderer), before);
+
+        // SAFETY: the physical device belongs to the live instance.
+        let features = unsafe {
+            renderer
+                .gpu
+                .instance
+                .get_physical_device_features(renderer.gpu.physical)
+        };
+        if features.vertex_pipeline_stores_and_atomics != 0 {
+            use echora_shader::decode::{Address, Space, Src};
+            // Exchange the same word from every invocation. There is no
+            // readback copy or debug buffer to request a host barrier.
+            let value = 0x152a_7b34u32;
+            let instruction = |op| Instruction {
+                raw: 0,
+                guard: Pred::TRUE,
+                op,
+                uniform: false,
+            };
+            let [load, store, exit] = position;
+            let vertex = echora_shader::compute::translate(
+                &[
+                    load,
+                    store,
+                    instruction(Op::Mov {
+                        d: Reg(4),
+                        src: Src::Imm(value),
+                        lanes: 15,
+                    }),
+                    instruction(Op::Atomic {
+                        d: Reg(5),
+                        space: Space::Global,
+                        address: Address {
+                            reg: Reg::ZERO,
+                            wide: false,
+                            scale: 1,
+                            uniform: None,
+                            offset: (0x22 << PAGE_SHIFT),
+                        },
+                        data: Reg(4),
+                        compare: None,
+                        operation: 8,
+                        kind: 0,
+                    }),
+                    exit,
+                ],
+                &layout,
+            )
+            .unwrap();
+            let writer = renderer
+                .create_program(vec![Arc::new(vertex), draw.program.stages[1].clone()])
+                .unwrap();
+            let (output, address) = renderer
+                .addressable_host_buffer(PAGE_SIZE, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .unwrap();
+            output.write(0, &[0; 4]);
+            let table = renderer
+                .set_page_table(0x20, &[pages[0].0, pages[1].0, address])
+                .unwrap()
+                .0;
+            let mut writing = Draw {
+                program: &writer,
+                page_table: table,
+                ..draw
+            };
+            renderer.draw(&writing).unwrap();
+            // A later read-only draw must preserve the writer's dependency.
+            writing.program = &program;
+            renderer.draw(&writing).unwrap();
+            renderer.flush().unwrap();
+            assert_eq!(barriers(renderer), before + 1);
+            assert_eq!(output.read_bytes(4), value.to_le_bytes());
+            renderer.draw(&writing).unwrap();
+            renderer.flush().unwrap();
+            assert_eq!(barriers(renderer), before + 1);
+            renderer.destroy_program(writer).unwrap();
+            output.destroy(&renderer.gpu.device);
+        }
         renderer.destroy_program(aligned_program).unwrap();
         renderer.destroy_program(program).unwrap();
     }
