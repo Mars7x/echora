@@ -332,8 +332,7 @@ impl Emitter {
         k16: bool,
         single: bool,
     ) -> Result<(), Unsupported> {
-        self.module.capability(capability::COOPERATIVE_MATRIX);
-        self.module.extension("SPV_KHR_cooperative_matrix");
+        self.module.cooperative_matrix();
         self.module.capability(capability::FLOAT16);
         let f16 = self.module.ty(Type::Float { width: 16 });
         let pair = self.module.ty(Type::Vector {
@@ -512,8 +511,7 @@ impl Emitter {
         k16: bool,
         single: bool,
     ) -> Result<(), Unsupported> {
-        self.module.capability(capability::COOPERATIVE_MATRIX);
-        self.module.extension("SPV_KHR_cooperative_matrix");
+        self.module.cooperative_matrix();
         self.module.capability(capability::FLOAT16);
         let f16 = self.module.ty(Type::Float { width: 16 });
         let words = self.matrix_scratch(self.u32);
@@ -1046,7 +1044,9 @@ impl Emitter {
         single: bool,
     ) -> Result<(), Unsupported> {
         let packed = self.layout.matrices == super::MatrixPath::Cooperative32;
-        if packed || self.layout.matrices == super::MatrixPath::Cooperative {
+        if self.layout.stage == super::Stage::Compute
+            && (packed || self.layout.matrices == super::MatrixPath::Cooperative)
+        {
             if self.hmma_pairs.seconds.contains(&index) {
                 return Ok(());
             }
