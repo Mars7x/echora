@@ -23,8 +23,8 @@ crates chosen for each host.
 | `echora-audio` | Plays the game's audio on the default output device through PipeWire on Linux and CPAL on Windows. |
 | `echora-resolution` | Plans render and output sizes. Not yet connected to the renderer. |
 | `echora-config` | Versioned settings with validation and migration, shared by the launcher and the runtime. |
-| `echora-launcher` | The GPUI launcher: installs the game, edits settings, prepares the translation and starts the game. |
-| `echora` | The command-line tool, including `prepare`, `lift` and `run`. |
+| `echora-launcher` | Sets up games, edits settings and starts a prepared game directly. |
+| `echora` | The command-line tool, including `prepare`, `tune`, `lift` and `run`. |
 | `echora-aot-tests` | Synthetic AArch64 programs lifted at build time and run natively, with semantic tests and benchmarks. |
 
 The launcher depends on `echora-config` and `echora-content`, never the
@@ -65,13 +65,15 @@ input and audio are host crates of their own.
 
 ## Front ends
 
-The launcher uses GPUI, the pure-Rust, GPU-rendered toolkit from Zed, so one
-codebase serves Linux and Windows with its own look rather than a
-desktop's native widgets. The cost is a young, fast-moving API with few
-ready-made controls, so the launcher draws its own (buttons, segmented
-choices). It draws client-side window controls on Linux compositors that
-require them and keeps the native title bar on Windows. Settings are changed
-only in the launcher; there is no in-game settings interface.
+The launcher checks for a prepared installation before it opens a window.
+If the game is ready, the launcher starts it and waits for it to exit.
+Use `echora-launcher --show` to open setup explicitly. Setup also handles
+a missing or outdated installation and can explain a failed start.
+
+Linux setup uses Skaera on Wayland. Other platforms use GPUI. Both share
+installation, game selection, configuration and process management. The
+game handles save selection. The runtime handles [System Options](design.md#system-options-during-play)
+inside the game window. Both menus use the same settings file.
 
 GPUI 0.2.2 reaches `xattr` 0.2.3 through its HTTP client, and that `xattr`
 needs `libc::ENOATTR`, which `libc` 0.2.190 removed on Linux. `Cargo.lock`
