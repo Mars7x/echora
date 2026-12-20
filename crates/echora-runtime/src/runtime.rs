@@ -1924,7 +1924,11 @@ impl Machine {
                 || if held.is_some() {
                     held_here
                 } else {
-                    !self.core_hold[usize::from(core)].is_some_and(|holder| holding(holder))
+                    // Only workers serving several cores can take a
+                    // hold. On a single-core worker, home returns the
+                    // one scheduling slot (0), regardless of core ID.
+                    !folded
+                        || !self.core_hold[usize::from(core)].is_some_and(|holder| holding(holder))
                 };
             if hold_allows && !visit(id, core, scheduling.priority) {
                 return;
@@ -6940,6 +6944,45 @@ mod tests {
             assert_eq!(m.core.cpu.regs[0], 0);
         }
         handle
+    }
+
+    #[test]
+    fn a_core_hold_does_not_block_an_unrelated_single_core_worker() {
+        for workers in [4, 5] {
+            let mut m = thread_machine();
+            let holder = m.current_thread_id();
+            m.main_thread_affinity = (0, 1);
+            let mut start = |core: i32| {
+                let handle = mutex_test_child(&mut m, 28, true);
+                let id = m.real_thread_id_for_handle(handle).unwrap();
+                m.threads.set_affinity(id, core, 1 << core).unwrap();
+                id
+            };
+            let independent = start(2);
+            let competitor = start(0);
+            let alternate = start(workers);
+            m.core_threads.resize(workers as usize, None);
+
+            // Worker 0 rotates to its other guest core while dispatch
+            // remains disabled on guest core 0.
+            m.worker_core = Some(0);
+            assert_eq!(m.dispatch_disabled_turn(), Some(alternate));
+            assert_eq!(m.core_hold[0], Some(holder));
+            m.running[0] = Some(alternate);
+            // A later change in affinity cannot move the holder away
+            // before it enables dispatch.
+            m.main_thread_affinity = (2, 1 << 2);
+            assert_eq!(m.next_runnable_thread(alternate, None), Some(holder));
+            assert_eq!(m.next_runnable_thread(alternate, Some(holder)), None);
+
+            m.worker_core = Some(2);
+            assert_eq!(m.next_runnable_thread(holder, None), Some(independent));
+            assert_eq!(m.next_runnable_thread(holder, Some(independent)), None);
+
+            m.worker_core = Some(0);
+            m.release_core_hold();
+            assert_eq!(m.next_runnable_thread(alternate, None), Some(competitor));
+        }
     }
 
     fn mutex_test_lock(m: &mut Machine, owner: u32, address: u64, tag: u32) {
