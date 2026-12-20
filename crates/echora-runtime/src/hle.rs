@@ -184,7 +184,10 @@ pub struct ZstdStreams {
     /// Host calls feed one stream at a time, so they can share bounded scratch.
     input: Vec<u8>,
     output: Vec<u8>,
+    history: stream_cache::History,
 }
+
+mod stream_cache;
 
 /// Checked guest memory for a streaming decoder. A parallel worker may
 /// acquire the machine lock for each access, leaving it free during decoding.
@@ -227,7 +230,7 @@ pub(crate) fn zstd_stream_feed_checked(
     dictionary: u64,
 ) -> Result<Option<u32>, Trap> {
     use std::ops::ControlFlow::{Break, Continue};
-    use zstd::zstd_safe::{DCtx, InBuffer, OutBuffer};
+    use zstd::zstd_safe::{DCtx, InBuffer};
     const FAILED: u8 = 3;
     const FINISHED: u8 = 4;
     const SCRATCH_SIZE: usize = 1 << 20;
@@ -238,6 +241,7 @@ pub(crate) fn zstd_stream_feed_checked(
     } else {
         &mut large_input
     };
+    let mut start = None;
     let prepared = memory.access(|memory| {
         match memory.read_u8(stream)? {
             FAILED => return Ok(Break(Some(-1i32 as u32))),
@@ -257,7 +261,7 @@ pub(crate) fn zstd_stream_feed_checked(
                 let context = memory.read_u64(stream + 0x18)?;
                 memory.write_u64(stream + 0x30, context)?;
                 let mut fresh = DCtx::create();
-                if dictionary != 0 {
+                let dictionary_bytes = if dictionary != 0 {
                     // A DDict: its content at +0x8, its size at +0x10.
                     let content = memory.read_u64(dictionary + 0x8)?;
                     let length = memory.read_u64(dictionary + 0x10)?;
@@ -269,9 +273,14 @@ pub(crate) fn zstd_stream_feed_checked(
                     if fresh.load_dictionary(&bytes).is_err() {
                         return Ok(Break(None));
                     }
-                }
+                    Some(bytes)
+                } else {
+                    None
+                };
                 memory.write_u8(stream, 2)?;
                 streams.contexts.insert(stream, fresh);
+                streams.history.reset(stream);
+                start = Some((content, dictionary_bytes));
             }
             _ if !streams.contexts.contains_key(&stream) => return Ok(Break(None)),
             _ => {}
@@ -284,22 +293,27 @@ pub(crate) fn zstd_stream_feed_checked(
         return Ok(result);
     }
     let context = streams.contexts.get_mut(&stream).expect("present above");
-    let mut input = InBuffer::around(input_bytes);
     let chunk = &mut streams.output;
     chunk.resize(SCRATCH_SIZE, 0);
+    streams
+        .history
+        .input(stream, start, input_bytes, context, chunk)?;
+    let mut input = InBuffer::around(input_bytes);
     let mut finished = false;
     let mut failed = None;
     loop {
         let room = memory.access(|memory| memory.read_u32(stream + 0x10))? as i32;
         let limit = chunk.len().min(room.max(0) as usize);
         let consumed = input.pos;
-        let mut output = OutBuffer::around(&mut chunk[..limit]);
-        let result = context.decompress_stream(&mut output, &mut input);
-        let produced = output.pos();
+        let decoded = streams
+            .history
+            .decode(stream, context, &mut input, chunk, limit)?;
+        let result = decoded.status;
+        let produced = decoded.bytes.len();
         if produced != 0 {
             memory.access(|memory| {
                 let cursor = memory.read_u64(stream + 0x8)?;
-                memory.write(cursor, &chunk[..produced])?;
+                memory.write(cursor, decoded.bytes)?;
                 memory.write_u64(stream + 0x8, cursor + produced as u64)?;
                 memory.write_u32(stream + 0x10, room.wrapping_sub(produced as i32) as u32)?;
                 let expected = memory.read_u32(stream + 0x14)? as i32;
@@ -330,6 +344,7 @@ pub(crate) fn zstd_stream_feed_checked(
         }
     }
     if let Some(code) = failed {
+        streams.history.finish(stream, false);
         streams.contexts.remove(&stream);
         memory.access(|memory| memory.write_u8(stream, FAILED))?;
         let result = if code.wrapping_neg() == ZSTD_DST_SIZE_TOO_SMALL {
@@ -340,6 +355,7 @@ pub(crate) fn zstd_stream_feed_checked(
         return Ok(Some(result as u32));
     }
     if finished {
+        streams.history.finish(stream, true);
         streams.contexts.remove(&stream);
     }
     memory.access(|memory| {
@@ -828,6 +844,293 @@ mod tests {
         let mut out = vec![0u8; text.len()];
         memory.read(0x14000, &mut out).unwrap();
         assert_eq!(out, text);
+    }
+
+    const STREAM: u64 = 0x10000;
+    const INPUT: u64 = 0x40000;
+    const OUTPUT: u64 = 0x400000;
+    const DICT: u64 = 0x12000;
+
+    fn stream_case() -> (Memory, Vec<u8>, Vec<u8>) {
+        use echora_guest::memory::{READ, STATE_NORMAL, WRITE};
+        // A frame that spans several input packets and output buffers.
+        let mut word = 27u32;
+        let mut bytes = Vec::new();
+        for _ in 0..590_000 {
+            word ^= word << 13;
+            word ^= word >> 17;
+            word ^= word << 5;
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let frame = zstd::bulk::compress(&bytes, 1).unwrap();
+        let mut memory = Memory::new(0x80_0000_0000);
+        memory
+            .map(STREAM, 0x700000, READ | WRITE, STATE_NORMAL, "test")
+            .unwrap();
+        memory.write(INPUT, &frame).unwrap();
+        (memory, bytes, frame)
+    }
+
+    fn start_stream(memory: &mut Memory, stream: u64, dest: u64, capacity: usize) {
+        memory.write_u8(stream, 1).unwrap();
+        memory.write_u64(stream + 8, dest).unwrap();
+        memory.write_u32(stream + 16, capacity as u32).unwrap();
+        memory.write_u64(stream + 24, 0x18000).unwrap();
+    }
+
+    fn feed(streams: &mut ZstdStreams, memory: &mut Memory, offset: usize, len: usize) -> u32 {
+        zstd_stream_feed(
+            streams,
+            memory,
+            STREAM,
+            INPUT + offset as u64,
+            len as i32,
+            0,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn repeated_decoder_inputs_keep_the_cursor_and_resume_after_a_late_difference() {
+        let (mut memory, mut expected, frame) = stream_case();
+        let mut streams = ZstdStreams::default();
+        const PACKET: usize = 720_000;
+        let mut first = Vec::new();
+        for pass in 0..3 {
+            start_stream(&mut memory, STREAM, OUTPUT, expected.len());
+            memory.write_u8(OUTPUT, expected[0] ^ 0xff).unwrap();
+            let mut states = Vec::new();
+            for (index, part) in frame.chunks(PACKET).enumerate() {
+                let result = feed(&mut streams, &mut memory, index * PACKET, part.len());
+                states.push((
+                    result,
+                    memory.read_u8(STREAM).unwrap(),
+                    memory.read_u64(STREAM + 8).unwrap(),
+                    memory.read_u32(STREAM + 16).unwrap(),
+                    memory.read_u32(STREAM + 20).unwrap(),
+                ));
+            }
+            if pass == 0 {
+                first = states;
+            } else {
+                assert_eq!(states, first);
+            }
+            assert!(memory.equals(OUTPUT, &expected).unwrap());
+            assert_eq!(memory.read_u8(STREAM).unwrap(), 4);
+            assert_eq!(
+                memory.read_u64(STREAM + 8).unwrap(),
+                OUTPUT + expected.len() as u64
+            );
+        }
+        let saved = streams.history.hits;
+        assert!(saved > 0);
+        let last = expected.last_mut().unwrap();
+        *last ^= 1;
+        let changed = zstd::bulk::compress(&expected, 1).unwrap();
+        assert!(changed[..PACKET] == frame[..PACKET]);
+        memory.write(INPUT, &changed).unwrap();
+        start_stream(&mut memory, STREAM, OUTPUT, expected.len());
+        for (index, part) in changed.chunks(PACKET).enumerate() {
+            feed(&mut streams, &mut memory, index * PACKET, part.len());
+        }
+        assert!(streams.history.hits > saved && streams.history.hits < 2 * saved);
+        assert!(memory.equals(OUTPUT, &expected).unwrap());
+        assert_eq!(memory.read_u8(STREAM).unwrap(), 4);
+    }
+
+    #[test]
+    fn streaming_output_capacity_changes_restore_decoder_progress_and_faults() {
+        let (mut memory, expected, frame) = stream_case();
+        let mut streams = ZstdStreams::default();
+        for _ in 0..2 {
+            start_stream(&mut memory, STREAM, OUTPUT, expected.len());
+            assert_eq!(feed(&mut streams, &mut memory, 0, frame.len()), 0);
+        }
+        let short = (1 << 20) + 321;
+        start_stream(&mut memory, STREAM, OUTPUT, short);
+        memory.write_u8(OUTPUT + short as u64, 0x5a).unwrap();
+        assert_eq!(
+            feed(&mut streams, &mut memory, 0, frame.len()),
+            -2_i32 as u32
+        );
+        assert_eq!(streams.history.hits, 1);
+        assert_eq!(memory.read_u8(STREAM).unwrap(), 3);
+        assert!(memory.equals(OUTPUT, &expected[..short]).unwrap());
+        assert_eq!(memory.read_u8(OUTPUT + short as u64).unwrap(), 0x5a);
+        // A cache hit must still validate the entire guest store before writing.
+        let last_byte = STREAM + 0x700000 - 1;
+        memory.write_u8(last_byte, 0x55).unwrap();
+        start_stream(&mut memory, STREAM, last_byte, expected.len());
+        assert!(matches!(
+            zstd_stream_feed(
+                &mut streams,
+                &mut memory,
+                STREAM,
+                INPUT,
+                frame.len() as i32,
+                0
+            ),
+            Err(Trap::MemoryFault { .. })
+        ));
+        assert_eq!(memory.read_u8(last_byte).unwrap(), 0x55);
+        assert_eq!(memory.read_u64(STREAM + 8).unwrap(), last_byte);
+        start_stream(&mut memory, STREAM, OUTPUT, expected.len());
+        assert_eq!(feed(&mut streams, &mut memory, 0, frame.len()), 0);
+        assert!(memory.equals(OUTPUT, &expected).unwrap());
+    }
+
+    #[test]
+    fn streaming_dictionary_identity_depends_on_its_bytes() {
+        let (mut memory, expected, frame) = stream_case();
+        memory.write_u64(DICT + 8, 0x14000).unwrap();
+        memory.write_u64(DICT + 16, 4096).unwrap();
+        let mut streams = ZstdStreams::default();
+        for _ in 0..3 {
+            start_stream(&mut memory, STREAM, OUTPUT, expected.len());
+            assert_eq!(
+                zstd_stream_feed(
+                    &mut streams,
+                    &mut memory,
+                    STREAM,
+                    INPUT,
+                    frame.len() as i32,
+                    DICT
+                )
+                .unwrap(),
+                Some(0)
+            );
+        }
+        let hits = streams.history.hits;
+        assert!(hits > 0);
+        memory.write_u8(0x14fff, 1).unwrap();
+        start_stream(&mut memory, STREAM, OUTPUT, expected.len());
+        assert_eq!(
+            zstd_stream_feed(
+                &mut streams,
+                &mut memory,
+                STREAM,
+                INPUT,
+                frame.len() as i32,
+                DICT
+            )
+            .unwrap(),
+            Some(0)
+        );
+        assert_eq!(streams.history.hits, hits);
+        assert!(memory.equals(OUTPUT, &expected).unwrap());
+    }
+
+    #[test]
+    fn streaming_cache_allows_interleaving_and_partial_restarts() {
+        let (mut memory, expected, frame) = stream_case();
+        let mut streams = ZstdStreams::default();
+        let other = STREAM + 0x100;
+        let first = 512_000;
+        for _ in 0..3 {
+            start_stream(&mut memory, STREAM, OUTPUT, expected.len());
+            feed(&mut streams, &mut memory, 0, first);
+            // Finish a different stream with different packet boundaries.
+            start_stream(&mut memory, other, OUTPUT, expected.len());
+            let result = zstd_stream_feed(
+                &mut streams,
+                &mut memory,
+                other,
+                INPUT,
+                frame.len() as i32,
+                0,
+            )
+            .unwrap();
+            assert_eq!(result, Some(0));
+            assert!(memory.equals(OUTPUT, &expected).unwrap());
+            let cursor = memory.read_u64(STREAM + 8).unwrap();
+            memory
+                .write_u8(cursor, 0xff ^ expected[(cursor - OUTPUT) as usize])
+                .unwrap();
+            assert_eq!(
+                feed(&mut streams, &mut memory, first, frame.len() - first),
+                0
+            );
+            assert!(memory.equals(OUTPUT, &expected).unwrap());
+        }
+        let hits = streams.history.hits;
+        assert!(hits > 0);
+        start_stream(&mut memory, STREAM, OUTPUT, expected.len());
+        feed(&mut streams, &mut memory, 0, first);
+        assert!(streams.history.hits > hits);
+        // Reset without finishing that frame, then vary the second packet.
+        start_stream(&mut memory, STREAM, OUTPUT, expected.len());
+        feed(&mut streams, &mut memory, 0, first);
+        feed(&mut streams, &mut memory, first, first);
+        assert_eq!(
+            feed(
+                &mut streams,
+                &mut memory,
+                first * 2,
+                frame.len() - first * 2
+            ),
+            0
+        );
+        assert!(memory.equals(OUTPUT, &expected).unwrap());
+    }
+
+    #[test]
+    fn an_excess_of_streaming_packets_falls_back_to_decode() {
+        let (mut memory, expected, frame) = stream_case();
+        let mut streams = ZstdStreams::default();
+        for _ in 0..3 {
+            start_stream(&mut memory, STREAM, OUTPUT, expected.len());
+            for (index, part) in frame.chunks(8192).enumerate() {
+                feed(&mut streams, &mut memory, index * 8192, part.len());
+            }
+            assert_eq!(memory.read_u8(STREAM).unwrap(), 4);
+            assert!(memory.equals(OUTPUT, &expected).unwrap());
+        }
+        assert_eq!(streams.history.hits, 0);
+    }
+
+    #[test]
+    fn a_bad_final_checksum_after_cached_output_matches_a_fresh_decoder() {
+        use std::io::Write;
+
+        let (mut memory, expected, _) = stream_case();
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+        encoder
+            .set_pledged_src_size(Some(expected.len() as u64))
+            .unwrap();
+        encoder.include_checksum(true).unwrap();
+        encoder.write_all(&expected).unwrap();
+        let mut frame = encoder.finish().unwrap();
+        let mut streams = ZstdStreams::default();
+        memory.write(INPUT, &frame).unwrap();
+        let run = |streams: &mut ZstdStreams, memory: &mut Memory, len: usize| {
+            start_stream(memory, STREAM, OUTPUT, expected.len());
+            memory.write(OUTPUT, &vec![0x37; expected.len()]).unwrap();
+            feed(streams, memory, 0, 720_000);
+            let result = feed(streams, memory, 720_000, len - 720_000);
+            let mut bytes = vec![0; expected.len()];
+            memory.read(OUTPUT, &mut bytes).unwrap();
+            (
+                result,
+                memory.read_u8(STREAM).unwrap(),
+                memory.read_u64(STREAM + 8).unwrap(),
+                memory.read_u32(STREAM + 16).unwrap(),
+                memory.read_u32(STREAM + 20).unwrap(),
+                bytes,
+            )
+        };
+        for _ in 0..2 {
+            let (result, _, _, _, _, bytes) = run(&mut streams, &mut memory, frame.len());
+            assert_eq!(result, 0);
+            assert!(bytes == expected);
+        }
+        *frame.last_mut().unwrap() ^= 1;
+        memory.write(INPUT, &frame).unwrap();
+        let control = run(&mut ZstdStreams::default(), &mut memory, frame.len());
+        let replay = run(&mut streams, &mut memory, frame.len());
+        assert!(streams.history.hits > 0);
+        assert_eq!((control.0, control.1), (-1i32 as u32, 3));
+        assert!(replay == control);
     }
 
     #[test]

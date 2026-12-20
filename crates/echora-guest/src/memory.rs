@@ -67,11 +67,76 @@ impl Mapping {
     }
 }
 
+/// Mappings are disjoint and ordered by base. If the last mapping
+/// starting before `end` finishes at or before `start`, all earlier ones do too.
+fn overlaps_mapping(mappings: &BTreeMap<u64, Mapping>, start: u64, end: u64) -> bool {
+    debug_assert!(start < end);
+    mappings
+        .range(..end)
+        .next_back()
+        .is_some_and(|(_, m)| m.end() > start)
+}
+
+/// A dense scratch mapping can be released and recreated in a loop.
+/// Punching a hole in the memfd each time drops the physical pages, so
+/// the next host write takes a fault per page. Keep at most one bounded
+/// range zeroed in place. Sparse and one-off releases still punch holes.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct BackingReuse {
+    previous: Option<(u64, u64)>,
+    retained: Option<(u64, u64)>,
+}
+
+#[cfg(target_os = "linux")]
+impl BackingReuse {
+    fn clear_if_repeated(
+        &mut self,
+        host: &mut HostMemory,
+        mappings: &BTreeMap<u64, Mapping>,
+        start: u64,
+        end: u64,
+        written: usize,
+    ) -> bool {
+        let length = end - start;
+        const MIN_SIZE: u64 = 256 << 10;
+        const MAX_SIZE: u64 = 16 << 20;
+        if !(MIN_SIZE..=MAX_SIZE).contains(&length)
+            || written as u64 * PAGE_SIZE * 4 < length * 3
+            || (!cfg!(test) && std::env::var_os("ECHORA_REUSE_PAGES").is_some_and(|v| v == "0"))
+        {
+            return false;
+        }
+        let range = (start, end);
+        if self.previous.replace(range) != Some(range) && self.retained != Some(range) {
+            return false;
+        }
+        if let Some((old_start, old_end)) = self.retained
+            && (old_start, old_end) != range
+        {
+            // The old storage may have been partially remapped, split,
+            // aliased or protected. Never discard a live page. Mappings
+            // are non-overlapping, and include both sides of every alias.
+            if overlaps_mapping(mappings, old_start, old_end) {
+                return false;
+            }
+            host.release(old_start, old_end);
+        }
+        self.retained = Some(range);
+        for page in (start..end).step_by(PAGE_SIZE as usize) {
+            host.page_mut(page).fill(0);
+        }
+        true
+    }
+}
+
 /// Sparse guest pages, independent of host virtual addresses.
 pub struct Memory {
     address_space_end: u64,
     mappings: BTreeMap<u64, Mapping>,
     pages: Pages,
+    #[cfg(target_os = "linux")]
+    reuse: BackingReuse,
     stack_aliases: BTreeMap<u64, StackAlias>,
     translated_ranges: Vec<(u64, u64)>,
     exclusive: Option<ExclusiveReservation>,
@@ -135,16 +200,16 @@ impl Pages {
         self.host.page_mut(page)
     }
 
-    /// Zero backing pages `[start, end)` and return their storage.
+    /// Forget host writes, even when retaining the zeroed storage.
     /// Callers flush the TLB.
-    fn release(&mut self, start: u64, end: u64) {
-        self.host.release(start, end);
+    fn forget(&mut self, start: u64, end: u64) -> usize {
         // Only the pages in the range, not a pass over every resident page:
         // the game maps and unmaps physical memory often.
         let released: Vec<u64> = self.resident.range(start..end).copied().collect();
-        for page in released {
-            self.resident.remove(&page);
+        for page in &released {
+            self.resident.remove(page);
         }
+        released.len()
     }
 
     #[cfg(all(test, any(target_os = "linux", windows)))]
@@ -228,6 +293,8 @@ impl Memory {
             address_space_end,
             mappings: BTreeMap::new(),
             pages: Pages::new(address_space_end),
+            #[cfg(target_os = "linux")]
+            reuse: BackingReuse::default(),
             stack_aliases: BTreeMap::new(),
             translated_ranges: Vec::new(),
             exclusive: None,
@@ -286,7 +353,20 @@ impl Memory {
     pub fn unmap_exact(&mut self, base: u64, size: u64) -> Result<(), Trap> {
         let result = self.unmap_exact_unsynced(base, size);
         self.sync_guest_view(&[(base, size)]);
-        result
+        result?;
+        // The guest view is already inaccessible. Clear all backing,
+        // including pages written only through the guest view.
+        let end = base + size;
+        let _written = self.pages.forget(base, end);
+        #[cfg(target_os = "linux")]
+        if self
+            .reuse
+            .clear_if_repeated(&mut self.pages.host, &self.mappings, base, end, _written)
+        {
+            return Ok(());
+        }
+        self.pages.host.release(base, end);
+        Ok(())
     }
 
     pub fn resize_heap(&mut self, base: u64, old_size: u64, new_size: u64) -> Result<(), Trap> {
@@ -630,11 +710,7 @@ impl Memory {
                 message: "invalid guest memory permissions".into(),
             });
         }
-        if self
-            .mappings
-            .values()
-            .any(|m| base < m.end() && m.base < end)
-        {
+        if overlaps_mapping(&self.mappings, base, end) {
             return Err(Trap::InvalidState {
                 message: format!("overlapping guest mapping at {base:#x}"),
             });
@@ -709,11 +785,7 @@ impl Memory {
             }
             cursor = mapping.end().min(source_end);
         }
-        if self
-            .mappings
-            .values()
-            .any(|mapping| destination < mapping.end() && mapping.base < destination_end)
-        {
+        if overlaps_mapping(&self.mappings, destination, destination_end) {
             return Err(MapMemoryError::InvalidCurrentMemory);
         }
 
@@ -1552,7 +1624,6 @@ impl Memory {
         }
         self.reject_active_alias_mutation(base, mapping.end(), "unmap")?;
         self.mappings.remove(&base);
-        self.pages.release(base, base + size);
         Ok(())
     }
 
@@ -1603,7 +1674,8 @@ impl Memory {
             self.split_at(old_end);
             self.mappings
                 .retain(|start, _| *start < new_end || *start >= old_end);
-            self.pages.release(new_end, old_end);
+            self.pages.host.release(new_end, old_end);
+            self.pages.forget(new_end, old_end);
         }
         Ok(())
     }
@@ -1882,6 +1954,130 @@ impl Memory {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn repeated_dense_unmap_clears_both_views_and_forgets_residency() {
+        let mut memory = Memory::new(1 << 25);
+        let base = 0x10000;
+        let length = 256 << 10;
+        let zero = vec![0; length as usize];
+        for iteration in 0..4 {
+            memory
+                .map(base, length, READ | WRITE, STATE_NORMAL, "scratch")
+                .unwrap();
+            assert_eq!(memory.resident_bytes(), 0);
+            assert!(memory.equals(base, &zero).unwrap());
+            assert_eq!(memory.load_u32(base + length - 4), 0);
+            // The last page is written only through the guest mapping.
+            memory
+                .write(base, &vec![0x61; (length - PAGE_SIZE) as usize])
+                .unwrap();
+            memory.store_u32(base + length - 4, 0xabcdef12);
+            assert_eq!(memory.resident_bytes(), length - PAGE_SIZE);
+            assert_eq!(memory.read_u32(base).unwrap(), 0x61616161);
+            assert!(memory.unmap_exact(base, length - PAGE_SIZE).is_err());
+            assert_eq!(memory.read_u32(base + length - 4).unwrap(), 0xabcdef12);
+            memory.unmap_exact(base, length).unwrap();
+            assert_eq!(memory.resident_bytes(), 0);
+            assert!(memory.read_u32(base).is_err());
+            assert_eq!(memory.query(base).state, STATE_FREE);
+            assert_eq!(memory.reuse.retained.is_some(), iteration != 0);
+        }
+        memory
+            .map(base, length, READ, STATE_NORMAL, "fresh")
+            .unwrap();
+        assert!(memory.equals(base, &zero).unwrap());
+        assert!(memory.write_u32(base, 7).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn replacing_retained_pages_requires_the_entire_old_range_to_be_free() {
+        let mut memory = Memory::new(1 << 27);
+        let length = 256 << 10;
+        let a = 0x10000;
+        let b = 0x100000;
+        let bytes = vec![0x36; length as usize];
+        let cycle = |memory: &mut Memory, address| {
+            memory
+                .map(address, length, READ | WRITE, STATE_NORMAL, "scratch")
+                .unwrap();
+            memory.write(address, &bytes).unwrap();
+            memory.unmap_exact(address, length).unwrap();
+        };
+        for _ in 0..2 {
+            cycle(&mut memory, a);
+        }
+        assert_eq!(memory.reuse.retained, Some((a, a + length)));
+        let middle = a + length / 2;
+        memory
+            .map(middle, PAGE_SIZE, READ | WRITE, STATE_NORMAL, "live")
+            .unwrap();
+        memory.write_u32(middle, 1049).unwrap();
+        let alias = 0x200000;
+        memory.map_stack_alias(alias, middle, PAGE_SIZE).unwrap();
+        for _ in 0..3 {
+            cycle(&mut memory, b);
+        }
+        assert_eq!(memory.reuse.retained, Some((a, a + length)));
+        assert_eq!(memory.read_u32(alias).unwrap(), 1049);
+        memory.unmap_stack_alias(alias, middle, PAGE_SIZE).unwrap();
+        assert_eq!(memory.read_u32(middle).unwrap(), 1049);
+        memory.unmap_exact(middle, PAGE_SIZE).unwrap();
+        cycle(&mut memory, b);
+        assert_eq!(memory.reuse.retained, Some((b, b + length)));
+        for _ in 0..3 {
+            memory
+                .map(a, length, READ | WRITE, STATE_NORMAL, "sparse")
+                .unwrap();
+            memory.write_u32(a, 23).unwrap();
+            memory.unmap_exact(a, length).unwrap();
+        }
+        assert_eq!(memory.reuse.retained, Some((b, b + length)));
+    }
+
+    #[test]
+    fn mapping_overlap_respects_holes_endpoints_and_protected_pages() {
+        let mut memory = Memory::new(1 << 24);
+        for (base, size) in [(2, 1), (5, 3), (9, 4), (13, 1), (19, 5)] {
+            memory
+                .map(
+                    base * PAGE_SIZE,
+                    size * PAGE_SIZE,
+                    0,
+                    STATE_NORMAL,
+                    "inaccessible",
+                )
+                .unwrap();
+        }
+        for first in 0..26 {
+            for after in first + 1..27 {
+                let (start, end) = (first * PAGE_SIZE, after * PAGE_SIZE);
+                let expected = memory.mappings().any(|m| start < m.end() && m.base < end);
+                assert_eq!(overlaps_mapping(&memory.mappings, start, end), expected);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn backing_reuse_excludes_large_and_small_ranges() {
+        let mut reuse = BackingReuse::default();
+        let mut pages = Pages::new(1 << 26);
+        for size in [(256 << 10) - PAGE_SIZE, (16 << 20) + PAGE_SIZE] {
+            for _ in 0..3 {
+                assert!(!reuse.clear_if_repeated(
+                    &mut pages.host,
+                    &BTreeMap::new(),
+                    0,
+                    size,
+                    (size / PAGE_SIZE) as usize
+                ));
+            }
+        }
+        assert!(reuse.retained.is_none());
+    }
 
     #[test]
     #[cfg(target_os = "linux")]
