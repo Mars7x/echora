@@ -4,6 +4,7 @@ mod host_paths;
 mod layout;
 mod prepare;
 mod shaders;
+mod tune;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -132,6 +133,18 @@ enum Command {
         #[arg(long)]
         stop_with_stdin: bool,
     },
+    /// Collect a local profile, apply it to a prepared runner, or restore the ordinary build.
+    Tune {
+        #[arg(value_enum)]
+        mode: tune::Mode,
+        input: PathBuf,
+        /// Cache root (as for `import`).
+        #[arg(long)]
+        cache: Option<PathBuf>,
+        /// Build jobs (default follows `prepare`).
+        #[arg(long, short)]
+        jobs: Option<usize>,
+    },
     /// Run the built translation of the input's program (see `lift`).
     Run {
         input: PathBuf,
@@ -174,6 +187,9 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = tune::compiler() {
+        return code;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("ECHORA_LOG")
@@ -387,6 +403,23 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 prepare::mark_ready(&lifted)?;
             }
             println!("{}ready", prepare::PREFIX);
+        }
+        Command::Tune {
+            mode,
+            input,
+            cache,
+            jobs,
+        } => {
+            let cache = match cache {
+                Some(c) => c,
+                None => host_paths::cache_dir()?,
+            };
+            let (_, translation) = translation_dir(&input, &cache)?;
+            tune::build(
+                &translation,
+                mode,
+                jobs.unwrap_or_else(prepare::default_jobs),
+            )?;
         }
         Command::Layout {
             translation,
@@ -657,6 +690,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use echora_runtime::runtime::Trap;
+
+// Cargo must relink the host when changing compiler profiles.
+const _: Option<&str> = option_env!("ECHORA_HOST_TUNE");
 
 /// Modules and text-segment hashes this translation was made from.
 const EXPECTED: &[(&str, &str)] = &[

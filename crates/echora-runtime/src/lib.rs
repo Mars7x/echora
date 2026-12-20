@@ -8,6 +8,10 @@
 // tracked as cleanup in docs/limitations.md.
 #![allow(missing_debug_implementations, clippy::all)]
 
+// Track changes to the compiler flags set by `echora tune` in Cargo's
+// dependency information without invalidating guest translations.
+const _: Option<&str> = option_env!("ECHORA_HOST_TUNE");
+
 pub mod addons;
 pub mod audio;
 mod audio_effects;
