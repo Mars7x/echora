@@ -4283,9 +4283,13 @@ impl Renderer {
         self.occlusion_before_submit(self.slot.commands);
         self.time_span("submit: occlusion", false);
         self.time_span("submit: host barrier", true);
-        // Make pending ring reads and shader writes to mapped trace buffers
-        // visible to the host once this submission completes.
-        if !self.slot.pending_reads.is_empty() || !self.debug_buffers.is_empty() {
+        // Waiting on the fence alone does not make shader writes
+        // visible to the host. Draws can store through the page table
+        // into mapped guest memory even when no readback was requested.
+        if self.graphics.guest_writes
+            || !self.slot.pending_reads.is_empty()
+            || !self.debug_buffers.is_empty()
+        {
             let barrier = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::MEMORY_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ);

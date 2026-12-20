@@ -1933,11 +1933,6 @@ fn c0_storage_table(nvn: u32) -> u32 {
     }
 }
 
-fn stage_writes_page_table(stage: &Translated) -> bool {
-    stage.push_fields & echora_shader_abi::PUSH_PAGE_TABLE != 0
-        && stage.push_fields & echora_shader_abi::PUSH_PAGE_TABLE_READ_ONLY == 0
-}
-
 /// The binding of the uniform buffer a stage reads as constant bank `bank`.
 fn uniform_binding(stage: &Translated, bank: u32) -> Option<u32> {
     stage
@@ -3617,7 +3612,7 @@ impl Nvn {
         }
         if builtin
             && let Ok(stage) = &translated
-            && stage_writes_page_table(stage)
+            && stage.may_write_page_table()
         {
             let id = Arc::as_ptr(stage) as usize;
             if stage.stage == Stage::Compute {
@@ -8159,10 +8154,7 @@ impl Nvn {
             && self.gpu.as_ref().unwrap().compute_programs[&program_key]
                 .stages
                 .iter()
-                .any(|stage| {
-                    stage.push_fields & echora_shader_abi::PUSH_PAGE_TABLE != 0
-                        && stage.push_fields & echora_shader_abi::PUSH_PAGE_TABLE_READ_ONLY == 0
-                });
+                .any(|stage| stage.may_write_page_table());
         let pool = if stage.texture_pool_bindings != 0 {
             let additional = self.shader_pool_handles(
                 core,
@@ -11112,7 +11104,7 @@ impl Nvn {
         }
         let mut ranges = Vec::new();
         for (index, stage) in stages.iter().enumerate() {
-            if !stage_writes_page_table(stage) {
+            if !stage.may_write_page_table() {
                 continue;
             }
             let key = Arc::as_ptr(stage) as usize;
@@ -13270,7 +13262,7 @@ impl Nvn {
         // back for the CPU): later CPU reads of those ranges wait for them.
         // Stages that only read through it (the translator says) do not.
         let writes_page_table =
-            page_table.address != 0 && stages.iter().any(|stage| stage_writes_page_table(stage));
+            page_table.address != 0 && stages.iter().any(|stage| stage.may_write_page_table());
         phase(self, "stat: draw us geometry", &mut since);
         let geometry_bytes = streams.iter().map(VertexStream::len).sum::<usize>();
         if geometry_bytes > 1 << 20 && draw_var_os(switches, "ECHORA_GPU_FLOW").is_some() {
