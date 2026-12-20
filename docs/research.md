@@ -453,6 +453,36 @@ at 3,941 fell from 373.54 to 214.15 ms. Of 32 groups of 25 intervals,
 The route was visible throughout that window. Motion, lighting and
 the timing of later scene changes varied across runs.
 
+## Writing occlusion reports in the resolve shader
+
+The compute pass that adds the query results can also write the count
+and timestamp straight into a resident buffer. The renderer records the
+[Vulkan buffer device address](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetBufferDeviceAddress.html)
+while it still owns the buffer. A retired allocation stays alive until
+the recording slot's fence signals.
+
+A dispatch gives no ordering guarantee between invocations. Every
+destination must be a separate 16-byte block with 16-byte alignment
+and a known address inside its allocation. If any report fails these
+checks, the entire batch uses ordered transfers. This preserves the order of
+writes when one report starts inside another. The barrier
+also covers earlier GPU readers, including conditional rendering.
+
+A local Radeon test replayed nine sequences of destination offsets
+containing 27,917 reports in total. Each report followed a counter
+reset and had a distinct timestamp. Readback of the entire buffer
+checked the reports and the gaps. With markers every 16, 80 or 384
+reports, the direct path saved 3.92, 4.30 and 4.29 ms respectively
+per sequence, using the median paired difference over 18 rounds.
+These times include recording and waiting for completion. The test
+isolates report overhead with zero counts.
+
+On a saved game with thumbnail capture, the first paired run improved
+from 13.88 to 14.48 FPS over presents 3,800–4,600. The 95th percentile
+fell from 88.69 to 84.24 ms. The longest frame grew from 214 to 230 ms,
+and the later 5,100–6,000 segment ran at 21.80 FPS against 22.02 before.
+Frame times still vary with the scene.
+
 ## Small compute reductions
 
 A saved outdoor route ran one compute program about once a frame. Four

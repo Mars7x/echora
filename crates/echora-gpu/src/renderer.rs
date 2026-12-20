@@ -756,6 +756,9 @@ pub struct Renderer {
     /// Storage buffers kept on the GPU between dispatches (see
     /// `resident_buffer`), by the caller's key: buffer, memory, size.
     resident: FastMap<u64, (vk::Buffer, vk::DeviceMemory, u64)>,
+    /// Device address and size by handle. Only the renderer's separately
+    /// allocated resident buffers qualify for direct query writes.
+    report_buffers: FastMap<vk::Buffer, (u64, u64)>,
     /// How each sampled view was made (image, type, format, range), so a
     /// swizzled copy of it can be made.
     view_infos: FastMap<vk::ImageView, ViewInfo>,
@@ -1406,6 +1409,7 @@ impl Renderer {
             udmabuf: None,
             shared_refused: Default::default(),
             resident: FastMap::default(),
+            report_buffers: FastMap::default(),
             view_infos: FastMap::default(),
             image_views: FastMap::default(),
             fresh_targets: Vec::new(),
@@ -1754,6 +1758,9 @@ impl Renderer {
         let memory = self.bind_new_buffer(buffer, allocation)?;
         self.retire_resident_buffer(key);
         self.resident.insert(key, (buffer, memory, size));
+        if let Some(address) = self.buffer_address(buffer) {
+            self.report_buffers.insert(buffer, (address, size));
+        }
         Ok((buffer, true))
     }
 
@@ -1761,6 +1768,7 @@ impl Renderer {
     /// already using it retain its memory through the recording slot's fence.
     pub fn retire_resident_buffer(&mut self, key: u64) {
         if let Some((buffer, memory, size)) = self.resident.remove(&key) {
+            self.report_buffers.remove(&buffer);
             if self
                 .condition
                 .is_some_and(|(source, _, _)| source == buffer)
@@ -1784,6 +1792,19 @@ impl Renderer {
         self.gpu
             .buffer_device_address
             .then(|| unsafe { self.gpu.device.get_buffer_device_address(&info) })
+    }
+
+    /// A live, aligned, whole counter and timestamp with dedicated
+    /// backing. A handle held by a recorded report may retire before
+    /// submission. Its allocation lives through that submission's fence.
+    pub(crate) fn report_destination(&self, buffer: vk::Buffer, offset: u64) -> Option<u64> {
+        let &(address, size) = self.report_buffers.get(&buffer)?;
+        if address == 0 || offset.checked_add(16)? > size {
+            return None;
+        }
+        let at = address.checked_add(offset)?;
+        at.checked_add(15)?;
+        at.is_multiple_of(16).then_some(at)
     }
 
     /// The device address of resident buffer `key`.

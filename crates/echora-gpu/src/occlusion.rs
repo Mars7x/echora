@@ -84,6 +84,9 @@ struct Pending {
     offset: u64,
     /// Written beside the count when the batch resolves.
     timestamp: u64,
+    /// Direct output is optional. Transfers also handle arbitrary
+    /// destinations, including unaligned and overlapping reports.
+    destination: Option<u64>,
 }
 
 pub(crate) struct Occlusion {
@@ -108,13 +111,14 @@ pub(crate) struct Occlusion {
     batch_from: u32,
     reset_from: Option<u32>,
     pending: Vec<Pending>,
+    destinations: crate::fast_map::FastSet<u64>,
     ended: u32,
     /// Each slot's plan entries and sums used so far (both reset with the
     /// slot's queries): a resolve's plan and sums are written past them.
     plan_next: [u32; crate::renderer::SLOTS],
     /// The count since the last reset as of the last resolve (u64); each
     /// query's result as copied out (u64 each, by query index); the
-    /// resolve plans (four u32 per report: from, to, carry, unused); and
+    /// resolve plans (range, carry, destination, timestamp); and
     /// the sums (u64 each, by plan entry).
     accumulator: HostBuffer,
     results: HostBuffer,
@@ -134,6 +138,7 @@ pub(crate) struct Occlusion {
 /// Plan entries each slot may use: every report and one accumulator entry
 /// per resolve.
 const PLANS: u32 = 2 * QUERIES;
+const PLAN_BYTES: usize = 32;
 /// Submission slots (each owns QUERIES queries and PLANS plan entries).
 const SLOTS: u32 = crate::renderer::SLOTS as u32;
 
@@ -154,6 +159,7 @@ impl Occlusion {
             batch_from: 0,
             reset_from: None,
             pending: Vec::new(),
+            destinations: Default::default(),
             ended: 0,
             plan_next: [0; crate::renderer::SLOTS],
             accumulator: HostBuffer::empty(),
@@ -195,8 +201,8 @@ impl Occlusion {
         self.accumulator.write(0, &[0; 16]);
         (self.results, self.results_address) =
             renderer.addressable_host_buffer(u64::from(SLOTS * QUERIES) * 8, usage)?;
-        (self.plans, self.plans_address) =
-            renderer.addressable_host_buffer(u64::from(SLOTS * PLANS) * 16, usage)?;
+        (self.plans, self.plans_address) = renderer
+            .addressable_host_buffer(u64::from(SLOTS * PLANS) * PLAN_BYTES as u64, usage)?;
         (self.sums, self.sums_address) =
             renderer.addressable_host_buffer(u64::from(SLOTS * PLANS) * 8, usage)?;
         let range = vk::PushConstantRange::default()
@@ -346,52 +352,101 @@ impl Occlusion {
     /// Resolve the batch (outside a rendering pass and any condition; no
     /// segment active): copy its query results, sum each report's
     /// segments and the count so far, and write the reports' counts.
-    fn resolve(&mut self, device: &ash::Device, commands: vk::CommandBuffer, fence: vk::Fence) {
+    fn resolve(
+        &mut self,
+        device: &ash::Device,
+        commands: vk::CommandBuffer,
+        fence: vk::Fence,
+    ) -> usize {
         if self.pending.is_empty() && self.reset_from.is_none() && self.ended == self.batch_from {
-            return;
+            return 0;
         }
         let slot = self.slot(fence);
-        // The plan: each report, then the count so far (into the
-        // accumulator).
-        let mut plan: Vec<[u32; 4]> = self
-            .pending
-            .iter()
-            .map(|report| [report.from, report.to, u32::from(report.carry), 0])
-            .collect();
-        plan.push([
+        // A dispatch cannot order writes by invocation number. Every
+        // destination is a separate, aligned 16-byte block or we use
+        // the ordered transfers for the entire batch.
+        self.destinations.clear();
+        let direct = !self.pending.is_empty()
+            && self.pending.iter().all(|report| {
+                report
+                    .destination
+                    .is_some_and(|at| self.destinations.insert(at))
+            });
+        let count = self.pending.len() as u32 + 1;
+        let first = slot as u32 * PLANS + self.plan_next[slot];
+        self.plan_next[slot] += count;
+        let entries = self
+            .plans
+            .slice_mut(first as usize * PLAN_BYTES, count as usize * PLAN_BYTES)
+            .as_chunks_mut::<PLAN_BYTES>()
+            .0;
+        let (last, reports) = entries.split_last_mut().unwrap();
+        for (entry, report) in reports.iter_mut().zip(&self.pending) {
+            write_plan(
+                entry,
+                report.from,
+                report.to,
+                report.carry,
+                if direct {
+                    report.destination.unwrap()
+                } else {
+                    0
+                },
+                report.timestamp,
+            );
+        }
+        // Only the last invocation produces the next accumulator.
+        // It must not overwrite the value the other invocations read.
+        write_plan(
+            last,
             self.reset_from.unwrap_or(self.batch_from),
             self.ended,
-            u32::from(self.reset_from.is_none()),
+            self.reset_from.is_none(),
             0,
-        ]);
-        let first = slot as u32 * PLANS + self.plan_next[slot];
-        self.plan_next[slot] += plan.len() as u32;
-        let bytes: Vec<u8> = plan
-            .iter()
-            .flatten()
-            .flat_map(|word| word.to_le_bytes())
-            .collect();
-        self.plans.write(first as usize * 16, &bytes);
+            0,
+        );
         let queries = self.ended - self.batch_from;
         let push: Vec<u8> = [
-            self.plans_address + u64::from(first) * 16,
+            self.plans_address + u64::from(first) * PLAN_BYTES as u64,
             self.results_address,
             self.sums_address + u64::from(first) * 8,
             self.accumulator_address,
         ]
         .iter()
         .flat_map(|word| word.to_le_bytes())
-        .chain((plan.len() as u32).to_le_bytes())
+        .chain(count.to_le_bytes())
         .chain([0; 4])
         .collect();
-        let to_compute = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::HOST_READ);
+        // A direct store must also follow prior readers and writers of
+        // the destination, including a conditional render in this batch.
+        let (before, to_compute, after, write_access) = if direct {
+            (
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(
+                        vk::AccessFlags::SHADER_READ
+                            | vk::AccessFlags::SHADER_WRITE
+                            | vk::AccessFlags::HOST_READ,
+                    ),
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+            )
+        } else {
+            (
+                vk::PipelineStageFlags::TRANSFER,
+                vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::HOST_READ),
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_WRITE,
+            )
+        };
         let to_copy = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
             .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::HOST_READ);
         let written = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .src_access_mask(write_access)
             .dst_access_mask(
                 vk::AccessFlags::MEMORY_READ
                     | vk::AccessFlags::MEMORY_WRITE
@@ -415,7 +470,7 @@ impl Occlusion {
             }
             device.cmd_pipeline_barrier(
                 commands,
-                vk::PipelineStageFlags::TRANSFER,
+                before,
                 vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::HOST,
                 vk::DependencyFlags::empty(),
                 &[to_compute],
@@ -430,7 +485,7 @@ impl Occlusion {
                 0,
                 &push,
             );
-            device.cmd_dispatch(commands, (plan.len() as u32).div_ceil(64), 1, 1);
+            device.cmd_dispatch(commands, count.div_ceil(64), 1, 1);
             device.cmd_pipeline_barrier(
                 commands,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -440,53 +495,58 @@ impl Occlusion {
                 &[],
                 &[],
             );
-            // Keep each count and timestamp together when later reports
-            // overwrite part or all of the same destination.
-            let mut written_words = std::collections::HashSet::new();
+            // Completed sums are identical on both paths.
             for (index, report) in self.pending.iter().enumerate() {
                 if let Some(id) = report.id {
                     self.history.pending[slot].push((id, sum_at(index as u32) as usize));
                 }
-                let words = || {
-                    (0..16)
-                        .step_by(4)
-                        .map(|word| (report.buffer, report.offset + word))
-                };
-                if words().any(|word| written_words.contains(&word)) {
-                    let overlap = vk::BufferMemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .buffer(report.buffer)
-                        .offset(report.offset)
-                        .size(16);
-                    device.cmd_pipeline_barrier(
+            }
+            if !direct {
+                // Keep each count and timestamp together when later reports
+                // overwrite part or all of the same destination.
+                let mut written_words = std::collections::HashSet::new();
+                for (index, report) in self.pending.iter().enumerate() {
+                    let words = || {
+                        (0..16)
+                            .step_by(4)
+                            .map(|word| (report.buffer, report.offset + word))
+                    };
+                    if words().any(|word| written_words.contains(&word)) {
+                        let overlap = vk::BufferMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .buffer(report.buffer)
+                            .offset(report.offset)
+                            .size(16);
+                        device.cmd_pipeline_barrier(
+                            commands,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[overlap],
+                            &[],
+                        );
+                    }
+                    written_words.extend(words());
+                    let copy = vk::BufferCopy {
+                        src_offset: sum_at(index as u32),
+                        dst_offset: report.offset,
+                        size: 8,
+                    };
+                    device.cmd_copy_buffer(commands, self.sums.buffer, report.buffer, &[copy]);
+                    device.cmd_update_buffer(
                         commands,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[overlap],
-                        &[],
+                        report.buffer,
+                        report.offset + 8,
+                        &report.timestamp.to_le_bytes(),
                     );
                 }
-                written_words.extend(words());
-                let copy = vk::BufferCopy {
-                    src_offset: sum_at(index as u32),
-                    dst_offset: report.offset,
-                    size: 8,
-                };
-                device.cmd_copy_buffer(commands, self.sums.buffer, report.buffer, &[copy]);
-                device.cmd_update_buffer(
-                    commands,
-                    report.buffer,
-                    report.offset + 8,
-                    &report.timestamp.to_le_bytes(),
-                );
             }
             let total = vk::BufferCopy {
-                src_offset: sum_at(plan.len() as u32 - 1),
+                src_offset: sum_at(count - 1),
                 dst_offset: 0,
                 size: 8,
             };
@@ -498,7 +558,7 @@ impl Occlusion {
             );
             device.cmd_pipeline_barrier(
                 commands,
-                vk::PipelineStageFlags::TRANSFER,
+                after,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::DependencyFlags::empty(),
                 &[written],
@@ -506,9 +566,11 @@ impl Occlusion {
                 &[],
             );
         }
+        let direct_reports = if direct { self.pending.len() } else { 0 };
         self.pending.clear();
         self.reset_from = None;
         self.batch_from = self.ended;
+        direct_reports
     }
 
     pub(crate) fn destroy(self, device: &ash::Device) {
@@ -736,6 +798,7 @@ impl Renderer {
         let counting = self.occlusion()?.active.is_some();
         let resume = self.occlusion()?.resume;
         self.next_segment(false)?;
+        let destination = self.report_destination(buffer, offset);
         let occlusion = self.occlusion.as_mut().expect("made by next_segment");
         let id = if track {
             occlusion.history.issue()
@@ -743,6 +806,7 @@ impl Renderer {
             None
         };
         occlusion.pending.push(Pending {
+            destination,
             id,
             from: occlusion.reset_from.unwrap_or(occlusion.batch_from),
             to: occlusion.ended,
@@ -769,12 +833,13 @@ impl Renderer {
         {
             let counting = occlusion.active.is_some();
             occlusion.end(&device, commands);
-            occlusion.resolve(&device, commands, fence);
+            let direct = occlusion.resolve(&device, commands, fence);
             if counting && occlusion.has_room(fence) {
                 occlusion.begin(&device, commands, fence, false);
             } else if counting {
                 occlusion.resume = true;
             }
+            self.stat("stat: reports stored by resolve shader", direct as u64);
         }
     }
 
@@ -791,7 +856,8 @@ impl Renderer {
                 occlusion.end(&device, commands);
                 occlusion.resume = true;
             }
-            occlusion.resolve(&device, commands, fence);
+            let direct = occlusion.resolve(&device, commands, fence);
+            self.stat("stat: reports stored by resolve shader", direct as u64);
         }
     }
 
@@ -812,7 +878,23 @@ impl Renderer {
     }
 }
 
-/// For each of `count` plan entries (four u32: from, to, carry, unused),
+fn write_plan(
+    entry: &mut [u8; PLAN_BYTES],
+    from: u32,
+    to: u32,
+    carry: bool,
+    destination: u64,
+    timestamp: u64,
+) {
+    entry[0..4].copy_from_slice(&from.to_le_bytes());
+    entry[4..8].copy_from_slice(&to.to_le_bytes());
+    entry[8..12].copy_from_slice(&u32::from(carry).to_le_bytes());
+    entry[12..16].fill(0);
+    entry[16..24].copy_from_slice(&destination.to_le_bytes());
+    entry[24..32].copy_from_slice(&timestamp.to_le_bytes());
+}
+
+/// For each plan entry (from, to, carry, padding, destination, timestamp),
 /// one invocation each: `sums[i] = (carry ? accumulator : 0) +
 /// results[from] + ... + results[to - 1]` (u64). The push constants hold
 /// the plan, results, sums and accumulator addresses (u64), then count.
@@ -840,6 +922,11 @@ fn sum_program() -> Vec<u32> {
     let push_u32 = module.pointer(storage::PUSH_CONSTANT, u32_type);
     let global_u64 = module.pointer(storage::PHYSICAL_STORAGE_BUFFER, u64_type);
     let global_u32 = module.pointer(storage::PHYSICAL_STORAGE_BUFFER, u32_type);
+    let pair = module.ty(Type::Vector {
+        component: u64_type,
+        count: 2,
+    });
+    let pair_pointer = module.pointer(storage::PHYSICAL_STORAGE_BUFFER, pair);
     let vector = module.ty(Type::Vector {
         component: u32_type,
         count: 3,
@@ -861,6 +948,8 @@ fn sum_program() -> Vec<u32> {
         module.constant64(u64_type, 8),
         module.constant64(u64_type, 16),
     );
+    let stamp_offset = module.constant64(u64_type, 24);
+    let stride = module.constant64(u64_type, PLAN_BYTES as u64);
     let function_u32 = module.pointer(storage::FUNCTION, u32_type);
     let function_u64 = module.pointer(storage::FUNCTION, u64_type);
     let mut main = Function::new(&mut module, void, function_type);
@@ -893,7 +982,7 @@ fn sum_program() -> Vec<u32> {
         main.value(module, op::LOAD, ty, &[pointer, 2, alignment])
     };
     let index64 = main.value(&mut module, op::U_CONVERT, u64_type, &[index]);
-    let entry_offset = main.value(&mut module, op::I_MUL, u64_type, &[index64, sixteen64]);
+    let entry_offset = main.value(&mut module, op::I_MUL, u64_type, &[index64, stride]);
     let entry = main.value(&mut module, op::I_ADD, u64_type, &[plans, entry_offset]);
     let from = load(&mut main, &mut module, entry, global_u32, u32_type, 4);
     let to_at = main.value(&mut module, op::I_ADD, u64_type, &[entry, four64]);
@@ -941,6 +1030,21 @@ fn sum_program() -> Vec<u32> {
     let out = main.value(&mut module, op::CONVERT_U_TO_PTR, global_u64, &[out_at]);
     let total = main.value(&mut module, op::LOAD, u64_type, &[sum]);
     main.emit(op::STORE, &[out, total, 2, 8]);
+    // A null address is a transfer plan or the accumulator entry.
+    let target_at = main.value(&mut module, op::I_ADD, u64_type, &[entry, sixteen64]);
+    let target = load(&mut main, &mut module, target_at, global_u64, u64_type, 8);
+    let direct = main.value(&mut module, op::I_NOT_EQUAL, bool_type, &[target, zero64]);
+    let (save, done) = (module.id(), module.id());
+    main.emit(op::SELECTION_MERGE, &[done, 0]);
+    main.emit(op::BRANCH_CONDITIONAL, &[direct, save, done]);
+    main.label(save);
+    let stamp_at = main.value(&mut module, op::I_ADD, u64_type, &[entry, stamp_offset]);
+    let stamp = load(&mut main, &mut module, stamp_at, global_u64, u64_type, 8);
+    let dest = main.value(&mut module, op::CONVERT_U_TO_PTR, pair_pointer, &[target]);
+    let data = main.value(&mut module, op::COMPOSITE_CONSTRUCT, pair, &[total, stamp]);
+    main.emit(op::STORE, &[dest, data, 2, 16]);
+    main.emit(op::BRANCH, &[done]);
+    main.label(done);
     main.emit(op::BRANCH, &[end]);
     main.label(end);
     main.emit(op::RETURN, &[]);
@@ -958,6 +1062,71 @@ fn sum_program() -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resident_reports_store_aligned_pairs_and_order_overlaps() {
+        let Ok(gpu) = crate::vulkan::Gpu::new() else {
+            return;
+        };
+        if !gpu.buffer_device_address {
+            return;
+        }
+        let mut renderer = crate::renderer::Renderer::new(gpu).unwrap();
+        let (one, _) = renderer.resident_buffer(1, 96).unwrap();
+        let (two, _) = renderer.resident_buffer(2, 96).unwrap();
+        assert!(renderer.report_destination(one, 80).is_some());
+        assert!(renderer.report_destination(one, 84).is_none());
+        assert!(renderer.report_destination(one, u64::MAX).is_none());
+        assert!(renderer.report_destination(one, 4).is_none());
+        let count =
+            |r: &crate::renderer::Renderer| r.counted("stat: reports stored by resolve shader");
+        let stamp = |i: u64| 0x8bac_0020_8000_0abc_u64 + i;
+        renderer.samples_reset().unwrap();
+        for i in 0..6 {
+            renderer.samples_report(one, i * 16, stamp(i)).unwrap();
+            renderer
+                .samples_report(two, (5 - i) * 16, stamp(6 + i))
+                .unwrap();
+        }
+        let a = renderer.read_resident(1, 0, 96).unwrap();
+        let b = renderer.read_resident(2, 0, 96).unwrap();
+        assert_eq!(count(&renderer), 12);
+        // Reusing a destination within one batch must preserve queue order.
+        renderer.samples_report(one, 16, stamp(13)).unwrap();
+        renderer.samples_report(one, 16, stamp(14)).unwrap();
+        let c = renderer.read_resident(1, 0, 96).unwrap();
+        assert_eq!(count(&renderer), 12);
+        // A partial overwrite also takes the transfer path.
+        renderer.samples_report(one, 32, stamp(15)).unwrap();
+        renderer.samples_report(one, 36, stamp(16)).unwrap();
+        let e = renderer.read_resident(1, 0, 96).unwrap();
+        assert_eq!(count(&renderer), 12);
+        // Retired addresses are unavailable for new reports. The pending
+        // write retains its allocation even when the same key is rebound.
+        renderer.samples_report(one, 64, stamp(17)).unwrap();
+        renderer.retire_resident_buffer(1);
+        assert!(renderer.report_destination(one, 64).is_none());
+        let (other, _) = renderer.resident_buffer(1, 96).unwrap();
+        assert_ne!(one, other);
+        renderer.samples_report(other, 64, stamp(18)).unwrap();
+        let f = renderer.read_resident(1, 64, 16).unwrap();
+        assert_eq!(count(&renderer), 14);
+        renderer.flush().unwrap();
+        let results = renderer.take_reads(&[a, b, c, e, f]);
+        let pair = |i| [0_u64.to_le_bytes(), stamp(i).to_le_bytes()].concat();
+        let mut expect = (0..6).flat_map(pair).collect::<Vec<_>>();
+        assert_eq!(results[&a], expect);
+        assert_eq!(
+            results[&b],
+            (6..12).rev().flat_map(pair).collect::<Vec<_>>()
+        );
+        expect[16..32].copy_from_slice(&pair(14));
+        assert_eq!(results[&c], expect);
+        expect[32..48].copy_from_slice(&pair(15));
+        expect[36..52].copy_from_slice(&pair(16));
+        assert_eq!(results[&e], expect);
+        assert_eq!(results[&f], pair(18));
+    }
+
     #[test]
     fn samples_expire_across_wrap_and_late_retirement() {
         let mut history = super::SampleHistory::new();
