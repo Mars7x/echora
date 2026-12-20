@@ -400,6 +400,12 @@ impl HostMemory {
         }
     }
 
+    /// Access through the physical mapping can precede any worker
+    /// mapping, in particular for a kernel write to a write-only page.
+    pub(crate) fn prepare_physical_page(&mut self, page: u64) {
+        self.ensure_chunk((page / CHUNK) as usize);
+    }
+
     /// Create chunk `chunk`'s section and map it into the physical view.
     fn ensure_chunk(&mut self, chunk: usize) {
         if self.chunks[chunk].is_some() {

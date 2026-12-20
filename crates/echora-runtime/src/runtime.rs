@@ -1274,8 +1274,8 @@ impl Machine {
                     .into(),
             });
         }
-        let word = match self.memory.read_u32(address) {
-            Ok(word) => word,
+        let word = match self.load_sync_word(address, 4) {
+            Ok(word) => word as u32,
             Err(Trap::MemoryFault { .. }) => return Ok(Some(0xd401)),
             Err(trap) => return Err(trap),
         };
@@ -1449,7 +1449,7 @@ impl Machine {
         }
         if self.synchronization_waits.condition_waiters(key).is_empty() {
             if let Ok(()) = self.memory.check_write(key, 4) {
-                self.memory.write_u32(key, 0)?;
+                self.guest_store_u32(key, 0)?;
             }
         }
         Ok(())
@@ -1472,43 +1472,36 @@ impl Machine {
         true
     }
 
+    /// Wait SVCs execute under the machine lock. This stabilizes mappings,
+    /// but generated code on another worker can still issue a CAS on the
+    /// same word. Check permission first without making a plain copy.
+    fn load_sync_word(&self, address: u64, bytes: u8) -> Result<u64, Trap> {
+        self.memory.check_read(address, usize::from(bytes))?;
+        self.core
+            .memory
+            .load_acquire_rcpc_single_thread(address, bytes)
+    }
+
     /// Compare-and-swap on a guest word, returning the value seen. The
     /// kernel updates user memory with LDXR/STXR loops because other cores
     /// run user code meanwhile; with several workers so do these, so a
     /// read-then-write here can overwrite a guest lock or unlock.
     fn guest_cas_u32(&mut self, address: u64, expected: u32, desired: u32) -> Result<u32, Trap> {
-        self.memory.check_write(address, 4)?;
-        let seen = self.core.memory.compare_exchange_single_thread(
-            address,
-            4,
-            u64::from(expected),
-            u64::from(desired),
-            true,
-            true,
-        )?;
-        Ok(seen as u32)
+        self.memory
+            .compare_exchange_atomic_u32(address, expected, desired)
     }
 
     /// Store a guest word atomically: with several workers, guest code on
     /// other cores may compare-and-swap it at the same time.
     fn guest_store_u32(&mut self, address: u64, value: u32) -> Result<(), Trap> {
-        self.memory.check_write(address, 4)?;
-        self.core.memory.atomic_rmw_single_thread(
-            address,
-            4,
-            echora_guest::memory::AtomicOp::Swap,
-            u64::from(value),
-            false,
-            true,
-        )?;
-        Ok(())
+        self.memory.store_atomic_u32(address, value)
     }
 
     /// Atmosphere UpdateLockAtomic: take the mutex word for `tag` if it is
     /// free, else mark the current owner as having waiters. The previous
     /// word is returned (0: `tag` now owns the mutex).
     fn update_lock_atomic(&mut self, address: u64, tag: u32) -> Result<u32, Trap> {
-        let mut word = self.memory.read_u32(address)?;
+        let mut word = self.load_sync_word(address, 4)? as u32;
         loop {
             let next = if word == 0 {
                 tag
@@ -1574,11 +1567,7 @@ impl Machine {
                     .into(),
             });
         }
-        let read = if kind == 3 {
-            self.memory.read_u64(address)
-        } else {
-            self.memory.read_u32(address).map(u64::from)
-        };
+        let read = self.load_sync_word(address, if kind == 3 { 8 } else { 4 });
         let current_raw = match read {
             Ok(word) => word,
             Err(Trap::MemoryFault { .. }) => return Ok(Some(0xd401)),
@@ -1661,7 +1650,7 @@ impl Machine {
             )
         });
         if kind != 0 {
-            let current_value = match self.memory.read_u32(address) {
+            let current_value = match self.load_sync_word(address, 4) {
                 Ok(word) => word as i32,
                 Err(Trap::MemoryFault { .. }) => return Ok(0xd401),
                 Err(trap) => return Err(trap),
@@ -1742,7 +1731,7 @@ impl Machine {
         self.apply_thread_priorities(&plan.priorities)?;
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         let result = if writable {
-            self.memory.write_u32(address, plan.next_word)?;
+            self.guest_store_u32(address, plan.next_word)?;
             0
         } else {
             0xd401
@@ -7822,6 +7811,174 @@ mod tests {
             m.memory.query(m.layout.tls_base).state,
             crate::memory::STATE_FREE
         );
+    }
+
+    #[test]
+    fn handoff_on_a_partially_protected_page_respects_the_exact_code_range() {
+        let mut m = mutex_test_machine();
+        let base = 0xa000;
+        m.memory.write_u64(base, 0x1234_5678_0000_0100).unwrap();
+        m.memory.protect_translated_code(base + 4, 4).unwrap();
+        assert_eq!(m.guest_cas_u32(base, 0x100, 0x4000_0100).unwrap(), 0x100);
+        assert_eq!(m.load_sync_word(base, 4).unwrap(), 0x4000_0100);
+        assert_eq!(m.arbitrate_unlock_result(base).unwrap(), 0);
+        assert_eq!(m.memory.read_u32(base).unwrap(), 0);
+        assert!(matches!(
+            m.guest_store_u32(base + 4, 42),
+            Err(Trap::InvalidState { .. })
+        ));
+        assert!(matches!(
+            m.guest_cas_u32(base + 4, 0x1234_5678, 0),
+            Err(Trap::InvalidState { .. })
+        ));
+        assert_eq!(m.memory.read_u32(base + 4).unwrap(), 0x1234_5678);
+        assert!(m.memory.store_atomic_u32(base + 1, 0).is_err());
+    }
+
+    #[test]
+    fn kernel_and_worker_see_the_same_canonical_word_through_a_stack_alias() {
+        let mut m = thread_machine();
+        let alias = m.layout.stack_region_base;
+        let mut view = m.memory.view();
+        m.guest_store_u32(alias, 0x100).unwrap();
+        assert_eq!(
+            view.compare_exchange_single_thread(alias, 4, 0x100, 0x200, true, true)
+                .unwrap(),
+            0x100
+        );
+        assert_eq!(m.guest_cas_u32(alias, 0x100, 0x300).unwrap(), 0x200);
+        assert_eq!(m.guest_cas_u32(alias, 0x200, 0x300).unwrap(), 0x200);
+        assert_eq!(
+            view.load_acquire_rcpc_single_thread(alias, 4).unwrap(),
+            0x300
+        );
+        assert!(m.guest_store_u32(0x8000, 0).is_err());
+        m.memory
+            .unmap_stack_alias(alias, 0x8000, PAGE_SIZE)
+            .unwrap();
+        assert_eq!(m.memory.read_u32(0x8000).unwrap(), 0x300);
+    }
+
+    #[test]
+    fn synchronization_reads_require_read_access_even_when_the_host_allows_more() {
+        let mut m = thread_machine();
+        let base = 0xa000;
+        let word = 0x0912_3456_4000_0100u64;
+        m.memory
+            .map(base, PAGE_SIZE, WRITE, STATE_NORMAL, "sync")
+            .unwrap();
+        m.memory.initialize(base, &word.to_le_bytes()).unwrap();
+        assert!(m.memory.check_read(base + 1, usize::MAX).is_err());
+        // The kernel preflights its access before touching the worker view.
+        let mut other = m.memory.view();
+        assert_eq!(
+            m.arbitrate_lock_result(0x100, base, 0x200).unwrap(),
+            Some(0xd401)
+        );
+        assert_eq!(
+            m.wait_for_address_result(base, 3, word, 0).unwrap(),
+            Some(0xd401)
+        );
+        assert_eq!(
+            m.signal_to_address_result(base, 1, word as i32, 0).unwrap(),
+            0xd401
+        );
+        m.memory.set_permissions(base, PAGE_SIZE, READ).unwrap();
+        assert_eq!(
+            m.wait_for_address_result(base, 3, word, 0).unwrap(),
+            Some(0xea01)
+        );
+        assert_eq!(
+            m.wait_for_address_result(base, 3, word ^ (1 << 32), 0)
+                .unwrap(),
+            Some(0xfa01)
+        );
+        assert_eq!(
+            m.signal_to_address_result(base, 1, word as i32, 0).unwrap(),
+            0xd401
+        );
+        assert_eq!(
+            other.load_acquire_rcpc_single_thread(base, 8).unwrap(),
+            word
+        );
+        m.memory
+            .set_permissions(base, PAGE_SIZE, READ | WRITE)
+            .unwrap();
+        other.store_release_single_thread(base, 4, 0x2345).unwrap();
+        assert_eq!(
+            m.wait_for_address_result(base, 2, 0x2345, 0).unwrap(),
+            Some(0xea01)
+        );
+        assert_eq!(m.signal_to_address_result(base, 1, 0x2345, 0).unwrap(), 0);
+        assert_eq!(
+            other.load_acquire_rcpc_single_thread(base, 4).unwrap(),
+            0x2346
+        );
+        m.memory.set_permissions(base, PAGE_SIZE, 0).unwrap();
+        assert_eq!(
+            m.wait_for_address_result(base, 2, 0, 0).unwrap(),
+            Some(0xd401)
+        );
+    }
+
+    #[test]
+    fn a_worker_can_claim_a_mutex_as_the_kernel_releases_it() {
+        let mut m = mutex_test_machine();
+        let address = 0xa040;
+        let mut worker = m.memory.view();
+        let (release, ready) = std::sync::mpsc::sync_channel(0);
+        let (response, reply) = std::sync::mpsc::sync_channel(0);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                while let Ok(()) = ready.recv() {
+                    let seen = worker
+                        .compare_exchange_single_thread(address, 4, 0, 0x200, true, true)
+                        .unwrap();
+                    response.send(seen).unwrap();
+                }
+            });
+            for _ in 0..256 {
+                m.guest_store_u32(address, 0x100).unwrap();
+                release.send(()).unwrap();
+                assert_eq!(m.arbitrate_unlock_result(address).unwrap(), 0);
+                // Either the worker saw the old owner before the release,
+                // or it atomically claimed the free mutex after it.
+                let owner = match reply.recv().unwrap() {
+                    0x100 => 0,
+                    0 => 0x200,
+                    seen => panic!("unexpected owner {seen:#x}"),
+                };
+                assert_eq!(m.load_sync_word(address, 4).unwrap(), owner);
+                assert_eq!(m.update_lock_atomic(address, 0x100).unwrap(), owner as u32);
+                let expected = if owner == 0 {
+                    0x100
+                } else {
+                    0x200 | MUTEX_WAIT_MASK
+                };
+                assert_eq!(m.load_sync_word(address, 4).unwrap(), u64::from(expected));
+            }
+            drop(release);
+        });
+    }
+
+    #[test]
+    fn condition_keys_and_mutex_words_can_be_write_only_and_uninitialized() {
+        let mut m = thread_machine();
+        let base = 0xa000;
+        m.memory
+            .map(base, PAGE_SIZE, WRITE, STATE_NORMAL, "sync")
+            .unwrap();
+        assert_eq!(
+            m.wait_condition_result(base, base + 4, 1, 0).unwrap(),
+            Some(0xea01)
+        );
+        m.memory.set_permissions(base, PAGE_SIZE, READ).unwrap();
+        assert_eq!(m.memory.read_u32(base).unwrap(), 0);
+        assert_eq!(m.memory.read_u32(base + 4).unwrap(), 1);
+        m.memory.set_permissions(base, PAGE_SIZE, WRITE).unwrap();
+        m.signal_condition(base + 4, 1).unwrap();
+        m.memory.set_permissions(base, PAGE_SIZE, READ).unwrap();
+        assert_eq!(m.memory.read_u32(base + 4).unwrap(), 0);
     }
 
     #[test]
