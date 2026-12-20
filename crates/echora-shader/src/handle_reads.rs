@@ -2,9 +2,12 @@
 //! uses these lookups to populate descriptors before draws that read their
 //! handles from a buffer. Unrecognized instructions end the analysis.
 
+mod computed_pointers;
+
 use crate::decode::{
     Address, Combine, Instruction, IntCompare, Op, Operand, Pred, Reg, Space, Src, UniformReg,
 };
+use computed_pointers::ComputedPointers;
 
 type Id = usize;
 type Value = Option<Id>;
@@ -1219,10 +1222,26 @@ mod tests {
     }
 }
 
-/// All bytes a compute program can write through pointers derived from
+/// All bytes a program can write through pointers derived from
 /// uniform constant-bank loads, independent of control flow.
 #[derive(Debug)]
-pub struct UniformWriteRanges(Vec<UniformPointer>);
+pub struct UniformWriteRanges(Vec<UniformPointer>, Option<ComputedPointers>);
+
+// Straight-line code and direct branches need at most two successors.
+// Borrow resolved switch destinations instead of copying each table.
+struct Successors<'a> {
+    direct: [Option<usize>; 2],
+    table: &'a [usize],
+}
+
+impl Successors<'_> {
+    fn iter(&self) -> impl Iterator<Item = usize> {
+        self.direct
+            .into_iter()
+            .flatten()
+            .chain(self.table.iter().copied())
+    }
+}
 
 #[derive(Debug)]
 struct UniformPointer {
@@ -1299,7 +1318,7 @@ impl UniformDefinitions {
         !operand.neg && matches!(operand.src, Src::Reg(Reg(63)) | Src::Imm(0))
     }
 
-    fn low_sum(&self, d: Reg, base: Operand) -> Option<PointerCarry> {
+    fn low_sum(&self, d: Reg, base: Operand, extra: u32) -> Option<PointerCarry> {
         if d.0 >= 62 {
             return None;
         }
@@ -1309,7 +1328,8 @@ impl UniformDefinitions {
         if d.0 == pointer + 1 {
             return None;
         }
-        let base = self.pointers[usize::from(pointer)]?;
+        let mut base = self.pointers[usize::from(pointer)]?;
+        base.max_offset = base.max_offset.checked_add(i64::from(extra))?;
         Some(PointerCarry {
             base,
             high_input: pointer + 1,
@@ -1347,9 +1367,7 @@ impl UniformDefinitions {
         {
             return None;
         }
-        let mut address = carry.base;
-        address.max_offset = address.max_offset.checked_add(i64::from(u32::MAX))?;
-        Some((usize::from(carry.low_result), address))
+        Some((usize::from(carry.low_result), carry.base))
     }
 
     fn advance(&mut self, instruction: &Instruction) {
@@ -1398,7 +1416,16 @@ impl UniformDefinitions {
                     && !b.neg
                     && !carry_out[0].negated
                     && Self::zero(c))
-                .then(|| self.low_sum(d, a).or_else(|| self.low_sum(d, b)))
+                .then(|| {
+                    // A literal addition has a much smaller upper bound
+                    // than the full range of an unknown register.
+                    let bound = |operand: Operand| match operand.src {
+                        Src::Imm(value) => value,
+                        _ => u32::MAX,
+                    };
+                    self.low_sum(d, a, bound(b))
+                        .or_else(|| self.low_sum(d, b, bound(a)))
+                })
                 .flatten();
                 self.overwrite(d.0, d.0);
                 self.set_carry(carry_out[0].index, carry);
@@ -1420,7 +1447,7 @@ impl UniformDefinitions {
                 // LEA's shifted term is a u32, so its addition has the
                 // same carry and bound as an unsigned low-word sum.
                 let carry = (unconditional && !high && !negate_shifted && !extended)
-                    .then(|| self.low_sum(d, b))
+                    .then(|| self.low_sum(d, b, u32::MAX))
                     .flatten();
                 self.overwrite(d.0, d.0);
                 self.set_carry(overflow, carry);
@@ -1486,28 +1513,209 @@ impl UniformDefinitions {
 
 impl UniformWriteRanges {
     pub fn from_program(program: &[u8]) -> Option<Self> {
-        if crate::is_graphics(program) {
+        let instructions = if crate::is_graphics(program) {
+            program.get(crate::GRAPHICS_HEADER_SIZE..)?
+        } else {
+            program
+        };
+        Self::compile(&crate::program_code(instructions).ok()?)
+    }
+
+    fn compile(code: &[Instruction]) -> Option<Self> {
+        // A return through a register has no single successor in the
+        // original code. Reuse the translator's proof of each return
+        // address and follow the direct branches of each private copy.
+        if code.iter().any(|i| matches!(i.op, Op::Ret { .. })) {
+            let expanded = crate::compute::expand_for_writes(code)?;
+            return Self::compile_reaching(&expanded);
+        }
+        Self::compile_reaching(code)
+    }
+
+    /// LEA adds a 32-bit value to the low half of a pointer. When
+    /// IMAD.X or IADD3.X adds exactly its carry to the matching high half, the
+    /// resulting address lies within one unsigned word of the base.
+    /// Walk a short straight-line span so joins, loops and long lists
+    /// of stores cannot make this analysis quadratic.
+    fn carried_pointer(
+        at: usize,
+        low: Reg,
+        code: &[Instruction],
+        entries: &[bool],
+    ) -> Option<UniformAddress> {
+        let high = Reg(low.0.checked_add(1)?);
+        if high == Reg::ZERO {
             return None;
         }
-        let code = crate::program_code(program).ok()?;
-        Self::compile_reaching(&code)
+        let guard = code[at].guard;
+        let mut upper = None;
+        for i in (at.saturating_sub(32)..at).rev() {
+            // A branch into the span can bypass either definition.
+            if entries[i + 1] || code[i].uniform {
+                return None;
+            }
+            let instruction = &code[i];
+            let (dest, predicates) = match instruction.op {
+                Op::Mov { d, .. } | Op::Sel { d, .. } | Op::Imad { d, .. } => (d, [7, 7]),
+                Op::Lea { d, overflow, .. } => (d, [overflow, 7]),
+                Op::Iadd3 { d, carry_out, .. } => (d, carry_out.map(|p| p.index)),
+                Op::Lop3 { d, p, .. } => (d, [p.index, 7]),
+                Op::Plop3 { p, q, .. } | Op::Isetp { p, q, .. } | Op::Fsetp { p, q, .. } => {
+                    (Reg::ZERO, [p, q])
+                }
+                Op::Store { .. } => continue,
+                _ => return None,
+            };
+            if !guard.is_true() && predicates.contains(&guard.index) {
+                return None;
+            }
+            let defines = instruction.guard.is_true() || instruction.guard == guard;
+            if dest == low {
+                let (bank, upper_offset, carry) = upper?;
+                let Op::Lea {
+                    b:
+                        Operand {
+                            src:
+                                Src::Const {
+                                    bank: low_bank,
+                                    offset,
+                                },
+                            neg: false,
+                            ..
+                        },
+                    high: false,
+                    negate_shifted: false,
+                    extended: false,
+                    overflow,
+                    ..
+                } = instruction.op
+                else {
+                    return None;
+                };
+                if defines
+                    && overflow == carry
+                    && bank == low_bank
+                    && offset.is_multiple_of(4)
+                    && offset.checked_add(4)? == upper_offset
+                {
+                    return Some(UniformAddress {
+                        constant: (bank, offset),
+                        max_offset: i64::from(u32::MAX),
+                    });
+                }
+                return None;
+            }
+            if let Some((_, _, carry)) = upper {
+                if predicates.contains(&carry) {
+                    return None;
+                }
+            } else if dest == high {
+                let zero =
+                    |op: Operand| !op.neg && matches!(op.src, Src::Reg(Reg::ZERO) | Src::Imm(0));
+                let (source, index) = match instruction.op {
+                    Op::Imad {
+                        a,
+                        b,
+                        c,
+                        carry_in:
+                            Some(Pred {
+                                index,
+                                negated: false,
+                            }),
+                        ..
+                    } if zero(a) || zero(b) => (c, index),
+                    Op::Iadd3 {
+                        a,
+                        b,
+                        c,
+                        extended: true,
+                        carry_in:
+                            [
+                                Pred {
+                                    index,
+                                    negated: false,
+                                },
+                                Pred {
+                                    index: 7,
+                                    negated: true,
+                                },
+                            ],
+                        ..
+                    } if zero(a) && zero(c) => (b, index),
+                    _ => return None,
+                };
+                let Operand {
+                    src: Src::Const { bank, offset },
+                    neg: false,
+                    ..
+                } = source
+                else {
+                    return None;
+                };
+                if !defines || index >= 7 || bank >= 18 {
+                    return None;
+                }
+                upper = Some((bank, offset, index));
+            }
+        }
+        None
     }
 
     /// Constant-bank pointer definitions that reach every path to a write.
     /// Any incoming path with a different or unknown definition invalidates
     /// the pair until a later instruction establishes a new definition.
     fn compile_reaching(code: &[Instruction]) -> Option<Self> {
+        Self::compile_resolved(code, None)
+    }
+
+    /// Analyze only the destinations of switches resolved by the translator.
+    /// Pass the same constant snapshot as the translation, or None to
+    /// decline indirect branches. Never accept a table from unrelated code.
+    pub fn from_compute_program(program: &[u8], constants: Option<&[u8]>) -> Option<Self> {
+        let instructions = crate::program_code(program).ok()?;
+        if instructions.iter().any(|i| matches!(i.op, Op::Brx { .. })) {
+            let targets =
+                crate::jump_tables::JumpTables::analyze(&instructions)?.resolve(constants?)?;
+            return Self::compile_resolved(&instructions, Some(&targets));
+        }
+        Self::compile(&instructions)
+    }
+
+    fn compile_resolved(
+        code: &[Instruction],
+        targets: Option<&crate::jump_tables::JumpTargets>,
+    ) -> Option<Self> {
+        let mut entries = vec![false; code.len()];
         let mut successors = Vec::with_capacity(code.len());
         let mut writes = Vec::new();
         for (index, instruction) in code.iter().enumerate() {
             let next = (index + 1 < code.len()).then_some(index + 1);
-            successors.push(match instruction.op {
+            let mut table: &[usize] = &[];
+            let direct = match instruction.op {
+                Op::Brx { .. } => {
+                    table = targets?.0.get(&index)?;
+                    if table.is_empty() {
+                        return None;
+                    }
+                    for &target in table {
+                        *entries.get_mut(target)? = true;
+                    }
+                    [
+                        if instruction.guard.is_true() {
+                            None
+                        } else {
+                            next
+                        },
+                        None,
+                    ]
+                }
                 Op::Bra {
                     mode: 0,
                     offset,
                     condition,
                 } => {
                     let target = crate::compute::relative_target(index, offset, code.len())?;
+                    entries[target] = true;
                     let fallthrough = if instruction.guard.is_true() && condition.is_true() {
                         None
                     } else {
@@ -1520,6 +1728,7 @@ impl UniformWriteRanges {
                 }
                 Op::Call { offset } => {
                     let target = crate::compute::relative_target(index, offset, code.len())?;
+                    entries[target] = true;
                     [
                         Some(target),
                         if instruction.guard.is_true() {
@@ -1529,7 +1738,7 @@ impl UniformWriteRanges {
                         },
                     ]
                 }
-                Op::Bra { .. } | Op::Brx { .. } | Op::Ret { .. } | Op::Unknown { .. } => {
+                Op::Bra { .. } | Op::Ret { .. } | Op::Unknown { .. } => {
                     return None;
                 }
                 Op::Store {
@@ -1546,7 +1755,8 @@ impl UniformWriteRanges {
                     [next, None]
                 }
                 _ => [next, None],
-            });
+            };
+            successors.push(Successors { direct, table });
         }
         if writes.is_empty() {
             return None;
@@ -1560,7 +1770,7 @@ impl UniformWriteRanges {
             queued[at] = false;
             let mut output = inputs[at]?;
             output.advance(&code[at]);
-            for next in successors[at].into_iter().flatten() {
+            for next in successors[at].iter() {
                 let changed = if let Some(input) = &mut inputs[next] {
                     input.intersect(output)
                 } else {
@@ -1574,22 +1784,40 @@ impl UniformWriteRanges {
             }
         }
 
+        let mut computed = Vec::new();
         let mut ranges = std::collections::BTreeMap::new();
         for (index, address) in writes {
             let Some(state) = &inputs[index] else {
                 continue;
             };
-            let (pointer, true) = address.uniform? else {
-                return None;
-            };
-            let dynamic = address.reg != Reg::ZERO;
-            if address.wide && dynamic {
-                return None;
-            }
-            let word = usize::from(pointer.0);
-            let (source, low_unknown) = match state.pointers[word] {
-                Some(source) => (source, false),
-                None => (state.high_words.get(word + 1).copied().flatten()?, true),
+            let probe = (|| {
+                Some(match address.uniform {
+                    Some((pointer, true)) => {
+                        let dynamic = address.reg != Reg::ZERO;
+                        if address.wide && dynamic {
+                            return None;
+                        }
+                        let word = usize::from(pointer.0);
+                        match state.pointers[word] {
+                            Some(source) => (source, false, dynamic),
+                            None => (
+                                state.high_words.get(word + 1).copied().flatten()?,
+                                true,
+                                dynamic,
+                            ),
+                        }
+                    }
+                    None if address.wide && address.scale == 1 && !code[index].uniform => (
+                        Self::carried_pointer(index, address.reg, code, &entries)?,
+                        false,
+                        false,
+                    ),
+                    _ => return None,
+                })
+            })();
+            let Some((source, low_unknown, dynamic)) = probe else {
+                computed.push((index, address));
+                continue;
             };
             let first = i64::from(address.offset);
             let last = first
@@ -1603,7 +1831,17 @@ impl UniformWriteRanges {
                 })
                 .or_insert((first, last));
         }
-        (!ranges.is_empty()).then(|| {
+        let computed = if computed.is_empty() {
+            None
+        } else {
+            Some(ComputedPointers::compile(
+                code,
+                &successors,
+                &computed,
+                &inputs,
+            )?)
+        };
+        (!ranges.is_empty() || computed.is_some()).then(|| {
             Self(
                 ranges
                     .into_iter()
@@ -1613,6 +1851,7 @@ impl UniformWriteRanges {
                         low_unknown,
                     })
                     .collect(),
+                computed,
             )
         })
     }
@@ -1639,6 +1878,9 @@ impl UniformWriteRanges {
                 .checked_add_signed(*pointer.offsets.end())?
                 .checked_add(16)?;
             ranges.push(first..end);
+        }
+        if let Some(extra) = &self.1 {
+            extra.intervals(&mut constant, &mut ranges)?;
         }
         Some(ranges)
     }
@@ -1685,6 +1927,314 @@ mod uniform_range_tests {
             size: 6,
             strong: false,
         })
+    }
+
+    #[test]
+    fn uniform_writes_after_a_leaf_follow_only_the_proven_return() {
+        let mut pair = load(4, 32, 5);
+        pair.guard = Pred::TRUE;
+        let link = |value| {
+            ins(Op::Mov {
+                d: Reg(6),
+                src: Src::Imm(value),
+                lanes: 15,
+            })
+        };
+        let mut code = [
+            pair,
+            link(3 * 16),
+            ins(Op::Call { offset: 2 * 16 }),
+            store(Reg::ZERO, true, 8),
+            ins(Op::Exit {
+                condition: Pred::TRUE,
+            }),
+            ins(Op::Mov {
+                d: Reg(5),
+                src: Src::Imm(0),
+                lanes: 15,
+            }),
+            ins(Op::Ret { target: Reg(6) }),
+        ];
+        let plan = UniformWriteRanges::compile(&code).unwrap();
+        assert_eq!(
+            plan.intervals(|bank, offset| match (bank, offset) {
+                (0, 32) => Some(0x120),
+                (0, 36) => Some(1),
+                _ => None,
+            })
+            .unwrap()[0],
+            0x1_0000_0128..0x1_0000_0138
+        );
+        // An unproven call, a changed return register or a conditional
+        // return must leave the write unbounded.
+        code[1] = link(4 * 16);
+        assert!(UniformWriteRanges::compile(&code).is_none());
+        code[1] = link(3 * 16);
+        code[6].guard = Pred {
+            index: 0,
+            negated: false,
+        };
+        assert!(UniformWriteRanges::compile(&code).is_none());
+        code[6].guard = Pred::TRUE;
+        code[5] = link(0);
+        assert!(UniformWriteRanges::compile(&code).is_none());
+        let vote = |d, uniform_out| {
+            ins(Op::Vote {
+                d: Reg(d),
+                p: 7,
+                condition: Pred::TRUE,
+                mode: 0,
+                uniform_out,
+            })
+        };
+        code[5] = vote(5, false);
+        assert!(UniformWriteRanges::compile(&code).is_some());
+        code[5] = vote(6, false);
+        assert!(UniformWriteRanges::compile(&code).is_none());
+        code[5] = vote(6, true);
+        assert!(UniformWriteRanges::compile(&code).is_some());
+        code[5] = vote(5, true);
+        assert!(UniformWriteRanges::compile(&code).is_none());
+    }
+
+    fn carried_store() -> [Instruction; 3] {
+        let zero = Operand {
+            src: Src::Reg(Reg::ZERO),
+            abs: false,
+            neg: false,
+        };
+        let word = |offset| Operand {
+            src: Src::Const { bank: 1, offset },
+            ..zero
+        };
+        [
+            ins(Op::Lea {
+                d: Reg(4),
+                a: Reg(6),
+                b: word(32),
+                c: zero,
+                shift: 4,
+                high: false,
+                negate_shifted: false,
+                extended: false,
+                overflow: 2,
+                carry_in: Pred::TRUE,
+            }),
+            ins(Op::Imad {
+                d: Reg(5),
+                a: zero,
+                b: zero,
+                c: word(36),
+                carry_in: Some(Pred {
+                    index: 2,
+                    negated: false,
+                }),
+            }),
+            ins(Op::Store {
+                address: Address {
+                    reg: Reg(4),
+                    wide: true,
+                    offset: -2,
+                    scale: 1,
+                    uniform: None,
+                },
+                data: Reg(0),
+                space: Space::Global,
+                size: 6,
+                strong: false,
+            }),
+        ]
+    }
+
+    #[test]
+    fn add_with_carry_bounds_a_register_pointer_across_a_word_boundary() {
+        let mut code = carried_store();
+        for i in &mut code {
+            i.guard = Pred {
+                index: 1,
+                negated: true,
+            };
+        }
+        let Op::Store { address, .. } = code[2].op else {
+            unreachable!()
+        };
+        let atomic = ins(Op::Atomic {
+            address: Address {
+                offset: 12,
+                ..address
+            },
+            d: Reg::ZERO,
+            space: Space::Global,
+            data: Reg(8),
+            compare: None,
+            operation: 1,
+            kind: 0,
+        });
+        let [lower, upper, store] = code;
+        let atomic = Instruction {
+            guard: store.guard,
+            ..atomic
+        };
+        let plan = UniformWriteRanges::compile_reaching(&[lower, upper, store, atomic]).unwrap();
+        let evaluate = |base: u64| {
+            plan.intervals(|bank, word| match (bank, word) {
+                (1, 32) => Some(base as u32),
+                (1, 36) => Some((base >> 32) as u32),
+                _ => None,
+            })
+        };
+        let base = 0x2_ffff_ffff;
+        let end = base + u64::from(u32::MAX) + 12 + 16;
+        assert_eq!(
+            evaluate(base).unwrap().as_slice(),
+            std::slice::from_ref(&(base - 3..end))
+        );
+        assert!(evaluate(1).is_none());
+        assert!(evaluate(u64::MAX - 16).is_none());
+        assert!(plan.intervals(|_, at| (at == 32).then_some(1)).is_none());
+    }
+
+    #[test]
+    fn both_halves_must_execute_with_the_original_carry() {
+        let [lower, upper, store] = carried_store();
+        let valid = |code: &[Instruction]| UniformWriteRanges::compile_reaching(code).is_some();
+        // Both an entry at IMAD.X and a back edge to the store skip a definition.
+        assert!(!valid(&[branch(16, false), lower, upper, store]));
+        assert!(!valid(&[lower, upper, store, branch(-32, false)]));
+        assert!(valid(&[lower, upper, store, branch(-64, false)]));
+        let pred = Pred {
+            index: 1,
+            negated: false,
+        };
+        assert!(!valid(&[
+            Instruction {
+                guard: pred,
+                ..lower
+            },
+            upper,
+            store
+        ]));
+        assert!(!valid(&[
+            lower,
+            Instruction {
+                guard: pred,
+                ..upper
+            },
+            store
+        ]));
+        let mut clobber = lower;
+        let Op::Lea { d, .. } = &mut clobber.op else {
+            unreachable!()
+        };
+        *d = Reg(0);
+        assert!(!valid(&[lower, clobber, upper, store]));
+        assert!(valid(&[lower, upper, clobber, store]));
+        let Op::Lea { overflow, .. } = &mut clobber.op else {
+            unreachable!()
+        };
+        *overflow = pred.index;
+        let guarded = |i| Instruction { guard: pred, ..i };
+        assert!(!valid(&[
+            guarded(lower),
+            guarded(upper),
+            clobber,
+            guarded(store)
+        ]));
+        assert!(!valid(&[lower, upper, lower, store]));
+        assert!(!valid(&[
+            lower,
+            upper,
+            Instruction {
+                guard: pred,
+                ..upper
+            },
+            store
+        ]));
+    }
+
+    #[test]
+    fn only_the_matching_unsigned_address_addition_is_accepted() {
+        type Edit = fn(&mut [Instruction; 3]);
+        fn change_lea(code: &mut [Instruction; 3]) -> &mut Op {
+            &mut code[0].op
+        }
+        fn change_imad(code: &mut [Instruction; 3]) -> &mut Op {
+            &mut code[1].op
+        }
+        let invalid: &[Edit] = &[
+            |code| {
+                if let Op::Lea { b, .. } = change_lea(code) {
+                    b.neg = true
+                }
+            },
+            |code| {
+                if let Op::Lea { b, .. } = change_lea(code) {
+                    b.src = Src::Const {
+                        bank: 0,
+                        offset: 32,
+                    }
+                }
+            },
+            |code| {
+                if let Op::Lea { extended, .. } = change_lea(code) {
+                    *extended = true
+                }
+            },
+            |code| {
+                if let Op::Lea { negate_shifted, .. } = change_lea(code) {
+                    *negate_shifted = true
+                }
+            },
+            |code| {
+                if let Op::Imad { c, .. } = change_imad(code) {
+                    c.src = Src::Const {
+                        bank: 1,
+                        offset: 40,
+                    }
+                }
+            },
+            |code| {
+                if let Op::Imad { c, .. } = change_imad(code) {
+                    c.neg = true
+                }
+            },
+            |code| {
+                if let Op::Imad { a, b, .. } = change_imad(code) {
+                    a.src = Src::Imm(1);
+                    b.src = Src::Reg(Reg(6))
+                }
+            },
+            |code| {
+                if let Op::Imad {
+                    carry_in: Some(p), ..
+                } = change_imad(code)
+                {
+                    p.negated = true
+                }
+            },
+            |code| {
+                if let Op::Imad {
+                    carry_in: Some(p), ..
+                } = change_imad(code)
+                {
+                    p.index = 3
+                }
+            },
+            |code| code[1].uniform = true,
+            |code| {
+                if let Op::Store { address, .. } = &mut code[2].op {
+                    address.wide = false
+                }
+            },
+        ];
+        for (n, change) in invalid.iter().enumerate() {
+            let mut code = carried_store();
+            change(&mut code);
+            assert!(
+                UniformWriteRanges::compile_reaching(&code).is_none(),
+                "edit {n}"
+            );
+        }
     }
 
     #[test]
@@ -1766,6 +2316,28 @@ mod uniform_range_tests {
                 carry_in: [carry, never],
                 extended: true,
             });
+            let mut add = low;
+            let Op::Iadd3 { a, .. } = &mut add.op else {
+                unreachable!()
+            };
+            a.src = Src::Imm(32);
+            let fixed = store(Reg::ZERO, true, 0);
+            let plan = UniformWriteRanges::compile_reaching(&[base, add, high, fixed]).unwrap();
+            let span = plan
+                .intervals(|_, word| match word {
+                    32 => Some(0xffff_fff0),
+                    36 => Some(8),
+                    _ => None,
+                })
+                .unwrap();
+            if base_register == 3 {
+                // With a literal addend the expression evaluator can
+                // recover the exact pair even when low clobbers high.
+                // The new low is 16, so the high sum reads 16 + carry.
+                assert_eq!(span[0], 0x11_0000_0010..0x11_0000_0020);
+            } else {
+                assert_eq!(span[0], 0x8_ffff_fff0..0x9_0000_0020);
+            }
             for low in [low, shifted_low] {
                 if base_register == 3 {
                     // The low sum replaces UR4, the high half of UR3:UR4.
@@ -1921,6 +2493,430 @@ mod uniform_range_tests {
         assert!(UniformWriteRanges::compile_reaching(&[exit, pair, write]).is_none());
     }
 
+    fn literal(src: Src) -> Operand {
+        Operand {
+            src,
+            neg: false,
+            abs: false,
+        }
+    }
+
+    fn uop(op: Op) -> Instruction {
+        Instruction {
+            uniform: true,
+            ..ins(op)
+        }
+    }
+
+    fn write_pair() -> [Instruction; 3] {
+        let mov = |d, u| {
+            ins(Op::Mov {
+                d: Reg(d),
+                src: Src::Uniform(UniformReg(u)),
+                lanes: 15,
+            })
+        };
+        let mut write = store(Reg(38), true, 0);
+        let Op::Store { address, .. } = &mut write.op else {
+            unreachable!()
+        };
+        address.uniform = None;
+        [mov(38, 4), mov(39, 5), write]
+    }
+
+    // Run the emitted SPIR-V separately from the address analysis. Only
+    // the expected destination is mapped. A guessed page is observable
+    // even when the shader stores zero.
+    fn check_store(code: &[Instruction], bank: &[u32], expected: u64, required: bool) {
+        use crate::{compute, sim};
+        use echora_shader_abi::{PAGE_SHIFT, PAGE_SIZE, PUSH_PAGE_TABLE_OFFSET};
+        let translated = compute::translate(code, &compute::Layout::workgroup([1; 3])).unwrap();
+        assert_eq!(translated.descriptors.len(), 1);
+        let binding = translated.descriptors[0].binding;
+        let table = 0x2000_0000u64;
+        let device = 0x3000_0000u64;
+        let mut push = vec![0; 128];
+        let start = PUSH_PAGE_TABLE_OFFSET as usize;
+        push[start..start + 8].copy_from_slice(&table.to_le_bytes());
+        let page = u32::try_from(expected >> PAGE_SHIFT).unwrap();
+        push[start + 8..start + 12].copy_from_slice(&page.to_le_bytes());
+        push[start + 12..start + 16].copy_from_slice(&1u32.to_le_bytes());
+        let constants = bank.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let report = sim::Machine::new(&translated.spirv).simulate(&sim::Inputs {
+            workgroup_count: [1; 3],
+            push,
+            uniforms: [((0, binding), constants)].into(),
+            memory: [
+                (table, device.to_le_bytes().to_vec()),
+                (device, vec![0xff; PAGE_SIZE as usize]),
+            ]
+            .into(),
+            watch: std::iter::once(device..device + PAGE_SIZE).collect(),
+            ..Default::default()
+        });
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert!(
+            report.unmapped_pages.is_empty(),
+            "{:?}",
+            report.unmapped_pages
+        );
+        assert_eq!(report.writes.len(), 1);
+        let write = &report.writes[0];
+        assert_eq!(write.guest, Some(expected));
+        let plan = UniformWriteRanges::compile(code).and_then(|plan| {
+            plan.intervals(|index, offset| {
+                assert_eq!(index, 0);
+                bank.get(usize::from(offset / 4)).copied()
+            })
+        });
+        if let Some(ranges) = plan {
+            assert!(
+                ranges
+                    .iter()
+                    .any(|r| r.start <= expected && r.end >= expected + write.new.len() as u64),
+                "{expected:#x} outside {ranges:?}"
+            );
+        } else {
+            assert!(!required, "lost the address of the simulated write");
+        }
+    }
+
+    #[test]
+    fn simulated_pointer_additions_write_inside_their_bounds() {
+        let reg = |n| literal(Src::Reg(Reg(n)));
+        let carry = Pred {
+            index: 2,
+            negated: false,
+        };
+        let never = Pred {
+            index: 7,
+            negated: true,
+        };
+        let exit = ins(Op::Exit {
+            condition: Pred::TRUE,
+        });
+        let mut write = store(Reg::ZERO, false, 0);
+        if let Op::Store { size, data, .. } = &mut write.op {
+            *size = 4;
+            *data = Reg::ZERO;
+        }
+        for source in [3, 4, 8] {
+            let mut start = load(source, 0, 5);
+            start.guard = Pred::TRUE;
+            let mut shift = load(7, 8, 4);
+            shift.guard = Pred::TRUE;
+            let add = uop(Op::Iadd3 {
+                d: Reg(4),
+                a: reg(7),
+                b: reg(source),
+                c: reg(63),
+                carry_out: [carry, Pred::TRUE],
+                carry_in: [never; 2],
+                extended: false,
+            });
+            let high = uop(Op::Iadd3 {
+                d: Reg(5),
+                a: reg(63),
+                b: reg(source + 1),
+                c: reg(63),
+                carry_out: [Pred::TRUE; 2],
+                carry_in: [carry, never],
+                extended: true,
+            });
+            for low in [0x10u32, 0xffff_ff80] {
+                let sum = u64::from(low) + 0x100;
+                let upper = if source == 3 { sum as u32 } else { 8 };
+                let expected = (u64::from(upper) << 32) + sum;
+                check_store(
+                    &[start, shift, add, high, write, exit],
+                    &[low, 8, 0x100, 0],
+                    expected,
+                    source != 3,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simulated_constant_products_cover_both_register_files() {
+        // A multiply that overflows one word, followed by a signed
+        // address displacement. Check both a uniform register pair and
+        // a computed pair moved into the general register file.
+        let reg = |n| literal(Src::Reg(Reg(n)));
+        let exit = ins(Op::Exit {
+            condition: Pred::TRUE,
+        });
+        let mut start = load(4, 0, 5);
+        start.guard = Pred::TRUE;
+        let mut stride = load(8, 8, 4);
+        stride.guard = Pred::TRUE;
+        let product = uop(Op::ImadWide {
+            d: Reg(4),
+            a: reg(8),
+            b: literal(Src::Imm(3072)),
+            c: reg(4),
+            signed: false,
+            high: false,
+            carry_out: 7,
+            carry_in: None,
+        });
+        let scalar = |mut write: Instruction| {
+            let Op::Store {
+                address,
+                size,
+                data,
+                ..
+            } = &mut write.op
+            else {
+                unreachable!()
+            };
+            *size = 4;
+            *data = Reg::ZERO;
+            address.offset = -32;
+            write
+        };
+        let [lo, hi, general] = write_pair();
+        let uniform = scalar(store(Reg::ZERO, false, 0));
+        let general = scalar(general);
+        for n in [0, 1, 0x12_3456, 0xff_ffff] {
+            let bank = [0xffff_fff0, 3, n, 0];
+            let address = 0x3_ffff_fff0 + u64::from(n) * 3072 - 32;
+            check_store(
+                &[start, stride, product, uniform, exit],
+                &bank,
+                address,
+                true,
+            );
+            check_store(
+                &[start, stride, product, lo, hi, general, exit],
+                &bank,
+                address,
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn derived_pointer_uses_the_same_wrapping_product_as_the_shader() {
+        let reg = |n| literal(Src::Reg(Reg(n)));
+        let seed = |d, bank, offset| {
+            uop(Op::Uldc {
+                d: UniformReg(d),
+                src: Src::Const { bank, offset },
+                size: 5,
+            })
+        };
+        let [lo, hi, write] = write_pair();
+        // The high word of a 64-bit stride contributes a second product.
+        let code = [
+            seed(4, 1, 0),
+            seed(8, 0, 144),
+            uop(Op::Uldc {
+                d: UniformReg(6),
+                src: Src::Const {
+                    bank: 0,
+                    offset: 40,
+                },
+                size: 4,
+            }),
+            uop(Op::ImadWide {
+                d: Reg(4),
+                a: reg(6),
+                b: reg(8),
+                c: reg(4),
+                signed: false,
+                high: false,
+                carry_out: 7,
+                carry_in: None,
+            }),
+            uop(Op::Imad {
+                d: Reg(6),
+                a: reg(6),
+                b: reg(9),
+                c: reg(63),
+                carry_in: None,
+            }),
+            uop(Op::Iadd3 {
+                d: Reg(5),
+                a: reg(5),
+                b: reg(6),
+                c: reg(63),
+                carry_out: [Pred::TRUE; 2],
+                carry_in: [Pred::TRUE; 2],
+                extended: false,
+            }),
+            lo,
+            hi,
+            write,
+        ];
+        let plan = UniformWriteRanges::compile(&code).unwrap();
+        let mut state = 1_u64;
+        let mut word = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state
+        };
+        for _ in 0..1024 {
+            let base = word();
+            let stride = word();
+            let mul = word() as u32;
+            let fetch = |bank, offset| match (bank, offset) {
+                (1, 0) => Some(base as u32),
+                (1, 4) => Some((base >> 32) as u32),
+                (0, 144) => Some(stride as u32),
+                (0, 148) => Some((stride >> 32) as u32),
+                (0, 40) => Some(mul),
+                _ => None,
+            };
+            let addr = base.wrapping_add(stride.wrapping_mul(u64::from(mul)));
+            let result = plan.intervals(fetch).unwrap();
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0], addr & !3..addr + 16);
+        }
+        for missing in [(1, 0), (1, 4), (0, 144), (0, 148), (0, 40)] {
+            assert!(
+                plan.intervals(|b, o| ((b, o) != missing).then_some(9))
+                    .is_none()
+            );
+        }
+        for mutate in [2, 3, 4, 5, 6, 7] {
+            let mut conditional = code;
+            conditional[mutate].guard = Pred {
+                index: 1,
+                negated: false,
+            };
+            assert!(
+                UniformWriteRanges::compile(&conditional).is_none(),
+                "{mutate}"
+            );
+        }
+        let mut skipped = code.to_vec();
+        skipped.insert(3, branch(16, false));
+        assert!(UniformWriteRanges::compile(&skipped).is_none());
+        let mut looped = code.to_vec();
+        looped.insert(6, branch(-64, false));
+        assert!(UniformWriteRanges::compile(&looped).is_none());
+    }
+
+    #[test]
+    fn computed_pointer_carry_must_reach_the_high_addition() {
+        let reg = |n| literal(Src::Reg(Reg(n)));
+        let carry = Pred {
+            index: 0,
+            negated: false,
+        };
+        let never = Pred {
+            index: 7,
+            negated: true,
+        };
+        let [lo, hi, write] = write_pair();
+        let mut code = [
+            Instruction {
+                guard: Pred::TRUE,
+                ..load(4, 32, 5)
+            },
+            uop(Op::Iadd3 {
+                d: Reg(4),
+                a: reg(4),
+                b: literal(Src::Imm(12)),
+                c: reg(63),
+                carry_out: [carry, Pred::TRUE],
+                carry_in: [Pred::TRUE; 2],
+                extended: false,
+            }),
+            uop(Op::BitCount {
+                d: Reg(8),
+                src: reg(4),
+                invert: false,
+            }),
+            uop(Op::Iadd3 {
+                d: Reg(5),
+                a: reg(63),
+                b: reg(5),
+                c: reg(63),
+                carry_out: [Pred::TRUE; 2],
+                carry_in: [carry, never],
+                extended: true,
+            }),
+            lo,
+            hi,
+            write,
+        ];
+        let plan = UniformWriteRanges::compile(&code).unwrap();
+        for base in [
+            0_u64,
+            3,
+            0xffff_fff3,
+            0xffff_fff4,
+            0x4_ffff_ffff,
+            u64::MAX - 4,
+        ] {
+            let addr = base.wrapping_add(12);
+            let result = plan
+                .intervals(|b, o| match (b, o) {
+                    (0, 32) => Some(base as u32),
+                    (0, 36) => Some((base >> 32) as u32),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0], addr & !3..addr + 16);
+        }
+        for bad in [
+            branch(0, false),
+            uop(Op::BitCount {
+                d: Reg(4),
+                src: reg(4),
+                invert: false,
+            }),
+            code[3],
+        ] {
+            let mut modified = code;
+            modified[2] = bad;
+            assert!(UniformWriteRanges::compile(&modified).is_none());
+        }
+        let Op::Iadd3 { carry_in, .. } = &mut code[3].op else {
+            unreachable!()
+        };
+        carry_in[0].negated = true;
+        assert!(UniformWriteRanges::compile(&code).is_none());
+    }
+
+    #[test]
+    fn a_switch_proof_must_cover_every_destination_and_fallthrough() {
+        use crate::jump_tables::JumpTargets;
+        let pair = Instruction {
+            guard: Pred::TRUE,
+            ..load(4, 32, 5)
+        };
+        let [lo, hi, write] = write_pair();
+        // A bypass jumps directly to hi without defining the low word.
+        let mut code = [
+            pair,
+            ins(Op::Brx {
+                target: Src::Reg(Reg(7)),
+            }),
+            branch(16, true),
+            lo,
+            hi,
+            write,
+        ];
+        let check = |stream: &[Instruction], dest: &[usize]| {
+            let jump = JumpTargets([(1, dest.to_vec())].into());
+            UniformWriteRanges::compile_resolved(stream, Some(&jump)).is_some()
+        };
+        assert!(UniformWriteRanges::compile(&code).is_none());
+        assert!(!check(&code, &[]));
+        assert!(!check(&code, &[6]));
+        assert!(check(&code, &[3]));
+        assert!(!check(&code, &[3, 4]));
+        assert!(!check(&code, &[3, 2]));
+        code[1].guard = Pred {
+            index: 0,
+            negated: false,
+        };
+        assert!(!check(&code, &[3]));
+    }
+
     #[test]
     fn uniform_add_only_invalidates_the_word_it_overwrites() {
         let mut pair = load(4, 32, 5);
@@ -1950,7 +2946,21 @@ mod uniform_range_tests {
         }
         let plan = UniformWriteRanges::compile_reaching(&[pair, add(4), write]).unwrap();
         assert!(plan.0[0].low_unknown);
-        assert!(UniformWriteRanges::compile_reaching(&[pair, add(5), write]).is_none());
+        // Replacing the high word invalidates the original pointer.
+        // A fresh constant expression is sufficient to bound the new pair.
+        let plan = UniformWriteRanges::compile_reaching(&[pair, add(5), write]).unwrap();
+        assert!(plan.0.is_empty());
+        let result = plan
+            .intervals(|bank, offset| (bank == 0 && offset == 32).then_some(32))
+            .unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0], 0x3_0000_0020..0x4_0000_002f);
+        let mut unknown = add(5);
+        let Op::Iadd3 { a, .. } = &mut unknown.op else {
+            unreachable!()
+        };
+        a.src = Src::Uniform(UniformReg(7));
+        assert!(UniformWriteRanges::compile_reaching(&[pair, unknown, write]).is_none());
     }
 
     #[test]

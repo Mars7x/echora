@@ -483,6 +483,42 @@ fell from 88.69 to 84.24 ms. The longest frame grew from 214 to 230 ms,
 and the later 5,100–6,000 segment ran at 21.80 FPS against 22.02 before.
 Frame times still vary with the scene.
 
+## Bounding shader writes through the guest page table
+
+A GPU store through the guest page table can force the CPU to wait
+before copying a uniform buffer. When the address comes from constants,
+the translator can often prove which ranges the store might touch.
+Echora then waits only for possible writers of the underlying bytes.
+The check uses the file backing the mapping, so two virtual addresses
+for the same memory still conflict.
+
+The proof follows both halves of a pointer, including a carry into the
+upper word. It keeps a definition at a control-flow join only when all
+incoming paths agree. A second pass handles addresses built from
+constant-bank words with integer sums and products. It drops its
+register facts at loop headers. Conditional stores contribute their
+whole possible range. For a computed branch, the analysis uses the
+same switch table snapshot as the compute translation.
+
+A draw needs bounds for every stage that can write. The analysis sees
+the draw's captured constants after the driver patches its storage
+addresses. It never fetches a pointer by reading an in-flight binding
+on the CPU. Unknown addresses, unsupported control flow, arithmetic
+overflow in a bound or a changed mapping keep the conservative wait.
+Tests execute emitted SPIR-V in the simulator and check the observed
+destination against the proposed bounds, including a carry across
+4 GiB and a low result that overwrites its own high input.
+
+On a local Radeon run, a 24-present trace beginning at present 4,250
+showed 349 waits for uniform data in the control and 25 with the new
+analysis. The mean wait per present dropped from 11.37 to 0.66 ms.
+Replay still occupied about 68 ms per present. Across the 775 intervals
+outside tracing and its file write in presents 3,800–4,600, throughput
+rose from 12.79 to 13.97 FPS. The 95th percentile fell from 94.11 to
+90.07 ms. This comparison includes the corresponding switch recognition
+and indirect dispatch guard. It used an earlier build of the analysis,
+before the register overlap regression test and module split.
+
 ## Small compute reductions
 
 A saved outdoor route ran one compute program about once a frame. Four

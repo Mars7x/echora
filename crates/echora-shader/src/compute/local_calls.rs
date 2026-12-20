@@ -13,6 +13,29 @@ const MAX_INLINED_INSTRUCTIONS: usize = 256;
 const MAX_LINK_DISTANCE: usize = 8;
 
 pub(super) fn inline_leaf(code: &[Instruction]) -> Option<Vec<Instruction>> {
+    expand(code, false)
+}
+
+/// Resolve control flow for static analysis only. A proof that a vote
+/// or shuffle preserves the return address does not justify moving it
+/// to another point of convergence in the emitted shader.
+pub(crate) fn expand_for_writes(code: &[Instruction]) -> Option<Vec<Instruction>> {
+    // A tail call to a terminating block has no return.
+    let mut local = std::borrow::Cow::Borrowed(code);
+    for (index, insn) in code.iter().enumerate() {
+        if let Op::Call { offset } = insn.op {
+            let target = relative_target(index, offset, code.len())?;
+            if matches!(code[target].op,Op::Exit{condition} if condition.is_true())
+                && code[target].guard.is_true()
+            {
+                local.to_mut()[index].op = branch(index, target);
+            }
+        }
+    }
+    expand(&local, true)
+}
+
+fn expand(code: &[Instruction], analysis: bool) -> Option<Vec<Instruction>> {
     // Each routine's entry and the calls to it.
     let mut routines: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut returns = Vec::new();
@@ -58,7 +81,9 @@ pub(super) fn inline_leaf(code: &[Instruction]) -> Option<Vec<Instruction>> {
         if leaves.iter().any(|leaf: &Leaf| leaf.end == end) {
             return None;
         }
-        leaves.push(Leaf::new(code, *start, end, ret, callers, &entered)?);
+        leaves.push(Leaf::new(
+            code, *start, end, ret, callers, &entered, analysis,
+        )?);
     }
     let inlined: usize = leaves
         .iter()
@@ -156,6 +181,7 @@ impl Leaf {
         ret: Reg,
         callers: &[usize],
         entered: &[bool],
+        analysis: bool,
     ) -> Option<Self> {
         if start == 0
             || start >= end
@@ -179,7 +205,15 @@ impl Leaf {
                 src: Src::Imm(0),
                 lanes: 15,
             } if d.0 == ret.0.saturating_add(1));
-        let before_return = end - 1 - usize::from(clears_high);
+        let mut before_return = end - 1 - usize::from(clears_high);
+        if analysis {
+            while before_return > start
+                && end - before_return < 16
+                && !may_write(code[before_return], ret, true)?
+            {
+                before_return -= 1;
+            }
+        }
         let (link, copy_index) = match code[before_return].op {
             Op::Mov {
                 d,
@@ -196,6 +230,7 @@ impl Leaf {
         // Every path to a call must execute the link assignment: shortly
         // before the call in straight-line code that no branch enters and
         // that leaves the link alone.
+        let max_distance = if analysis { 16 } else { MAX_LINK_DISTANCE };
         for &call in callers {
             let set_link = Op::Mov {
                 d: link,
@@ -204,7 +239,7 @@ impl Leaf {
             };
             let mut index = call;
             loop {
-                if call - index > MAX_LINK_DISTANCE || index == 0 {
+                if call - index > max_distance || index == 0 {
                     return None;
                 }
                 index -= 1;
@@ -213,14 +248,14 @@ impl Leaf {
                 {
                     break;
                 }
-                if entered[index] || may_write(instruction, link)? {
+                if entered[index] || may_write(instruction, link, analysis)? {
                     return None;
                 }
             }
         }
         // The link register stays unchanged inside.
         for &instruction in &code[start..end] {
-            if may_write(instruction, link)? {
+            if may_write(instruction, link, analysis)? {
                 return None;
             }
         }
@@ -250,7 +285,7 @@ fn ends_linear_path(instruction: Instruction) -> bool {
         }
 }
 
-fn may_write(instruction: Instruction, link: Reg) -> Option<bool> {
+fn may_write(instruction: Instruction, link: Reg, analysis: bool) -> Option<bool> {
     if instruction.uniform {
         return None;
     }
@@ -269,6 +304,18 @@ fn may_write(instruction: Instruction, link: Reg) -> Option<bool> {
         | Op::Sel { d, .. }
         | Op::P2r { d, .. }
         | Op::Shf { d, .. } => d,
+        Op::Store { .. }
+        | Op::Vote {
+            uniform_out: true, ..
+        } if analysis => return Some(false),
+        Op::S2r { d, .. }
+        | Op::Flo { d, .. }
+        | Op::Shfl { d, .. }
+        | Op::Vote {
+            d,
+            uniform_out: false,
+            ..
+        } if analysis => d,
         Op::Fsetp { .. }
         | Op::Isetp { .. }
         | Op::Plop3 { .. }

@@ -398,6 +398,7 @@ mod io;
 #[cfg(test)]
 mod jump_tests;
 mod local_calls;
+pub(crate) use local_calls::expand_for_writes;
 pub(crate) mod matrix;
 mod memory;
 mod mesh;
