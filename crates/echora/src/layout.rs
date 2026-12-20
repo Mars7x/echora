@@ -23,18 +23,25 @@ pub fn layout_dir(translation: &Path) -> PathBuf {
 /// `file` (`libechora_bundle_0.so`, `echora-run`): links with
 /// `../../layout/<file>.order` (relative to `layout`, the path from the
 /// crate to the layout directory) when it exists.
+///
+/// Cargo runs the script in the package directory. Keep its watched path
+/// relative so a copied build watches the new layout. Resolve the linker's
+/// path when the script runs, since a cached build script can have been
+/// compiled in another translation directory.
 pub fn link_script(file: &str, layout: &str) -> String {
     format!(
         "// Generated. Keep this file local.\n\
          // With the profile's order file (echora layout), lld places its\n\
          // functions first and aligns segments to 2 MiB for huge-page text.\n\
          fn main() {{\n\
-         \x20   let dir = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join({layout:?});\n\
+         \x20   let dir = std::path::Path::new({layout:?});\n\
          \x20   println!(\"cargo:rerun-if-changed={{}}\", dir.display());\n\
          \x20   let order = dir.join({order:?});\n\
          \x20   if std::env::var(\"CARGO_CFG_TARGET_OS\").as_deref() != Ok(\"linux\") || !order.exists() {{\n\
          \x20       return;\n\
          \x20   }}\n\
+         \x20   let order = std::path::absolute(order).expect(\"resolve layout order file\");\n\
+         \x20   println!(\"cargo:rerun-if-changed={{}}\", order.display());\n\
          \x20   println!(\"cargo:rustc-link-arg=-Wl,--symbol-ordering-file={{}}\", order.display());\n\
          \x20   println!(\"cargo:rustc-link-arg=-Wl,--no-warn-symbol-ordering\");\n\
          \x20   println!(\"cargo:rustc-link-arg=-Wl,-z,max-page-size=0x200000\");\n\
@@ -462,6 +469,65 @@ mod tests {
         let profile = "1000-2000 r-xp ffffffffffffffff 00:00 0 /r/test\n--\n1 0x1001 1 0 9\n";
         let err = profile_samples(profile, Path::new("/r")).unwrap_err();
         assert!(err.to_string().contains("offset overflow"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cached_link_script_reads_the_layout_of_its_current_package() {
+        use std::{fs, process::Command};
+        let root = std::env::temp_dir().join(format!("echora-order-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let old = root.join("first/bundles/0");
+        let package = root.join("second copy/bundles/0");
+        let layout = root.join("second copy/layout");
+        for dir in [&old, &package, &layout] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let source = old.join("build.rs");
+        let script = root.join("link");
+        fs::write(
+            &source,
+            link_script("libechora_bundle_0.so", "../../layout"),
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        assert!(
+            Command::new(rustc)
+                .env("CARGO_MANIFEST_DIR", &old)
+                .arg("--edition=2024")
+                .arg(source)
+                .arg("-o")
+                .arg(&script)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let run = || {
+            let output = Command::new(&script)
+                .current_dir(&package)
+                .env("CARGO_MANIFEST_DIR", &package)
+                .env("CARGO_CFG_TARGET_OS", "linux")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let before = run();
+        assert!(before.contains("cargo:rerun-if-changed=../../layout"));
+        assert!(!before.contains("symbol-ordering-file"));
+        let order = layout.join("libechora_bundle_0.so.order");
+        fs::write(&order, "hot\n").unwrap();
+        let after = run();
+        let emitted = after
+            .lines()
+            .find_map(|line| line.strip_prefix("cargo:rustc-link-arg=-Wl,--symbol-ordering-file="))
+            .unwrap();
+        assert!(Path::new(emitted).is_absolute());
+        assert_eq!(
+            fs::canonicalize(emitted).unwrap(),
+            fs::canonicalize(order).unwrap()
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
