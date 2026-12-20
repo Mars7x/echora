@@ -1145,6 +1145,75 @@ impl Memory {
         self.validate_access(address, size, EXECUTE)
     }
 
+    /// Check read permission without sampling the bytes. A caller that then
+    /// performs an atomic guest access must keep mappings stable until it
+    /// finishes. Another core may be changing the word during the check.
+    pub fn check_read(&self, address: u64, size: usize) -> Result<(), Trap> {
+        if size <= PAGE_SIZE as usize && self.fast_page(address, size, READ).is_some() {
+            return Ok(());
+        }
+        self.validate_access(address, size, READ)
+    }
+
+    /// Atomic kernel writes use the canonical physical mapping. The
+    /// worker view hides write-only memory and write-protects whole
+    /// pages that contain even a few bytes of translated code.
+    #[allow(unsafe_code)]
+    fn writable_atomic_word(
+        &mut self,
+        address: u64,
+    ) -> Result<&std::sync::atomic::AtomicU32, Trap> {
+        if !address.is_multiple_of(4) {
+            return Err(Trap::MemoryFault {
+                address,
+                access: "unaligned atomic word".into(),
+            });
+        }
+        self.check_write(address, 4)?;
+        let offset = address % PAGE_SIZE;
+        let page = address - offset;
+        let backing = self.backing_page(page);
+        self.clear_reservation_for_write(backing + offset, 4);
+        if self.pages.resident.insert(backing) {
+            self.tlb[(page / PAGE_SIZE) as usize % TLB_ENTRIES].set(EMPTY_TLB_ENTRY);
+        }
+        #[cfg(windows)]
+        self.pages.host.prepare_physical_page(backing);
+        let ptr = (self.pages.host.page_address(backing) + offset as usize) as *mut u32;
+        // SAFETY: an aligned word cannot cross its validated page. The
+        // writable physical mapping is live for this borrow of Memory.
+        // Workers access the same synchronization word atomically.
+        Ok(unsafe { std::sync::atomic::AtomicU32::from_ptr(ptr) })
+    }
+
+    /// Publish a mutex handoff without requiring read permission.
+    pub fn store_atomic_u32(&mut self, address: u64, value: u32) -> Result<(), Trap> {
+        self.writable_atomic_word(address)?
+            .store(value.to_le(), std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Replace a synchronization word if it still holds the expected
+    /// value. Return the word observed, including on contention.
+    pub fn compare_exchange_atomic_u32(
+        &mut self,
+        address: u64,
+        expected: u32,
+        desired: u32,
+    ) -> Result<u32, Trap> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.check_read(address, 4)?;
+        let observed = self.writable_atomic_word(address)?.compare_exchange(
+            expected.to_le(),
+            desired.to_le(),
+            SeqCst,
+            SeqCst,
+        );
+        Ok(u32::from_le(match observed {
+            Ok(old) | Err(old) => old,
+        }))
+    }
+
     /// Preflight a bounded write before a non-memory service state change. The
     /// caller must keep the single-thread mapping state unchanged until write.
     pub fn check_write(&self, address: u64, size: usize) -> Result<(), Trap> {

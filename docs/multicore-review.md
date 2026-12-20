@@ -124,17 +124,39 @@ How to confirm: rerun the three-worker case with `ECHORA_LOCKED_SUBMIT=1`
 is it. The faulting address, compared with the last unmap or permission
 change of that page (trace them), would show which.
 
-### 4. Kernel writes of the mutex and condition key words are plain
+### 4. Mutex handoffs and condition keys
 
-`wait_condition_result` (1223) writes the condition key (1) and the
-released mutex word with `Memory::write_u32`, a plain copy through the
-physical view, while other workers may run LDAXR/STLXR or CAS on those
-words. Atmosphere also writes them with plain stores, and an emulated
-STXR fails whenever the value changed (its CAS compares with the value
-LDXR saw). So this is correct for every value change. Prefer
-`guest_cas_u32` (1335) or an atomic store anyway, for data-race freedom:
-a plain copy racing a host atomic on the same word is undefined in
-Rust's model.
+The machine lock serializes the wait queues and keeps mappings stable.
+It cannot stop a different worker from executing an atomic instruction
+on a mutex. The original review identified plain copies racing with
+those instructions. Wait and arbitration calls now check permissions
+without copying the word, then load it atomically. Handoffs, waiter
+flags and condition notifications use atomic stores or compare-and-swap.
+
+Writes go through the canonical physical page. A worker mapping may
+hide write-only pages or protect a whole page because part of it holds
+translated code. Checking the guest range first preserves write-only
+access and still rejects an overlap with code. Stack aliases reach the
+same word as guest instructions.
+
+The mutex address must be aligned. The key can point to any byte of
+its word. Both calls round it down before accessing memory or looking
+up waiters, following the pinned [condition-variable service](https://github.com/Atmosphere-NX/Atmosphere/blob/6b0c077b4c608a3a2ee712b8dc35fee87ceb62e8/libraries/libmesosphere/source/svc/kern_svc_condition_variable.cpp#L27-L52).
+The original key in the saved X1 register stays unchanged.
+
+In an instrumented run a worker acquired a free mutex, then saw zero
+when releasing it. The nearby events included a kernel handoff to
+zero. On the Linux host used to investigate, the old four-byte copy
+could write the same address twice. A worker acquiring the mutex
+between stores would lose ownership on the second store. The event
+trace cannot distinguish individual stores inside the copy, so this
+is one possible explanation for the failure.
+
+A threaded regression test races the worker's acquisition with the
+kernel release on each iteration. When the acquisition succeeds, its
+new owner must remain visible. Other tests exercise permissions,
+aliases, translated code on the same page and an untouched
+write-only page.
 
 ## Checked and found sound
 
