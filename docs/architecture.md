@@ -38,8 +38,11 @@ input and audio are host crates of their own.
   where the disk allows, both instant and taking no extra space, and
   otherwise a copy after a free-space check. Either way the original can be
   moved or deleted afterwards. On first Play it runs `echora prepare`
-  (translating and building) with its
-  progress shown. Every control works with mouse, keyboard and controller.
+  and displays progress for translation and compilation. A separate
+  process lifts the game and exits before Cargo starts. This releases the
+  discovery graph and its allocator's memory before the build chooses a
+  job count. Closing the launcher cancels either phase. Every control
+  works with mouse, keyboard and controller.
 - **Runtime.** Guest threads run on one worker per host CPU by default, at
   most six, which model the console's application cores (`ECHORA_WORKERS`,
   or the launcher's CPU cores setting).
