@@ -22,6 +22,52 @@ use echora_shader::spirv::{self, Function, Module, Type};
 
 use crate::renderer::{HostBuffer, Renderer, vk_error};
 
+/// The historical count produced by one samples-passed report. The
+/// caller must still establish that the destination has not been changed.
+/// An ID belongs only to the renderer that issued it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleReport(u64);
+
+/// Copy out completed counts just before a fence slot is reused.
+/// Late lookups must miss rather than see a newer report in the ring.
+struct SampleHistory {
+    last: u64,
+    counts: Box<[(u64, u64)]>,
+    pending: [Vec<(SampleReport, usize)>; crate::renderer::SLOTS],
+}
+
+impl SampleHistory {
+    const SIZE: usize = 65536;
+
+    fn new() -> Self {
+        Self {
+            last: 0,
+            counts: vec![(0, 0); Self::SIZE].into_boxed_slice(),
+            pending: Default::default(),
+        }
+    }
+
+    fn issue(&mut self) -> Option<SampleReport> {
+        self.last = self.last.checked_add(1)?;
+        Some(SampleReport(self.last))
+    }
+
+    fn complete(&mut self, slot: usize, mut read: impl FnMut(usize) -> u64) {
+        for (id, offset) in self.pending[slot].drain(..) {
+            let entry = &mut self.counts[id.0 as usize % Self::SIZE];
+            // Slots can retire in a different order from submission.
+            if entry.0 < id.0 {
+                *entry = (id.0, read(offset));
+            }
+        }
+    }
+
+    fn get(&self, id: SampleReport) -> Option<u64> {
+        let (stored, count) = self.counts[id.0 as usize % Self::SIZE];
+        (stored == id.0).then_some(count)
+    }
+}
+
 /// Queries each submission slot may use (a slot resolves its batch and
 /// starts its queries over when it runs out).
 const QUERIES: u32 = 4096;
@@ -30,6 +76,7 @@ const QUERIES: u32 = 4096;
 /// the slot), whether the count before the batch carries into it (no reset
 /// since), and where it goes.
 struct Pending {
+    id: Option<SampleReport>,
     from: u32,
     to: u32,
     carry: bool,
@@ -40,6 +87,7 @@ struct Pending {
 }
 
 pub(crate) struct Occlusion {
+    history: SampleHistory,
     pool: vk::QueryPool,
     /// The fence of each submission slot: slot `i` owns queries from
     /// `i * QUERIES`; the next free one of each.
@@ -95,6 +143,7 @@ impl Occlusion {
         fences: [vk::Fence; crate::renderer::SLOTS],
     ) -> Result<Self, String> {
         let mut counts = Self {
+            history: SampleHistory::new(),
             pool: vk::QueryPool::null(),
             fences,
             next: [0; crate::renderer::SLOTS],
@@ -175,29 +224,25 @@ impl Occlusion {
     /// submission).
     pub(crate) fn slot_reused(&mut self, fence: vk::Fence) {
         let slot = self.slot(fence);
+        // The submission signalled this slot's fence. Its resolve
+        // dispatches also made the sums visible to host reads.
+        self.history.complete(slot, |at| {
+            u64::from_le_bytes(self.sums.slice_mut(at, 8).try_into().unwrap())
+        });
         // ECHORA_OCCLUSION_LOG (debugging): the slot's finished work, its
         // segments' sample counts and its reports' sums (zero and not).
         if std::env::var_os("ECHORA_OCCLUSION_LOG").is_some() && self.next[slot] > 0 {
-            let words = |buffer: &HostBuffer, from: u64, count: u64| -> Vec<u64> {
+            let words = |buffer: &mut HostBuffer, maximum: u32, count: u32| {
                 buffer
-                    .read_bytes(((from + count) * 8) as usize)
+                    .slice_mut(slot * maximum as usize * 8, count as usize * 8)
                     .as_chunks::<8>()
                     .0
                     .iter()
-                    .skip(from as usize)
-                    .map(|word| u64::from_le_bytes(*word))
-                    .collect()
+                    .map(|row| u64::from_le_bytes(*row))
+                    .collect::<Vec<_>>()
             };
-            let segments = words(
-                &self.results,
-                u64::from(slot as u32 * QUERIES),
-                u64::from(self.next[slot]),
-            );
-            let sums = words(
-                &self.sums,
-                u64::from(slot as u32 * PLANS),
-                u64::from(self.plan_next[slot]),
-            );
+            let segments = words(&mut self.results, QUERIES, self.next[slot]);
+            let sums = words(&mut self.sums, PLANS, self.plan_next[slot]);
             let zero = |values: &[u64]| values.iter().filter(|value| **value == 0).count();
             eprintln!(
                 "occlusion slot {slot}: {} segments ({} zero) {:?} {} sums ({} zero) {:?}",
@@ -341,10 +386,10 @@ impl Occlusion {
         .collect();
         let to_compute = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ);
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::HOST_READ);
         let to_copy = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::HOST_READ);
         let written = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(
@@ -371,7 +416,7 @@ impl Occlusion {
             device.cmd_pipeline_barrier(
                 commands,
                 vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::HOST,
                 vk::DependencyFlags::empty(),
                 &[to_compute],
                 &[],
@@ -389,7 +434,7 @@ impl Occlusion {
             device.cmd_pipeline_barrier(
                 commands,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST,
                 vk::DependencyFlags::empty(),
                 &[to_copy],
                 &[],
@@ -399,6 +444,9 @@ impl Occlusion {
             // overwrite part or all of the same destination.
             let mut written_words = std::collections::HashSet::new();
             for (index, report) in self.pending.iter().enumerate() {
+                if let Some(id) = report.id {
+                    self.history.pending[slot].push((id, sum_at(index as u32) as usize));
+                }
                 let words = || {
                     (0..16)
                         .step_by(4)
@@ -653,6 +701,34 @@ impl Renderer {
         offset: u64,
         timestamp: u64,
     ) -> Result<(), String> {
+        self.record_sample_report(buffer, offset, timestamp, false)
+            .map(drop)
+    }
+
+    /// As for [Self::samples_report], with a handle for a later
+    /// nonblocking lookup. Execution and report writes are unchanged.
+    pub fn tracked_sample_report(
+        &mut self,
+        buffer: vk::Buffer,
+        offset: u64,
+        timestamp: u64,
+    ) -> Result<Option<SampleReport>, String> {
+        self.record_sample_report(buffer, offset, timestamp, true)
+    }
+
+    /// Read only a finished count. The report may have expired. This
+    /// does not wait or say whether its destination still holds that value.
+    pub fn completed_sample_count(&self, id: SampleReport) -> Option<u64> {
+        self.occlusion.as_ref()?.history.get(id)
+    }
+
+    fn record_sample_report(
+        &mut self,
+        buffer: vk::Buffer,
+        offset: u64,
+        timestamp: u64,
+        track: bool,
+    ) -> Result<Option<SampleReport>, String> {
         if !offset.is_multiple_of(4) {
             return Err("a samples-passed report must be four-byte aligned".into());
         }
@@ -661,7 +737,13 @@ impl Renderer {
         let resume = self.occlusion()?.resume;
         self.next_segment(false)?;
         let occlusion = self.occlusion.as_mut().expect("made by next_segment");
+        let id = if track {
+            occlusion.history.issue()
+        } else {
+            None
+        };
         occlusion.pending.push(Pending {
+            id,
             from: occlusion.reset_from.unwrap_or(occlusion.batch_from),
             to: occlusion.ended,
             carry: occlusion.reset_from.is_none(),
@@ -672,7 +754,7 @@ impl Renderer {
         if counting || resume {
             self.next_segment(true)?;
         }
-        Ok(())
+        Ok(id)
     }
 
     /// Write the batch's reports (outside a rendering pass, before a
@@ -876,6 +958,28 @@ fn sum_program() -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn samples_expire_across_wrap_and_late_retirement() {
+        let mut history = super::SampleHistory::new();
+        let old = history.issue().unwrap();
+        history.pending[0].push((old, 4));
+        assert_eq!(history.get(old), None);
+        let mut new = old;
+        for _ in 0..super::SampleHistory::SIZE {
+            new = history.issue().unwrap();
+        }
+        history.pending[1].push((new, 8));
+        history.complete(1, |x| {
+            assert_eq!(x, 8);
+            0xa123_8765_4455_3210
+        });
+        history.complete(0, |_| panic!("expired report reread"));
+        assert_eq!(history.get(old), None);
+        assert_eq!(history.get(new), Some(0xa123_8765_4455_3210));
+        history.last = u64::MAX;
+        assert_eq!(history.issue(), None);
+    }
+
     #[test]
     fn query_rollover_keeps_recorded_resolve_plans() {
         let Ok(gpu) = crate::vulkan::Gpu::new() else {

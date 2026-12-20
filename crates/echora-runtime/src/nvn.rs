@@ -6260,6 +6260,16 @@ impl Nvn {
         Ok(())
     }
 
+    // Draw-heavy passes can reject thousands of commands for the same
+    // reason. Allocate its report label only the first time.
+    fn note_disabled_draw(&mut self, reason: &'static str) {
+        if let Some(count) = self.skipped_work.get_mut(reason) {
+            *count += 1;
+        } else {
+            self.skipped_work.insert(reason.into(), 1);
+        }
+    }
+
     fn execute_other(&mut self, command: &Command, core: &mut Guest) -> Result<(), Trap> {
         match command.name {
             "nvnCommandBufferSetRenderEnable" => {
@@ -6304,6 +6314,13 @@ impl Nvn {
                 return Ok(());
             }
             name if (name.starts_with("nvnCommandBufferDraw")
+                || name.starts_with("nvnCommandBufferMultiDraw"))
+                && self.rejected_sample() =>
+            {
+                self.note_disabled_draw("occlusion condition failed");
+                return Ok(());
+            }
+            name if (name.starts_with("nvnCommandBufferDraw")
                 || name.starts_with("nvnCommandBufferMultiDraw")
                 || name.starts_with("nvnCommandBufferClear"))
                 && name != "nvnCommandBufferClearBuffer"
@@ -6316,10 +6333,7 @@ impl Nvn {
                         message: format!("{name}: resolve render condition: {message}"),
                     })? =>
             {
-                *self
-                    .skipped_work
-                    .entry("rendering disabled".into())
-                    .or_default() += 1;
+                self.note_disabled_draw("rendering disabled");
                 return Ok(());
             }
             name if (name.starts_with("nvnCommandBufferDraw")

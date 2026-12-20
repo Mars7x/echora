@@ -669,6 +669,10 @@ pub struct Backend {
     /// GPU addresses SAMPLES_PASSED reports were written to on the GPU
     /// (`gpu_samples_report`): conditions on them are evaluated there.
     samples_reports: super::FastSet<u64>,
+    /// Page-table writes can touch these mirrors without using a bound range.
+    addressed_mirrors: super::FastSet<u64>,
+    /// A failed predicate is a shortcut only for this exact report.
+    rejected_sample: Option<(u64, u64, echora_gpu::SampleReport)>,
     /// Memory pools the GPU can read in place through guest memory's file
     /// (see `Renderer::import_file`), by guest base: size, file and the
     /// file offset of the base. Learned at presents (`share_new_pools`).
@@ -1043,6 +1047,8 @@ impl Backend {
             page_table_wrote: false,
             resident: HashMap::default(),
             samples_reports: super::FastSet::default(),
+            addressed_mirrors: Default::default(),
+            rejected_sample: None,
             shared_pools: HashMap::default(),
             shared_pieces: HashMap::default(),
             shared_guest_index: Default::default(),
@@ -2413,6 +2419,7 @@ impl Nvn {
                 let start = range.start.max(pool.base);
                 let end = range.end.min(pool.base + pool.size);
                 if start < end {
+                    pool.forget_reports(start..end);
                     // The CPU's bytes are newer there than the GPU's.
                     if remove_range(&mut pool.gpu_dirty, start..end) {
                         backend.dirty_removals += 1;
@@ -7651,11 +7658,8 @@ impl Nvn {
                             storage_in_place.insert(descriptor.binding, (buffer, offset, length));
                             if descriptor.flags & 1 != 0 {
                                 let backend = self.gpu.as_mut().unwrap();
-                                if let Some(pool) = backend
-                                    .resident
-                                    .values_mut()
-                                    .find(|pool| pool.contains(guest))
-                                {
+                                if let Some(pool) = backend.resident.get_mut(&(guest - offset)) {
+                                    pool.forget_reports(guest..guest + length);
                                     add_range(&mut pool.gpu_dirty, guest..guest + length);
                                     add_range(
                                         &mut backend.dirty_index.get_mut().1,
@@ -8891,6 +8895,7 @@ impl Nvn {
             (serial, "stat: replay deferred conditional counter reads")
         } else {
             if empty_draw(command)
+                || self.rejected_sample()
                 || (self.render.render_enable.is_some() && !self.render.gpu_render_condition)
             {
                 return Ok(None);
@@ -9208,6 +9213,7 @@ impl Nvn {
                             .collect();
                     }
                     for piece in pieces {
+                        pool.forget_reports(piece.clone());
                         add_range(&mut pool.gpu_dirty, piece.clone());
                         add_range(&mut backend.dirty_index.get_mut().1, piece);
                     }
@@ -9342,6 +9348,7 @@ impl Nvn {
                 backend.dirty_removals += 1;
             }
             if last_pool_at_base {
+                backend.addressed_mirrors.remove(&base);
                 backend.renderer.retire_resident_buffer(base);
             }
             // Its pages may be released and reused: shared spans of them
@@ -9844,9 +9851,12 @@ impl Nvn {
                 }
             } else {
                 self.resident_pool_binding(core, base, backing_size)?;
-                self.gpu
-                    .as_ref()
-                    .unwrap()
+                let backend = self.gpu.as_mut().unwrap();
+                if let Some(pool) = backend.resident.get_mut(&base) {
+                    pool.reports.clear();
+                }
+                backend.addressed_mirrors.insert(base);
+                backend
                     .renderer
                     .resident_address(base)
                     .map(|address| address + backing_offset + offset)
@@ -11253,6 +11263,9 @@ impl Nvn {
         }
         let backend = self.gpu.as_mut().unwrap();
         let (buffer, created) = backend.renderer.resident_buffer(base, size)?;
+        if created {
+            backend.addressed_mirrors.remove(&base);
+        }
         let fresh = !backend.resident.contains_key(&base);
         let pool = backend
             .resident
@@ -11262,6 +11275,7 @@ impl Nvn {
                 size,
                 uncached: flags & 2 != 0,
                 host_visible: flags & 6 != 0,
+                reports: Default::default(),
                 guest_dirty: Vec::new(),
                 gpu_dirty: Vec::new(),
             });
@@ -11273,6 +11287,7 @@ impl Nvn {
                 size,
                 uncached: flags & 2 != 0,
                 host_visible: flags & 6 != 0,
+                reports: Default::default(),
                 guest_dirty: vec![base..base + size],
                 gpu_dirty: Vec::new(),
             };
@@ -11304,6 +11319,11 @@ impl Nvn {
             let length = range.end - range.start;
             let backend = self.gpu.as_mut().unwrap();
             backend.stat("stat: dispatch storage bytes", length);
+            backend
+                .resident
+                .get_mut(&base)
+                .unwrap()
+                .forget_reports(range.clone());
             // Guest bytes go straight into the staging ring.
             backend.renderer.upload_resident_with(
                 base,
@@ -11337,16 +11357,36 @@ impl Nvn {
             return Ok(false);
         };
         let backend = self.gpu.as_mut().unwrap();
-        backend.renderer.samples_report(buffer, offset, timestamp)?;
-        if let Some(pool) = backend
-            .resident
-            .values_mut()
-            .find(|pool| pool.base <= guest && guest + 16 <= pool.base + pool.size)
-        {
-            add_range(&mut pool.gpu_dirty, guest..guest + 16);
-            add_range(&mut backend.dirty_index.get_mut().1, guest..guest + 16);
-            backend.gpu_writes += 1;
+        let base = guest - offset;
+        let pool = backend.resident.get_mut(&base).unwrap();
+        pool.forget_reports(guest..guest + 16);
+        let track = pool.host_visible
+            && !backend.addressed_mirrors.contains(&base)
+            && guest.is_multiple_of(16);
+        let group = if !pool.host_visible {
+            "stat: samples on private mirror"
+        } else if !track {
+            "stat: samples ineligible"
+        } else {
+            "stat: samples tracked"
+        };
+        if track {
+            if let Some(id) = backend
+                .renderer
+                .tracked_sample_report(buffer, offset, timestamp)?
+            {
+                if pool.reports.len() >= 65536 {
+                    pool.reports.clear();
+                }
+                pool.reports.insert(guest, id);
+            }
+        } else {
+            backend.renderer.samples_report(buffer, offset, timestamp)?;
         }
+        add_range(&mut pool.gpu_dirty, guest..guest + 16);
+        add_range(&mut backend.dirty_index.get_mut().1, guest..guest + 16);
+        backend.gpu_writes += 1;
+        backend.stat(group, 1);
         backend.samples_reports.insert(address);
         Ok(true)
     }
@@ -11362,6 +11402,7 @@ impl Nvn {
         mode: u64,
         address: u64,
     ) -> Result<bool, String> {
+        self.gpu.as_mut().unwrap().rejected_sample = None;
         // Compared on the GPU when it was set (this queue's state again
         // after another's, or after a replay): the outcome it had then, as
         // the console evaluates a condition once, where it is set.
@@ -11432,8 +11473,20 @@ impl Nvn {
             {
                 let guest = self.gpu_to_guest(address, 8)?;
                 if let Some((buffer, offset)) = self.resident_pool_binding(core, guest, 8)? {
-                    let renderer = &mut self.gpu.as_mut().unwrap().renderer;
-                    renderer.set_condition(Some((buffer, offset, mode == 0)));
+                    let backend = self.gpu.as_mut().unwrap();
+                    let base = guest - offset;
+                    let report = backend.resident[&base].reports.get(&guest).copied();
+                    if backend
+                        .renderer
+                        .set_sample_condition(buffer, offset, mode == 0, report)
+                    {
+                        backend.rejected_sample = report.map(|id| (base, guest, id));
+                        backend.stat("stat: sample condition known false", 1);
+                    } else if report.is_none() {
+                        backend.stat("stat: sample condition untracked", 1);
+                    } else {
+                        backend.stat("stat: sample condition on GPU", 1);
+                    }
                     return Ok(true);
                 }
                 why = "stat: CPU conditions: report not in a resident pool";
@@ -11648,9 +11701,29 @@ impl Nvn {
         self.gpu_to_guest(second, 8).map(Some)
     }
 
+    /// Predication is still installed on the GPU. Skip recording a draw
+    /// only while the same completed report still occupies that word.
+    pub(super) fn rejected_sample(&self) -> bool {
+        if !self.render.gpu_render_condition {
+            return false;
+        }
+        let Some(backend) = self.gpu.as_ref() else {
+            return false;
+        };
+        let Some((base, guest, id)) = backend.rejected_sample else {
+            return false;
+        };
+        backend
+            .resident
+            .get(&base)
+            .and_then(|p| p.reports.get(&guest))
+            == Some(&id)
+    }
+
     /// Rendering is no longer gated on the GPU.
     pub(super) fn gpu_clear_condition(&mut self) {
         if let Some(backend) = self.gpu.as_mut() {
+            backend.rejected_sample = None;
             backend.renderer.set_condition(None);
         }
     }
@@ -14199,11 +14272,29 @@ struct ResidentPool {
     /// The CPU can reach it (CPU_UNCACHED or CPU_CACHED): the page table
     /// maps its guest memory, not this copy.
     host_visible: bool,
+    /// Aligned reports known to be the last writes to this mirror.
+    reports: super::FastMap<u64, echora_gpu::SampleReport>,
     guest_dirty: Vec<std::ops::Range<u64>>,
     gpu_dirty: Vec<std::ops::Range<u64>>,
 }
 
 impl ResidentPool {
+    /// Any overlapping write breaks the proof, even an unaligned one.
+    /// No cost proportional to pool size on a large flush.
+    fn forget_reports(&mut self, bytes: std::ops::Range<u64>) {
+        if self.reports.is_empty() || bytes.is_empty() {
+            return;
+        }
+        if bytes.end - bytes.start > 4096 {
+            self.reports
+                .retain(|&at, _| at >= bytes.end || at + 16 <= bytes.start);
+        } else {
+            for at in (bytes.start & !15..bytes.end).step_by(16) {
+                self.reports.remove(&at);
+            }
+        }
+    }
+
     fn contains(&self, guest: u64) -> bool {
         (self.base..self.base + self.size).contains(&guest)
     }
@@ -16330,6 +16421,7 @@ mod target_tests {
                 size: 0x3000,
                 uncached: true,
                 host_visible: true,
+                reports: Default::default(),
                 guest_dirty: Vec::new(),
                 gpu_dirty: vec![gpu_write.clone()],
             },
@@ -20748,6 +20840,7 @@ mod pool_tests {
                 size,
                 uncached: false,
                 host_visible: false,
+                reports: Default::default(),
                 guest_dirty: Vec::new(),
                 gpu_dirty: std::iter::once(base + 16..base + 40).collect(),
             },
@@ -20936,6 +21029,7 @@ mod pool_tests {
                 size: 4096,
                 uncached: true,
                 host_visible: true,
+                reports: Default::default(),
                 guest_dirty: Vec::new(),
                 gpu_dirty: std::iter::once(base + 8..base + 24).collect(),
             },
@@ -20991,6 +21085,7 @@ mod pool_tests {
                 size,
                 uncached: true,
                 host_visible: true,
+                reports: Default::default(),
                 guest_dirty: Vec::new(),
                 gpu_dirty: std::iter::once(base..base + bytes.len() as u64).collect(),
             },
@@ -21078,6 +21173,7 @@ mod pool_tests {
                 size,
                 uncached: true,
                 host_visible: true,
+                reports: Default::default(),
                 guest_dirty: Vec::new(),
                 gpu_dirty: std::iter::once(base..base + 16).collect(),
             },
@@ -21150,6 +21246,7 @@ mod pool_tests {
                 size: 2 * page,
                 uncached: true,
                 host_visible: true,
+                reports: Default::default(),
                 guest_dirty: Vec::new(),
                 gpu_dirty: vec![first.clone(), second.clone()],
             },
@@ -21224,6 +21321,7 @@ mod pool_tests {
                 size: page,
                 uncached: true,
                 host_visible: true,
+                reports: Default::default(),
                 guest_dirty: Vec::new(),
                 gpu_dirty: Vec::new(),
             },
@@ -21653,6 +21751,121 @@ mod replay_input_wait_tests {
         }
         let draw = command("nvnCommandBufferDrawArrays", [0, 0, 0, 3, 0, 0, 0, 0]);
         assert_replay_input_wait(nvn, draw, serial, "replay-uniform-wait-bounded");
+    }
+
+    #[test]
+    fn a_completed_condition_only_culls_draws_while_the_report_is_intact() {
+        use echora_guest::memory::{READ, STATE_NORMAL, WRITE};
+
+        let Some(backend) = Backend::create(None).ok().flatten() else {
+            return;
+        };
+        if !backend.renderer.supports_conditions() || !backend.renderer.gpu.buffer_device_address {
+            return;
+        }
+        let base = 0x10_0000;
+        let address = 0x20_0000;
+        let mut memory = Memory::new(1 << 39);
+        memory
+            .map(base, 16384, READ | WRITE, STATE_NORMAL, "counters")
+            .unwrap();
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let args = |x| Args {
+            x,
+            ..Default::default()
+        };
+        let mut nvn = Nvn {
+            gpu: Some(backend),
+            gpu_checked: true,
+            ..Nvn::default()
+        };
+        nvn.initialize(
+            1,
+            "MemoryPool",
+            BTreeMap::from([
+                ("Storage".into(), args([base, 16384, 0, 0])),
+                ("Flags".into(), args([0x24, 0, 0, 0])),
+            ]),
+        )
+        .unwrap();
+        nvn.objects
+            .get_mut(&1)
+            .unwrap()
+            .state
+            .insert("GpuAddress".into(), args([address, 0, 0, 0]));
+        let condition = |mode| {
+            command(
+                "nvnCommandBufferSetRenderEnableConditional",
+                [0, mode, address, 0, 0, 0, 0, 0],
+            )
+        };
+        let write = |nvn: &mut Nvn, core: &mut Guest, offset: u64| {
+            nvn.gpu_samples_reset().unwrap();
+            assert!(nvn.gpu_samples_report(core, address + offset, 7).unwrap());
+        };
+        let retire = |nvn: &mut Nvn| {
+            let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
+            renderer.flush().unwrap();
+            for _ in 0..8 {
+                renderer.samples_reset().unwrap();
+                renderer.flush().unwrap();
+            }
+        };
+
+        write(&mut nvn, &mut core, 0);
+        nvn.execute_command(&condition(1), &mut core).unwrap();
+        assert!(nvn.render.gpu_render_condition);
+        assert!(!nvn.rejected_sample());
+        retire(&mut nvn);
+        nvn.execute_command(&condition(0), &mut core).unwrap();
+        assert!(!nvn.rejected_sample());
+        nvn.execute_command(&condition(1), &mut core).unwrap();
+        assert!(nvn.rejected_sample());
+        // A rejected draw doesn't need a valid bound program.
+        let draw = command("nvnCommandBufferDrawArrays", [0, 0, 0, 3, 0, 0, 0, 0]);
+        assert!(
+            nvn.defer_replay_input_reads(&core, &draw)
+                .unwrap()
+                .is_none()
+        );
+        nvn.execute_command(&draw, &mut core).unwrap();
+        assert_eq!(nvn.skipped_work.get("occlusion condition failed"), Some(&1));
+        nvn.gpu_invalidate(base + 16..base + 8192, None);
+        assert!(nvn.rejected_sample());
+        nvn.gpu_clear_condition();
+        assert!(!nvn.rejected_sample());
+        nvn.restore_render_condition(&mut core).unwrap();
+        assert!(nvn.rejected_sample());
+        nvn.gpu_invalidate(base + 3..base + 4, None);
+        assert!(!nvn.rejected_sample());
+        nvn.restore_render_condition(&mut core).unwrap();
+        assert!(!nvn.rejected_sample());
+
+        write(&mut nvn, &mut core, 0);
+        retire(&mut nvn);
+        nvn.restore_render_condition(&mut core).unwrap();
+        assert!(nvn.rejected_sample());
+        write(&mut nvn, &mut core, 0);
+        assert!(!nvn.rejected_sample());
+        retire(&mut nvn);
+        nvn.restore_render_condition(&mut core).unwrap();
+        assert!(nvn.rejected_sample());
+        write(&mut nvn, &mut core, 4);
+        assert!(!nvn.rejected_sample());
+        nvn.gpu_clear_condition();
+        write(&mut nvn, &mut core, 0);
+        retire(&mut nvn);
+        nvn.restore_render_condition(&mut core).unwrap();
+        assert!(nvn.rejected_sample());
+        nvn.gpu_forget_pool(base, true);
+        assert!(!nvn.rejected_sample());
+        nvn.gpu_clear_condition();
+        nvn.gpu.as_mut().unwrap().renderer.flush().unwrap();
     }
 
     #[test]
