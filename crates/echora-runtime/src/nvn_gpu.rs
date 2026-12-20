@@ -40,6 +40,7 @@ pub(super) struct DrawBindings {
     spare_uniforms: Vec<Vec<u8>>,
     guest_uniforms: echora_gpu::FastMap<(usize, u32), (u64, usize)>,
     textures: echora_gpu::FastMap<(usize, u32), (TextureSource, Sampler)>,
+    read_spans: Vec<SharedRange>,
     stage_variants: Vec<Arc<Translated>>,
     /// Stage index, driver constant offset, GPU address and size.
     storage_entries: Vec<(usize, u32, u64, u64)>,
@@ -61,6 +62,7 @@ impl DrawBindings {
             }));
         self.guest_uniforms.clear();
         self.textures.clear();
+        self.read_spans.clear();
         self.stage_variants.clear();
         self.storage_entries.clear();
         self.storage.clear();
@@ -550,6 +552,7 @@ pub struct Backend {
     uniform_writes: HashMap<usize, shader::handle_reads::UniformWriteRanges>,
     /// Last unbounded store and bounded writes in submission order.
     unbounded_write_serial: u64,
+    queue_reads: QueueReads,
     shared_writes: VecDeque<(u64, BoundedWrites)>,
     /// Compute stage keys translated with raw storage pointers
     /// (`Parameters::native_pointers`).
@@ -703,6 +706,50 @@ struct SharedRange {
     file: i32,
     start: u64,
     end: u64,
+}
+
+/// Uniforms and condition words can be read directly from a shared
+/// guest file. Keep those bytes stable until the last reader completes,
+/// even when a subsequent queue command writes through an alias.
+#[derive(Debug, Default)]
+struct QueueReads(VecDeque<(u64, SharedRange)>);
+
+impl QueueReads {
+    fn record(&mut self, completed: u64, serial: u64, spans: &[SharedRange]) {
+        while self.0.front().is_some_and(|&(at, _)| at <= completed) {
+            self.0.pop_front();
+        }
+        if serial > completed {
+            for &span in spans {
+                if let Some((at, last)) = self.0.back_mut()
+                    && *at == serial
+                    && last.file == span.file
+                    && last.start <= span.end
+                    && span.start <= last.end
+                {
+                    last.start = last.start.min(span.start);
+                    last.end = last.end.max(span.end);
+                    continue;
+                }
+                self.0.push_back((serial, span));
+            }
+        }
+    }
+
+    fn pending(&self, completed: u64) -> bool {
+        self.0.back().is_some_and(|&(at, _)| at > completed)
+    }
+
+    fn last_reader(&self, completed: u64, write: SharedRange) -> Option<u64> {
+        self.0
+            .iter()
+            .rev()
+            .take_while(|(at, _)| *at > completed)
+            .find_map(|&(at, read)| {
+                (read.file == write.file && read.start < write.end && write.start < read.end)
+                    .then_some(at)
+            })
+    }
 }
 
 /// Files a submission can change and the virtual ranges that need to be
@@ -886,7 +933,7 @@ impl GuestFileIndex {
 
 /// Shared Vulkan binding, or the producer serial to wait for before a CPU copy.
 enum UniformSource {
-    Shared(vk::Buffer, u64),
+    Shared(vk::Buffer, u64, SharedRange),
     Copy(Option<u64>),
 }
 
@@ -954,6 +1001,7 @@ impl Backend {
             global_writes: HashMap::default(),
             uniform_writes: HashMap::default(),
             unbounded_write_serial: 0,
+            queue_reads: QueueReads::default(),
             shared_writes: VecDeque::new(),
             native_programs: Default::default(),
             page_table: None,
@@ -1101,6 +1149,12 @@ impl Backend {
             }
         }
         Ok(table)
+    }
+
+    /// A new allocation at this GPU address does not inherit query results.
+    pub(super) fn forget_reports(&mut self, range: &std::ops::Range<u64>) {
+        self.samples_reports
+            .retain(|address| !range.contains(address));
     }
 
     fn record_pool_share(&mut self, base: u64) {
@@ -8580,11 +8634,41 @@ impl Nvn {
             .max()
     }
 
+    /// A queued CPU-side store must follow earlier in-place reads. No
+    /// renderer wait is needed for a different file or disjoint range.
+    pub(super) fn wait_for_queue_reads(
+        &mut self,
+        range: std::ops::Range<u64>,
+    ) -> Result<(), String> {
+        let Some(backend) = self.gpu.as_ref() else {
+            return Ok(());
+        };
+        let completed = backend.renderer.completed_serial();
+        if range.is_empty() || !backend.queue_reads.pending(completed) {
+            return Ok(());
+        }
+        let latest = self.shared_guest_index().and_then(|index| {
+            index
+                .overlapping(range)
+                .filter_map(|span| backend.queue_reads.last_reader(completed, span))
+                .max()
+        });
+        if let Some(serial) = latest {
+            let backend = self.gpu.as_mut().unwrap();
+            let now = std::time::Instant::now();
+            backend.renderer.wait_for(serial)?;
+            backend.stat("stat: CPU writes waiting for queued reads", 1);
+            backend.stat(
+                "stat: CPU writes waiting for queued reads us",
+                now.elapsed().as_micros() as u64,
+            );
+        }
+        Ok(())
+    }
+
     /// Select a uniform source for replay preflight and draw submission.
-    /// A bounded GPU write can feed an in-place binding in queue order. A
-    /// CPU copy must wait for any submission that may write the backing.
-    /// ECHORA_UNIFORMS_IN_PLACE=0 always copies. With =all, GPU-written
-    /// and CPU-written uniforms are both eligible for in-place binding.
+    /// Leave pending writes in GPU order. When the shared import is not
+    /// suitable, wait for the producer before reading the bytes on the CPU.
     fn draw_uniform_source(
         &mut self,
         range: std::ops::Range<u64>,
@@ -8597,6 +8681,7 @@ impl Nvn {
             {
                 Some("0") => 0,
                 Some("all") => 2,
+                Some("pending") => 3,
                 _ => 1,
             }
         });
@@ -8604,18 +8689,32 @@ impl Nvn {
         let Some(backend) = self.gpu.as_ref() else {
             return Ok(UniformSource::Copy(serial));
         };
-        let pending = serial.is_some_and(|serial| backend.has_pending_bounded_write(serial));
+        let pending = serial.is_some_and(|serial| {
+            if mode == 1 {
+                backend.has_pending_bounded_write(serial)
+            } else {
+                serial > backend.renderer.completed_serial()
+            }
+        });
         if mode == 0 || (mode != 2 && !pending) || self.gpu_writes_pending(&range) {
             return Ok(UniformSource::Copy(serial));
         }
         let alignment = backend.renderer.uniform_offset_alignment();
-        // A guest/file mapping alone does not guarantee a usable Vulkan buffer.
-        let Some((buffer, offset)) = self.shared_binding(range.start, range.end - range.start)?
+        let length = range.end - range.start;
+        let Some(span) = self.shared_guest_range(range.start, length) else {
+            return Ok(UniformSource::Copy(serial));
+        };
+        let Some((buffer, offset)) = self
+            .gpu
+            .as_mut()
+            .unwrap()
+            .renderer
+            .import_file(span.file, span.start, length)?
         else {
             return Ok(UniformSource::Copy(serial));
         };
         if offset.is_multiple_of(alignment) {
-            Ok(UniformSource::Shared(buffer, offset))
+            Ok(UniformSource::Shared(buffer, offset, span))
         } else {
             // The import succeeded, but the draw will copy. Check the current
             // backing after the import even if there was no writer beforehand.
@@ -8711,10 +8810,14 @@ impl Nvn {
             let Some(end) = guest.checked_add(8) else {
                 return Ok(None);
             };
-            (
-                self.draw_input_write_serial(guest..end).unwrap_or(0),
-                "stat: replay deferred conditional counter reads",
-            )
+            let serial = self.draw_input_write_serial(guest..end).unwrap_or(0);
+            if self
+                .pending_sample_comparison(command.x[2], guest, serial)?
+                .is_some()
+            {
+                return Ok(None);
+            }
+            (serial, "stat: replay deferred conditional counter reads")
         } else {
             if empty_draw(command)
                 || (self.render.render_enable.is_some() && !self.render.gpu_render_condition)
@@ -11178,11 +11281,10 @@ impl Nvn {
     }
 
     /// SetRenderEnableConditional(`mode`, `address`) on the GPU when the
-    /// counter there is a SAMPLES_PASSED report (`gpu_samples_report`) and
-    /// the one 16 bytes on is CPU memory holding 0, as the game's
-    /// occlusion conditions are: rendering then holds while the report's
-    /// count is nonzero (mode 1, differ) or zero (mode 0, equal), read on
-    /// the GPU in command order. False otherwise (the CPU evaluates it).
+    /// counters can be read in GPU order. A sample report compared with a
+    /// known zero can gate rendering directly. For a pending comparison
+    /// word, keep the result of comparing the two 64-bit counters once.
+    /// Returns false when the CPU must evaluate the condition.
     pub(super) fn gpu_condition(
         &mut self,
         core: &mut Guest,
@@ -11231,6 +11333,24 @@ impl Nvn {
             }
         };
         if let Some(other) = self.conditional_comparison_address(mode, address)? {
+            let serial = self.draw_input_write_serial(other..other + 8).unwrap_or(0);
+            if let Some((report, comparand)) =
+                self.pending_sample_comparison(address, other, serial)?
+                && let Some(bound) = self.resident_pool_binding(core, report, 8)?
+                && let Some(outcome) = self.gpu.as_mut().unwrap().renderer.condition_on_word(
+                    bound,
+                    comparand,
+                    mode == 0,
+                )?
+            {
+                self.gpu
+                    .as_mut()
+                    .unwrap()
+                    .stat("stat: sample reports compared with pending words", 1);
+                self.record_word_read(other);
+                self.use_word_condition(mode, address, outcome);
+                return Ok(true);
+            }
             self.resolve_draw_input(core, other, 8)?;
             why = "stat: CPU conditions: comparison word nonzero";
             if core
@@ -11251,15 +11371,7 @@ impl Nvn {
         if why == "stat: CPU conditions: word GPU work is writing"
             && let Some(outcome) = self.gpu_word_condition(core, mode, address)?
         {
-            let renderer = &mut self.gpu.as_mut().unwrap().renderer;
-            self.render.word_condition = Some(WordOutcome {
-                mode,
-                address,
-                buffer: outcome.0,
-                offset: outcome.1,
-                made: renderer.word_conditions_made() - 1,
-            });
-            renderer.set_condition(Some((outcome.0, outcome.1, false)));
+            self.use_word_condition(mode, address, outcome);
             return Ok(true);
         }
         if let Some(backend) = self.gpu.as_mut() {
@@ -11267,6 +11379,84 @@ impl Nvn {
         }
         self.gpu_clear_condition();
         Ok(false)
+    }
+
+    /// The comparison shader is a reader just like an in-place uniform.
+    /// A later CPU-side queue write can otherwise race the comparison.
+    fn record_word_read(&mut self, guest: u64) {
+        let span = self
+            .shared_guest_range(guest, 8)
+            .expect("shared word was just bound");
+        let backend = self.gpu.as_mut().unwrap();
+        backend.queue_reads.record(
+            backend.renderer.completed_serial(),
+            backend.renderer.recorded_serial(),
+            &[span],
+        );
+    }
+
+    fn use_word_condition(&mut self, mode: u64, address: u64, outcome: (vk::Buffer, u64)) {
+        let renderer = &mut self.gpu.as_mut().unwrap().renderer;
+        self.render.word_condition = Some(WordOutcome {
+            mode,
+            address,
+            buffer: outcome.0,
+            offset: outcome.1,
+            made: renderer.word_conditions_made() - 1,
+        });
+        renderer.set_condition(Some((outcome.0, outcome.1, false)));
+    }
+
+    /// Replay preflight and execution must agree on whether the CPU needs
+    /// to wait. Only use the resident report while all eight bytes are
+    /// newer there. The other word must already be accessible in place,
+    /// with no storage or resident results to copy back first.
+    fn pending_sample_comparison(
+        &mut self,
+        address: u64,
+        other: u64,
+        serial: u64,
+    ) -> Result<Option<(u64, echora_gpu::condition::Comparand)>, String> {
+        let backend = self.gpu.as_ref().unwrap();
+        if serial <= backend.renderer.completed_serial()
+            || !Self::gpu_word_conditions()
+            || !backend.renderer.gpu.buffer_device_address
+        {
+            return Ok(None);
+        }
+        let report = self.gpu_to_guest(address, 8)?;
+        let Some(pool) = backend
+            .resident
+            .values()
+            .find(|pool| pool.base <= report && report + 8 <= pool.base + pool.size)
+        else {
+            return Ok(None);
+        };
+        if !(report - pool.base).is_multiple_of(4)
+            || !pool
+                .gpu_dirty
+                .iter()
+                .any(|span| span.start <= report && report + 8 <= span.end)
+            || self.gpu_writes_pending(&(other..other + 8))
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .shared_binding(other, 8)?
+            .filter(|&(_, offset)| offset.is_multiple_of(4))
+            .map(|(buffer, offset)| {
+                (
+                    report,
+                    echora_gpu::condition::Comparand::Word(buffer, offset),
+                )
+            }))
+    }
+
+    fn gpu_word_conditions() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            super::debug_var_os("ECHORA_GPU_WORD_CONDITIONS").is_none_or(|value| value != "0")
+        })
     }
 
     /// A condition on a counter word GPU work is still writing (mode 0:
@@ -11284,10 +11474,7 @@ impl Nvn {
         mode: u64,
         address: u64,
     ) -> Result<Option<(vk::Buffer, u64)>, String> {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| {
-            super::debug_var_os("ECHORA_GPU_WORD_CONDITIONS").is_none_or(|value| value != "0")
-        }) {
+        if !Self::gpu_word_conditions() {
             return Ok(None);
         }
         let (Ok(word), Ok(other)) = (
@@ -11354,11 +11541,20 @@ impl Nvn {
                     .map_err(|trap| format!("{trap:?}"))?,
             )
         };
-        self.gpu
-            .as_mut()
-            .unwrap()
-            .renderer
-            .condition_on_word(bound, comparand, mode == 0)
+        let other_shared = matches!(comparand, echora_gpu::condition::Comparand::Word(..));
+        let outcome =
+            self.gpu
+                .as_mut()
+                .unwrap()
+                .renderer
+                .condition_on_word(bound, comparand, mode == 0)?;
+        if outcome.is_some() {
+            self.record_word_read(word);
+            if other_shared {
+                self.record_word_read(other);
+            }
+        }
+        Ok(outcome)
     }
 
     /// Guest CPU address of the comparison operand read by `gpu_condition`.
@@ -11439,6 +11635,7 @@ impl Nvn {
                 );
                 self.sequence_note(&line);
             }
+            self.wait_for_queue_reads(guest.clone())?;
             core.memory
                 .write(guest.start, &bytes)
                 .map_err(|trap| format!("storing compute results: {trap:?}"))?;
@@ -11990,6 +12187,7 @@ impl Nvn {
             uniforms,
             spare_uniforms,
             guest_uniforms,
+            read_spans,
             textures,
             stage_variants,
             storage_entries,
@@ -12072,7 +12270,8 @@ impl Nvn {
                         }
                         let writes = if let Some(end) = guest.checked_add(size) {
                             match self.draw_uniform_source(guest..end)? {
-                                UniformSource::Shared(buffer, offset) => {
+                                UniformSource::Shared(buffer, offset, span) => {
+                                    read_spans.push(span);
                                     uniforms_in_place.insert(
                                         (index, descriptor.binding),
                                         (buffer, offset, size),
@@ -13641,7 +13840,15 @@ impl Nvn {
             backend.renderer.label(label);
         }
         let mut storage_results = 0;
-        for (key, token) in backend.renderer.draw(&draw)? {
+        let result = backend.renderer.draw(&draw);
+        if !read_spans.is_empty() {
+            backend.queue_reads.record(
+                backend.renderer.completed_serial(),
+                backend.renderer.recorded_serial(),
+                read_spans,
+            );
+        }
+        for (key, token) in result? {
             let (Some(&(guest, base)), Some(bytes)) =
                 (storage_written.get(&key), draw.storage.get(&key))
             else {
@@ -21259,6 +21466,69 @@ mod replay_input_wait_tests {
     }
 
     #[test]
+    fn queue_reads_only_block_intersecting_file_ranges_until_their_submission_ends() {
+        let mut reads = super::QueueReads::default();
+        let span = |file, start, end| super::SharedRange { file, start, end };
+        reads.record(1, 2, &[span(1, 4, 6), span(2, 0, 20)]);
+        reads.record(1, 3, &[span(1, 8, 10), span(1, 8, 10)]);
+        assert_eq!(reads.last_reader(1, span(1, 6, 8)), None);
+        assert_eq!(reads.last_reader(1, span(1, 0, 5)), Some(2));
+        assert_eq!(reads.last_reader(1, span(1, 5, 9)), Some(3));
+        assert_eq!(reads.last_reader(1, span(3, 5, 9)), None);
+        assert_eq!(reads.last_reader(2, span(2, 0, 1)), None);
+        assert!(reads.pending(2));
+        assert!(!reads.pending(3));
+        reads.record(2, 3, &[span(1, 10, 14), span(1, 6, 9)]);
+        assert_eq!(reads.0.len(), 1);
+        assert_eq!(reads.last_reader(2, span(1, 6, 7)), Some(3));
+        assert_eq!(reads.last_reader(2, span(1, 13, 14)), Some(3));
+        assert_eq!(reads.last_reader(2, span(1, 14, 15)), None);
+        reads.record(3, 3, &[span(1, 8, 12)]);
+        assert!(reads.0.is_empty());
+    }
+
+    #[test]
+    fn a_queued_uniform_update_waits_for_an_aliased_read_only() {
+        let Some((mut nvn, _, gpu, serial)) = uniform_fixture() else {
+            return;
+        };
+        let mut memory = Memory::new(1 << 39);
+        let base = 0x10_0000;
+        use echora_guest::memory::{READ, STATE_NORMAL, WRITE};
+        memory
+            .map(base, 4096, READ | WRITE, STATE_NORMAL, "uniform")
+            .unwrap();
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let backend = nvn.gpu.as_mut().unwrap();
+        // Two mappings of the same file. The read spans the second half
+        // of the range that a later command writes through the first.
+        backend.shared_pools.insert(0x30_0000, (4096, 2, 48));
+        backend.record_pool_share(0x30_0000);
+        let alias = nvn.shared_guest_range(0x30_0004, 4).unwrap();
+        nvn.gpu
+            .as_mut()
+            .unwrap()
+            .queue_reads
+            .record(0, serial, &[alias]);
+        let mut update = command(
+            "nvnCommandBufferUpdateUniformBuffer",
+            [0, gpu, 64, 0, 8, 0, 0, 0],
+        );
+        update.captured = vec![123];
+        nvn.execute_command(&update, &mut core).unwrap();
+        assert!(nvn.gpu.as_ref().unwrap().renderer.completed_serial() < serial);
+        update.x[3] = 8;
+        nvn.execute_command(&update, &mut core).unwrap();
+        assert!(nvn.gpu.as_ref().unwrap().renderer.completed_serial() >= serial);
+        assert_eq!(core.memory.read_u64(base + 8).unwrap(), 123);
+    }
+
+    #[test]
     fn only_bound_uniform_bytes_contribute_to_the_draw_fence() {
         let Some((mut nvn, stage, gpu, serial)) = uniform_fixture() else {
             return;
@@ -21300,6 +21570,91 @@ mod replay_input_wait_tests {
         }
         let draw = command("nvnCommandBufferDrawArrays", [0, 0, 0, 3, 0, 0, 0, 0]);
         assert_replay_input_wait(nvn, draw, serial, "replay-uniform-wait-bounded");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pending_word_and_resident_sample_report_are_compared_once_on_the_gpu() {
+        use echora_guest::memory::{READ, STATE_NORMAL, WRITE};
+
+        let base = 0x10_0000;
+        let mut memory = Memory::new(1 << 39);
+        memory
+            .map(base, 4096, READ | WRITE, STATE_NORMAL, "counter")
+            .unwrap();
+        let (file, offset) = memory.shared_span(base, 4096).unwrap();
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let Some((mut nvn, _, address, serial)) = uniform_fixture() else {
+            return;
+        };
+        let backend = nvn.gpu.as_mut().unwrap();
+        if !backend.renderer.supports_conditions()
+            || !backend.renderer.gpu.buffer_device_address
+            || !Nvn::gpu_word_conditions()
+        {
+            return;
+        }
+        backend.shared_pieces.remove(&base);
+        backend.shared_pools.insert(base, (4096, file, offset));
+        backend.record_pool_share(base);
+        backend.record_page_table_write(serial, None);
+        if nvn.shared_binding(base + 16, 8).unwrap().is_none() {
+            return;
+        }
+
+        nvn.gpu_samples_reset().unwrap();
+        assert!(nvn.gpu_samples_report(&mut core, address, 3).unwrap());
+        // Even an otherwise eligible pair must wait for storage copy-back.
+        nvn.gpu
+            .as_mut()
+            .unwrap()
+            .in_place_writes
+            .push(base + 20..base + 24);
+        assert!(
+            nvn.pending_sample_comparison(address, base + 16, serial)
+                .unwrap()
+                .is_none()
+        );
+        nvn.gpu.as_mut().unwrap().in_place_writes.clear();
+
+        let condition = command(
+            "nvnCommandBufferSetRenderEnableConditional",
+            [0, 1, address, 0, 0, 0, 0, 0],
+        );
+        assert!(
+            nvn.defer_replay_input_reads(&core, &condition)
+                .unwrap()
+                .is_none()
+        );
+        nvn.execute_command(&condition, &mut core).unwrap();
+        assert!(nvn.render.gpu_render_condition);
+        let made = nvn.render.word_condition.unwrap().made;
+        assert!(nvn.gpu.as_ref().unwrap().renderer.completed_serial() < serial);
+        nvn.gpu_clear_condition();
+        nvn.restore_render_condition(&mut core).unwrap();
+        let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
+        assert_eq!(renderer.word_conditions_made(), made + 1);
+        let read_serial = renderer.recorded_serial();
+        // The outcome has been recorded but the comparison need not have
+        // run yet. The output word is separate from both operands.
+        let mut update = command(
+            "nvnCommandBufferUpdateUniformBuffer",
+            [0, address, 64, 24, 8, 0, 0, 0],
+        );
+        update.captured = vec![1];
+        nvn.execute_command(&update, &mut core).unwrap();
+        assert!(nvn.gpu.as_ref().unwrap().renderer.completed_serial() < read_serial);
+        update.x[3] = 16;
+        nvn.execute_command(&update, &mut core).unwrap();
+        assert!(nvn.gpu.as_ref().unwrap().renderer.completed_serial() >= read_serial);
+        assert_eq!(core.memory.read_u64(base + 16).unwrap(), 1);
+        let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
+        renderer.flush().unwrap();
     }
 
     #[test]

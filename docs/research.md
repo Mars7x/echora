@@ -281,6 +281,47 @@ thumbnails. Over presents 4,200–4,600 the averages were 10.42 and 10.06 FPS
 respectively. The earlier load occurred at different times. This is a
 single comparison of the combined changes.
 
+### Pool lifetimes and reads ordered by the queue
+
+The dense page table starts at the lowest live GPU address. Assigning a
+fresh address to the same short-lived mapping on each allocation can grow
+the table even when the set of live pools stays the same. A retired
+physical address is now eligible only for the same guest storage, size
+and flags, after its last recorded submission finishes. Retirement drops
+old sample reports. A bounded history holds the mapping details, with no
+buffer ownership. Virtual pools still receive fresh addresses.
+
+A conditional draw can compare an eight-byte sample report with another
+word on the GPU while a previous store to that word is pending. This
+requires the entire report to be current on the GPU and an aligned,
+shared comparison operand. Otherwise replay retains its CPU fallback.
+Later queued CPU writes check in-flight reads by backing file and byte
+range. Reading through one mapping and writing through another must
+preserve the same order.
+
+A trial of address reuse and GPU comparisons before adding the last
+reader check measured 10.95 FPS and 111.2 ms at the 95th percentile over
+presents 3,800–4,600. The preceding build measured 10.70 FPS and 115.0 ms.
+Both runs omitted thumbnails. This small difference needs repetition.
+
+A second trial also kept uniforms in place when a preceding shader store
+had unknown bounds. With thumbnails and the streaming cache enabled,
+it reached 10.70 FPS with a median interval of 91.1 ms over 3,800–4,600.
+All 855 frames captured over the full route segment
+were distinct and nonblank, and the largest scene change still occurred
+at 3,941. The 95th percentile rose to 133.1 ms, compared with 121.9 ms
+in the earlier replay build with thumbnails. Other changes between
+these runs prevent a direct attribution. This mode remains opt-in.
+
+In a separate instrumented trial, all 2,549 waits for outstanding uniform
+reads between 3,800 and 4,655 came from 4-byte and 16-byte updates. They
+took 6.01 ms per present on average. Comparing intervals at a lag of one
+present also revealed a relationship hidden by same-frame measurements.
+Over 4,000–4,400 the correlation of one worker's instruction count with
+frame duration was 0.10 for the current frame and 0.76 for the next.
+This suggests measuring work across present boundaries. It does not
+establish which operation caused the delay.
+
 ## Repeated streaming decompression
 
 With the saved route and profiling starting at present 3,800, the host
