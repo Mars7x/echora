@@ -265,9 +265,7 @@ impl Renderer {
         product: u32,
         logged: bool,
     ) -> Result<(), String> {
-        let commands = self.commands()?;
-        // A condition left active would gate the program as well.
-        self.end_condition();
+        let commands = self.count_commands(crate::renderer::CountReader::Compute)?;
         let mesh_count = self.mesh_count.as_mut().expect("made above");
         let log = if logged {
             let slot = mesh_count.next % u64::from(LOGGED);
@@ -283,10 +281,6 @@ impl Renderer {
         push[24..28].copy_from_slice(&bound.to_le_bytes());
         push[28..32].copy_from_slice(&product.to_le_bytes());
         let (pipeline, layout) = (mesh_count.pipelines[kind as usize], mesh_count.layout);
-        // The count an earlier pass wrote is read by the program.
-        let written = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ);
         let bounded = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
             .dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ);
@@ -294,16 +288,7 @@ impl Renderer {
         // the addresses inside them.
         unsafe {
             let device = &self.gpu.device;
-            *self.stats.entry("stat: barriers in draw").or_default() += 2;
-            device.cmd_pipeline_barrier(
-                commands,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                &[written],
-                &[],
-                &[],
-            );
+            *self.stats.entry("stat: barriers in draw").or_default() += 1;
             device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::COMPUTE, pipeline);
             device.cmd_push_constants(commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
             device.cmd_dispatch(commands, 1, 1, 1);
