@@ -4402,22 +4402,21 @@ impl Nvn {
         )
     }
 
-    /// The mip levels (base, count; 0: the rest) the texture view
-    /// registered with a texture or image handle selects, if any.
-    fn handle_view_levels(&self, handle: u64) -> Option<(u32, u32)> {
+    /// Look up the registration visible to this queue once for all fields
+    /// of a view. A waiting queue can still see an earlier descriptor.
+    fn handle_view(&self, handle: u64) -> Option<&super::Bag> {
         let pool = self.render.state.get("SetTexturePool")?.x[1];
-        let view = self.render_texture_view(pool, (handle & 0xf_ffff) as u32)?;
-        let levels = view.props.get("Levels")?;
-        Some((levels.x[0] as u32, levels.x[1] as u32))
+        self.render_texture_view(pool, (handle & 0xf_ffff) as u32)
     }
 
-    /// The format the texture view registered with a handle sets, if any
-    /// (the albedo and decal textures are UNORM and sampled through sRGB
-    /// views, as a PokeDinner capture shows them).
-    fn handle_view_format(&self, handle: u64) -> Option<vk::Format> {
-        let pool = self.render.state.get("SetTexturePool")?.x[1];
-        let view = self.render_texture_view(pool, (handle & 0xf_ffff) as u32)?;
-        let format = view.props.get("Format")?.x[0] as u32;
+    /// A base mip or layer and a count (zero selects the remaining ones).
+    fn view_range(view: Option<&super::Bag>, field: &str) -> Option<(u32, u32)> {
+        let range = view?.props.get(field)?;
+        Some((range.x[0] as u32, range.x[1] as u32))
+    }
+
+    fn view_format(view: Option<&super::Bag>) -> Option<vk::Format> {
+        let format = view?.props.get("Format")?.x[0] as u32;
         vk_format(format).or_else(|| astc_vk_format(format))
     }
 
@@ -4677,8 +4676,9 @@ impl Nvn {
     /// Vulkan sampler for every texture paired with it).
     fn binding_sampler(&self, handle: u64, texture: u64, source: &TextureSource) -> Sampler {
         let mut sampler = self.handle_sampler(handle);
-        sampler.components = self.handle_components(handle, texture);
-        sampler.format = self.handle_view_format(handle);
+        let view = self.handle_view(handle);
+        sampler.components = self.view_components(view, texture);
+        sampler.format = Self::view_format(view);
         // A separate texture can name the same render storage in the other
         // color space even when the descriptor has no explicit view format.
         if sampler.format.is_none()
@@ -4736,12 +4736,8 @@ impl Nvn {
             }
         }
         if matches!(source, TextureSource::Upload { .. }) {
-            sampler.view_levels = self
-                .handle_view_levels(handle)
-                .filter(|&range| range != (0, 0));
-            sampler.view_layers = self
-                .handle_view_layers(handle)
-                .filter(|&range| range != (0, 0));
+            sampler.view_levels = Self::view_range(view, "Levels").filter(|&range| range != (0, 0));
+            sampler.view_layers = Self::view_range(view, "Layers").filter(|&range| range != (0, 0));
         }
         sampler
     }
@@ -4750,8 +4746,8 @@ impl Nvn {
     /// swizzle values 0 ZERO, 1 ONE, 2..5 R, G, B, A (2, 3, 4, 5 is the
     /// identity; inferred from the application's views, which use that and
     /// 4, 3, 2, 5).
-    fn handle_components(&self, handle: u64, texture: u64) -> vk::ComponentMapping {
-        let Some(swizzle) = self.handle_swizzle(handle, texture) else {
+    fn view_components(&self, view: Option<&super::Bag>, texture: u64) -> vk::ComponentMapping {
+        let Some(swizzle) = self.view_swizzle(view, texture) else {
             return vk::ComponentMapping::default();
         };
         let component = |value: u64, identity: vk::ComponentSwizzle| match value {
@@ -4786,12 +4782,8 @@ impl Nvn {
 
     /// An explicit view mapping overrides the texture's creation-time mapping,
     /// including when the view explicitly restores the identity mapping.
-    fn handle_swizzle(&self, handle: u64, texture: u64) -> Option<[u64; 4]> {
-        self.render
-            .state
-            .get("SetTexturePool")
-            .and_then(|pool| self.render_texture_view(pool.x[1], (handle & 0xf_ffff) as u32))
-            .and_then(|view| view.props.get("Swizzle"))
+    fn view_swizzle(&self, view: Option<&super::Bag>, texture: u64) -> Option<[u64; 4]> {
+        view.and_then(|view| view.props.get("Swizzle"))
             .or_else(|| self.objects.get(&texture)?.builder.get("Swizzle"))
             .map(|swizzle| swizzle.x)
     }
@@ -4810,12 +4802,13 @@ impl Nvn {
             } => (key, base_level, level_count),
             TextureSource::Null | TextureSource::Upload { .. } => return source,
         };
+        let view = self.handle_view(handle);
         let (mut base_level, mut level_count) = if super::mip_targets() {
-            self.handle_view_levels(handle).unwrap_or((0, 0))
+            Self::view_range(view, "Levels").unwrap_or((0, 0))
         } else {
             (0, 0)
         };
-        let (base_layer, layer_count) = self.handle_view_layers(handle).unwrap_or((0, 0));
+        let (base_layer, layer_count) = Self::view_range(view, "Layers").unwrap_or((0, 0));
         if (base_level, level_count, base_layer, layer_count) == (0, 0, 0, 0) {
             return source;
         }
@@ -4837,15 +4830,6 @@ impl Nvn {
             base_layer,
             layer_count,
         }
-    }
-
-    /// The array layers (base, count; 0: the rest) the texture view
-    /// registered with a handle selects, if any.
-    fn handle_view_layers(&self, handle: u64) -> Option<(u32, u32)> {
-        let pool = self.render.state.get("SetTexturePool")?.x[1];
-        let view = self.render_texture_view(pool, (handle & 0xf_ffff) as u32)?;
-        let layers = view.props.get("Layers")?;
-        Some((layers.x[0] as u32, layers.x[1] as u32))
     }
 
     /// Mip levels a texture object was built with, for its render target
@@ -7718,7 +7702,7 @@ impl Nvn {
                     let (source, _) = self.resolve_sampled_texture(core, texture)?;
                     let source = self.through_view(source, handle);
                     if super::debug_var_os("ECHORA_GPU_FLOW").is_some()
-                        && let Some(swizzle) = self.handle_swizzle(handle, texture)
+                        && let Some(swizzle) = self.view_swizzle(self.handle_view(handle), texture)
                     {
                         self.gpu_note(format!("flow view swizzle {swizzle:?} on {texture:x}"));
                     }
@@ -7743,8 +7727,9 @@ impl Nvn {
                     c0[entry..entry + 8].copy_from_slice(&handle.to_le_bytes());
                     let texture = self.handle_texture(handle)?;
                     let (target, format) = self.prepare_compute_image(texture)?;
+                    let view = self.handle_view(handle);
                     let level = if super::mip_targets() {
-                        self.handle_view_levels(handle).map_or(0, |(base, _)| base)
+                        Self::view_range(view, "Levels").map_or(0, |(base, _)| base)
                     } else {
                         0
                     };
@@ -7755,7 +7740,7 @@ impl Nvn {
                         );
                     }
                     let (base_layer, layer_count) =
-                        self.handle_view_layers(handle).unwrap_or((0, 0));
+                        Self::view_range(view, "Layers").unwrap_or((0, 0));
                     images.insert(
                         descriptor.binding,
                         StorageImage {
@@ -7765,8 +7750,7 @@ impl Nvn {
                             layer_count,
                         },
                     );
-                    if let Some(view) = self
-                        .handle_view_format(handle)
+                    if let Some(view) = Self::view_format(view)
                         .filter(|view| echora_gpu::renderer::uint_alias(format) == Some(*view))
                     {
                         image_formats.insert(descriptor.binding, view);
@@ -12682,7 +12666,8 @@ impl Nvn {
                             }
                             let source = self.through_view(source, handle);
                             if draw_var_os(switches, "ECHORA_GPU_FLOW").is_some()
-                                && let Some(swizzle) = self.handle_swizzle(handle, texture)
+                                && let Some(swizzle) =
+                                    self.view_swizzle(self.handle_view(handle), texture)
                             {
                                 self.gpu_note(format!(
                                     "flow view swizzle {swizzle:?} on {texture:x}"
@@ -16601,6 +16586,76 @@ mod target_tests {
                 },
             );
         assert_eq!(components(&nvn), [C::IDENTITY; 4]);
+    }
+
+    #[test]
+    fn sampled_view_resolves_all_fields_from_the_queued_registration() {
+        use super::{TextureSource, vk};
+        use crate::nvn::{Bag, PreviousDescriptor, ReplacedRegistration};
+        use echora_gpu::draw::ImageShape;
+        let mut nvn = Nvn::default();
+        let (pool, id) = (0x20, 3);
+        nvn.render.state.insert(
+            "SetTexturePool",
+            Command {
+                name: "nvnCommandBufferSetTexturePool",
+                x: [0, pool, 0, 0, 0, 0, 0, 0],
+                v: [0; 8],
+                captured: Vec::new(),
+                states: Default::default(),
+            },
+        );
+        let args = |x| Args {
+            x,
+            ..Default::default()
+        };
+        let view = Bag {
+            kind: "TextureView".into(),
+            props: BTreeMap::from([
+                ("Swizzle".into(), args([4, 3, 2, 5])),
+                ("Levels".into(), args([1, 2, 0, 0])),
+                ("Layers".into(), args([2, 3, 0, 0])),
+                ("Format".into(), args([37, 0, 0, 0])),
+            ]),
+        };
+        nvn.descriptor_epoch = 7;
+        nvn.views.insert((pool, id), Bag::default());
+        nvn.descriptor_history.insert(
+            (pool, id),
+            vec![PreviousDescriptor {
+                epoch: 7,
+                registration: ReplacedRegistration::Texture {
+                    entry: Args::default(),
+                    view: Some(view),
+                },
+            }],
+        );
+        let source = TextureSource::Upload {
+            key: 2,
+            generation: 1,
+            format: vk::Format::R8G8B8A8_UNORM,
+            width: 8,
+            height: 8,
+            shape: ImageShape::D2 { layers: 8 },
+            texels: Default::default(),
+            levels: Default::default(),
+        };
+        let sample = |nvn: &Nvn| nvn.binding_sampler((5 << 20) | u64::from(id), 2, &source);
+        for epoch in [6, 7, 6] {
+            nvn.select_descriptors(epoch);
+            let sampler = sample(&nvn);
+            if epoch == 6 {
+                assert_eq!(sampler.view_levels, Some((1, 2)));
+                assert_eq!(sampler.view_layers, Some((2, 3)));
+                assert_eq!(sampler.components.r, vk::ComponentSwizzle::B);
+                assert_eq!(sampler.format, Some(vk::Format::R8G8B8A8_UNORM));
+            } else {
+                assert_eq!(sampler.view_levels, None);
+                assert_eq!(sampler.view_layers, None);
+                assert_eq!(sampler.components.r, vk::ComponentSwizzle::IDENTITY);
+                assert_eq!(sampler.format, None);
+            }
+        }
     }
 
     #[test]
