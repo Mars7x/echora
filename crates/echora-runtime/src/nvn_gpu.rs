@@ -103,7 +103,7 @@ impl std::hash::Hash for StatName {
 pub struct PageBuild {
     first: u64,
     entries: Vec<u64>,
-    pools: HashMap<PagePool, (PoolShareVersion, bool)>,
+    pools: Vec<PageMapping>,
     run_hints: std::cell::OnceCell<writer_ranges::PageRunHints>,
     shared_mapping: std::cell::OnceCell<Option<Vec<writer_ranges::SharedPages>>>,
     file_page_index: std::cell::OnceCell<Option<Arc<writer_ranges::FilePageIndex>>>,
@@ -119,11 +119,92 @@ type ProjectedWrites = echora_gpu::FastMap<Vec<std::ops::Range<u64>>, Option<Vec
 /// Projections kept per page table build (`PageBuild::projections`).
 const KEPT_PROJECTIONS: usize = 256;
 
+/// One entry in the previous build or the next build in progress. The
+/// version identifies the actual shared storage or resident buffer. A
+/// partial mapping made without a guest page table is retried with one.
+#[derive(Clone, Copy, Debug)]
+struct PageMapping {
+    pool: PagePool,
+    mapped: Option<(PoolShareVersion, bool)>,
+}
+
+/// Both lists follow the memory-pool registry's object order. Virtual
+/// mappings within one object follow ascending offset (fixed-width hex).
+/// Merge them once to carry forward matching mappings and collect the
+/// page ranges to clear. A kept mapping overlapping any cleared page
+/// must be populated again.
+fn carry_page_mappings(
+    previous: &[PageMapping],
+    current: &mut [PageMapping],
+    first: u64,
+    count: usize,
+) -> (Vec<std::ops::Range<u64>>, usize) {
+    let key = |row: &PageMapping| (row.pool.owner, row.pool.gpu);
+    debug_assert!(previous.is_sorted_by_key(key));
+    debug_assert!(current.is_sorted_by_key(key));
+    let mut cleared = Vec::new();
+    let mut cursor = 0;
+    let mut gone = 0;
+    for old in previous {
+        while cursor < current.len() && key(&current[cursor]) < key(old) {
+            cursor += 1;
+        }
+        if let Some(row) = current.get_mut(cursor)
+            && row.pool == old.pool
+        {
+            row.mapped = old.mapped;
+            cursor += 1;
+            continue;
+        }
+        gone += 1;
+        let pages = old.pool.pages(first, count);
+        if !pages.is_empty() {
+            cleared.push(pages.start as u64..pages.end as u64);
+        }
+    }
+    merge_ranges(&mut cleared);
+    if !cleared.is_empty() {
+        for row in current {
+            let pages = row.pool.pages(first, count);
+            if row.mapped.is_some()
+                && !pages.is_empty()
+                && ranges_overlap(&cleared, &(pages.start as u64..pages.end as u64))
+            {
+                row.mapped = None;
+            }
+        }
+    }
+    (cleared, gone)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PoolShareVersion {
     Unshared,
     Resident(u64),
     Imported(usize),
+}
+
+/// Last resolved attachment at each draw location. Texture memory can be
+/// aliased, so the view and level need to identify the same live image.
+/// A renderer change (including the first write to an image), a replay
+/// switch change, or any texture or pool change invalidates the answers.
+#[derive(Default)]
+struct DrawAttachments {
+    colors: [Option<DrawAttachment>; MAX_COLOR_TARGETS],
+    depth: Option<DrawAttachment>,
+}
+
+#[derive(Clone, Copy)]
+struct DrawAttachment {
+    view: (u64, u32),
+    target: (u64, u32),
+    generation: (u64, u64),
+}
+
+impl DrawAttachment {
+    fn current(&self, texture: u64, level: u32, generation: (u64, u64)) -> bool {
+        self.view == (texture, level) && self.generation == generation
+    }
 }
 
 #[derive(Default)]
@@ -602,6 +683,7 @@ pub struct Backend {
     share_generation: usize,
     /// Render targets and mip levels by their guest storage address.
     target_index: TargetIndex,
+    draw_attachments: DrawAttachments,
     retired_since: HashMap<u64, u64>,
 }
 
@@ -711,6 +793,7 @@ impl SharedRange {
 struct GuestFileIndex {
     generation: usize,
     spans: Vec<GuestFileSpan>,
+    buckets: super::SpanBuckets,
     /// Lookups and spans walked in the current profiling interval.
     walks: std::cell::Cell<[u64; 2]>,
 }
@@ -745,15 +828,20 @@ impl GuestFileIndex {
             furthest_end = furthest_end.max(span.end);
             span.furthest_end = furthest_end;
         }
+        let mut buckets = super::SpanBuckets::default();
+        buckets.rebuild(&spans, |span| span.guest);
         Self {
             generation,
             spans,
+            buckets,
             walks: Default::default(),
         }
     }
 
     fn overlapping(&self, guest: std::ops::Range<u64>) -> impl Iterator<Item = SharedRange> + '_ {
-        let after = self.spans.partition_point(|span| span.guest < guest.end);
+        let after = guest.end.checked_sub(1).map_or(0, |last| {
+            self.buckets.after(&self.spans, last, |span| span.guest)
+        });
         let [lookups, walked] = self.walks.get();
         self.walks.set([lookups + 1, walked]);
         self.spans[..after]
@@ -780,7 +868,7 @@ impl GuestFileIndex {
 
     fn range(&self, guest: u64, length: u64) -> Option<SharedRange> {
         let end = guest.checked_add(length)?;
-        let after = self.spans.partition_point(|span| span.guest <= guest);
+        let after = self.buckets.after(&self.spans, guest, |span| span.guest);
         let span = self.spans[..after]
             .iter()
             .rev()
@@ -912,6 +1000,7 @@ impl Backend {
             pool_share_versions: HashMap::default(),
             share_generation: 0,
             target_index: TargetIndex::default(),
+            draw_attachments: DrawAttachments::default(),
             retired_since: HashMap::default(),
         }))
     }
@@ -4861,10 +4950,12 @@ impl Nvn {
     }
 
     pub(super) fn invalidate_target_texture(&mut self, texture: u64) {
-        if let Some(backend) = self.gpu.as_mut()
-            && backend.renderer.target_info(texture).is_some()
-        {
-            backend.target_index.changed.insert(texture);
+        if let Some(backend) = self.gpu.as_mut() {
+            // A view can use another image without a target of its own.
+            backend.draw_attachments = DrawAttachments::default();
+            if backend.renderer.target_info(texture).is_some() {
+                backend.target_index.changed.insert(texture);
+            }
         }
     }
 
@@ -4872,6 +4963,7 @@ impl Nvn {
     /// in virtual pools whose mappings refer to it.
     pub(super) fn invalidate_target_pool(&mut self, pool: u64) {
         if let Some(backend) = self.gpu.as_mut() {
+            backend.draw_attachments = DrawAttachments::default();
             let index = &mut backend.target_index;
             index.changed.extend(index.pool_dependent.iter().filter_map(
                 |(&key, &(storage_pool, virtual_pool))| {
@@ -5110,6 +5202,30 @@ impl Nvn {
         })
     }
 
+    fn draw_color_attachment(
+        &mut self,
+        location: usize,
+        texture: u64,
+        level: u32,
+    ) -> Result<(u64, u32), String> {
+        let backend = self.gpu.as_ref().unwrap();
+        let generation = (backend.renderer.target_changes, super::debug_generation());
+        if let Some(cached) = backend.draw_attachments.colors[location]
+            && cached.current(texture, level, generation)
+        {
+            return Ok(cached.target);
+        }
+        let target = self.resolve_color_target(texture, level)?;
+        // Keep the generation from before resolution. If it moved or
+        // extended a target, the next draw will resolve the new image.
+        self.gpu.as_mut().unwrap().draw_attachments.colors[location] = Some(DrawAttachment {
+            view: (texture, level),
+            target,
+            generation,
+        });
+        Ok(target)
+    }
+
     /// A renderable view of a compatible image covering the texture's
     /// mip chain. When extending a same-layout image, keep the levels
     /// already written through its shorter alias.
@@ -5152,8 +5268,14 @@ impl Nvn {
     /// Depth tests and clears must see the same image when the guest makes
     /// a second attachment object over the prepass's storage.
     fn resolve_depth_attachment(&mut self, texture: u64, level: u32) -> u64 {
-        let renderer = &self.gpu.as_ref().unwrap().renderer;
-        if renderer.target_info(texture).is_some() {
+        let backend = self.gpu.as_ref().unwrap();
+        let generation = (backend.renderer.target_changes, super::debug_generation());
+        if let Some(cached) = backend.draw_attachments.depth
+            && cached.current(texture, level, generation)
+        {
+            return cached.target.0;
+        }
+        if backend.renderer.target_info(texture).is_some() {
             return texture;
         }
         self.refresh_target_index();
@@ -5170,6 +5292,11 @@ impl Nvn {
                     self.texture_object_backing(alias).as_ref() == Some(&backing)
                 })
         }) {
+            self.gpu.as_mut().unwrap().draw_attachments.depth = Some(DrawAttachment {
+                view: (texture, level),
+                target: (alias, level),
+                generation,
+            });
             alias
         } else {
             texture
@@ -9230,15 +9357,20 @@ impl Nvn {
             );
             self.new_pools.extend(unshared);
         }
-        let pools = self.indexed_pool_ranges().page_pools.clone();
+        let mut pools: Vec<_> = self
+            .indexed_pool_ranges()
+            .page_pools
+            .iter()
+            .map(|&pool| PageMapping { pool, mapped: None })
+            .collect();
         let first = pools
             .iter()
-            .map(|pool| pool.gpu >> PAGE_SHIFT)
+            .map(|row| row.pool.gpu >> PAGE_SHIFT)
             .min()
             .unwrap_or(0);
         let end = pools
             .iter()
-            .map(|pool| (pool.gpu + pool.size).div_ceil(PAGE_SIZE))
+            .map(|row| (row.pool.gpu + row.pool.size).div_ceil(PAGE_SIZE))
             .max()
             .unwrap_or(first);
         // A table past 16 million pages (64 GiB) means the pools are not
@@ -9271,7 +9403,10 @@ impl Nvn {
             eprintln!(
                 "pool trace page table (present {}): listed {:x?}, recorded {:x?}, generation {}",
                 self.presented_frames,
-                pools.iter().find(|pool| pool.base == traced),
+                pools
+                    .iter()
+                    .map(|row| &row.pool)
+                    .find(|pool| pool.base == traced),
                 self.gpu
                     .as_ref()
                     .and_then(|backend| backend.shared_pools.get(&traced)),
@@ -9280,17 +9415,7 @@ impl Nvn {
                     .map_or(0, |backend| backend.share_generation),
             );
         }
-        // Pools already in the table whose sharing has not changed keep
-        // their pages: a present typically shares one new pool, and building
-        // the whole table again (every pool's spans, ~256k entries) took
-        // about 12 ms. A pool gone or moved, or a table of another extent,
-        // builds it whole.
-        let signatures: Vec<_> = pools
-            .iter()
-            .map(|&pool| (pool, self.pool_share_signature(pool.base, pool.flags)))
-            .collect();
         let previous = self.gpu.as_mut().unwrap().page_build.take();
-        let current: super::FastSet<_> = signatures.iter().map(|(pool, _)| *pool).collect();
         // Spans joined into larger ones, or dropped with other pools' pages
         // in them, leave entries only a whole build replaces.
         let (mut superseded, superseded_bytes, dropped) =
@@ -9318,12 +9443,12 @@ impl Nvn {
         }
         let previous = previous.filter(|_| whole.is_none());
         let mut modified = previous.as_ref().map(|_| Vec::new());
-        let mut built_pools = HashMap::default();
+        let mut old_pools = Vec::new();
         let mut run_hints = std::cell::OnceCell::new();
         let mut entries = match previous {
             Some(built) => {
                 run_hints = built.run_hints;
-                built_pools = built.pools;
+                old_pools = built.pools;
                 built.entries
             }
             None => vec![0u64; count],
@@ -9335,52 +9460,45 @@ impl Nvn {
         if let Some(hints) = run_hints.get_mut() {
             hints.resize(previous_count, &entries, PAGE_SIZE);
         }
-        let gone: Vec<_> = built_pools
-            .keys()
-            .filter(|pool| !current.contains(pool))
-            .copied()
-            .collect();
-        for pool in gone {
-            built_pools.remove(&pool);
-            let pages = pool.pages(first, count);
-            if let Some(range) = entries.get_mut(pages.clone()) {
-                range.fill(0);
-                if let Some(modified) = &mut modified {
-                    modified.push(pages.start as u64..pages.end as u64);
-                }
+        if let Some(modified) = &mut modified {
+            let (cleared, gone) = carry_page_mappings(&old_pools, &mut pools, first, count);
+            *modified = cleared;
+            for range in modified.iter() {
+                entries[range.start as usize..range.end as usize].fill(0);
             }
-            self.gpu
-                .as_mut()
-                .unwrap()
-                .stat("stat: page table pools unmapped", 1);
-            // A pool kept over the same GPU pages is mapped again.
-            built_pools.retain(|kept, _| {
-                kept.gpu + kept.size <= pool.gpu || pool.gpu + pool.size <= kept.gpu
-            });
+            if gone != 0 {
+                self.gpu
+                    .as_mut()
+                    .unwrap()
+                    .stat("stat: page table pools unmapped", gone as u64);
+            }
         }
         self.gpu.as_mut().unwrap().stat(
             "stat: page table walk microseconds",
             started.elapsed().as_micros() as u64,
         );
         let checked = core.memory.can_share();
-        for (pool, signature) in signatures {
+        for row in &mut pools {
+            let pool = row.pool;
+            let signature = self.pool_share_signature(pool.base, pool.flags);
             // Mapped with this sharing already; one with unmapped pages
             // again only when it was mapped without the guest's page table
             // to look spans up in, which this build has.
-            match built_pools.get(&pool) {
-                Some(&(built, retry)) if built == signature && !(retry && checked) => continue,
-                _ => {}
+            if let Some((built, retry)) = row.mapped
+                && built == signature
+                && !(retry && checked)
+            {
+                continue;
             }
             // ECHORA_PAGE_TABLE_LOG (debugging): each pool mapped and why.
             if super::debug_var_os("ECHORA_PAGE_TABLE_LOG").is_some() {
                 eprintln!(
                     "page table map {pool:x?} present {} checked {checked}: was {:x?}, now {signature:x?}",
-                    self.presented_frames,
-                    built_pools.get(&pool)
+                    self.presented_frames, row.mapped
                 );
             }
             let backend = self.gpu.as_mut().unwrap();
-            if built_pools.contains_key(&pool) {
+            if row.mapped.is_some() {
                 backend.stat("stat: page table pool remap attempts", 1);
                 backend.stat("stat: page table bytes considered for remapping", pool.size);
             }
@@ -9407,7 +9525,7 @@ impl Nvn {
             // Its signature after mapping (a GPU-only pool's resident
             // buffer exists from its first mapping on).
             let mapped = self.pool_share_signature(pool.base, pool.flags);
-            built_pools.insert(pool, (mapped, !complete && !checked));
+            row.mapped = Some((mapped, !complete && !checked));
         }
         let backend = self.gpu.as_mut().unwrap();
         // The renderer's counts from the spans just shared (refusals).
@@ -9429,7 +9547,7 @@ impl Nvn {
             PageBuild {
                 first,
                 entries,
-                pools: built_pools,
+                pools,
                 run_hints,
                 shared_mapping: std::cell::OnceCell::new(),
                 file_page_index: Default::default(),
@@ -9487,6 +9605,7 @@ impl Nvn {
             size,
             gpu,
             flags,
+            ..
         } = pool;
         // A page under the largest span shared at once, so a chunk whose
         // file offset is not page-aligned still fits once rounded to pages.
@@ -11859,7 +11978,7 @@ impl Nvn {
             let (target, attachment_level) = if texture == 0 {
                 (0, 0)
             } else {
-                self.resolve_color_target(texture, level)?
+                self.draw_color_attachment(index, texture, level)?
             };
             colors[index] = target;
             color_levels[index] = attachment_level;
@@ -17501,6 +17620,9 @@ mod target_tests {
         nvn.initialize(alias, "Texture", nvn.objects[&2].builder.clone())
             .unwrap();
         nvn.render.depth = alias;
+        assert_eq!(nvn.resolve_depth_attachment(alias, 0), 2);
+        assert_eq!(nvn.resolve_depth_attachment(alias, 1), alias);
+        assert_eq!(nvn.resolve_depth_attachment(alias, 0), 2);
         nvn.render.scissor = Some([1, 0, 1, 1]);
         nvn.execute_command(
             &Command {
@@ -18373,6 +18495,69 @@ mod pool_tests {
     }
 
     #[test]
+    fn page_mappings_follow_owner_order_virtual_offsets_and_replaced_backings() {
+        use super::{PageMapping, PagePool, PoolShareVersion, carry_page_mappings};
+        use echora_shader_abi::PAGE_SIZE;
+        let row = |owner, gpu, pages, base| PageMapping {
+            pool: PagePool {
+                owner,
+                base,
+                gpu: gpu * PAGE_SIZE,
+                backing_size: pages * PAGE_SIZE,
+                offset: 0,
+                size: pages * PAGE_SIZE,
+                flags: 4,
+            },
+            mapped: None,
+        };
+        // Registry order differs from GPU address order. One object has
+        // three virtual aliases. A different object's mapping overlaps
+        // the removed middle alias and must be filled again.
+        let mut old = vec![
+            row(1, 30, 4, 1),
+            row(3, 20, 2, 2),
+            row(3, 22, 2, 2),
+            row(3, 24, 2, 2),
+            row(5, 23, 1, 3),
+            row(7, 11, 1, 4),
+            row(8, 41, 2, 5),
+        ];
+        for entry in &mut old {
+            entry.mapped = Some((
+                PoolShareVersion::Imported(entry.pool.owner as usize),
+                entry.pool.owner == 3,
+            ));
+        }
+        let mut next = vec![
+            row(1, 30, 4, 1),
+            row(2, 18, 1, 6),
+            row(3, 20, 2, 2),
+            row(3, 24, 2, 2),
+            row(5, 23, 1, 3),
+            row(7, 11, 1, 9),
+            row(9, 13, 1, 6),
+        ];
+        assert_eq!(
+            carry_page_mappings(&old, &mut next, 10, 32),
+            (vec![1..2, 12..14, 31..32], 3)
+        );
+        let got = next.iter().map(|entry| entry.mapped).collect::<Vec<_>>();
+        assert_eq!(
+            got,
+            vec![
+                old[0].mapped,
+                None,
+                old[1].mapped,
+                old[3].mapped,
+                None,
+                None,
+                None
+            ]
+        );
+        assert!(carry_page_mappings(&old, &mut [], 10, 1).0.is_empty());
+    }
+
+    #[test]
     fn page_table_counts_only_pools_with_valid_device_addresses_as_mapped() {
         let Ok(Some(backend)) = Backend::create(None) else {
             return;
@@ -19101,6 +19286,83 @@ mod pool_tests {
     }
 
     #[test]
+    fn draw_attachments_follow_target_moves_and_changes_to_views_and_pools() {
+        let Ok(Some(backend)) = Backend::create(None) else {
+            return;
+        };
+        let mut nvn = Nvn {
+            gpu: Some(backend),
+            gpu_checked: true,
+            ..Default::default()
+        };
+        let args = |x| Args {
+            x,
+            ..Args::default()
+        };
+        for pool in [1, 2] {
+            nvn.initialize(
+                pool,
+                "MemoryPool",
+                BTreeMap::from([("Storage".into(), args([0x20_0000, 0x10000, 0, 0]))]),
+            )
+            .unwrap();
+        }
+        for (id, pool) in [(3, 1), (4, 1), (5, 2)] {
+            nvn.initialize(
+                id,
+                "Texture",
+                BTreeMap::from([
+                    ("Storage".into(), args([pool, 0, 0, 0])),
+                    ("Width".into(), args([32, 0, 0, 0])),
+                    ("Height".into(), args([32, 0, 0, 0])),
+                    ("Format".into(), args([37, 0, 0, 0])),
+                ]),
+            )
+            .unwrap();
+        }
+        nvn.ensure_render_target(3).unwrap();
+        assert_eq!(nvn.draw_color_attachment(1, 5, 0).unwrap(), (3, 0));
+        assert_eq!(nvn.draw_color_attachment(1, 5, 0).unwrap(), (3, 0));
+        assert_eq!(nvn.draw_color_attachment(1, 5, 1).unwrap(), (3, 1));
+        nvn.gpu
+            .as_mut()
+            .unwrap()
+            .renderer
+            .move_target(3, 4)
+            .unwrap();
+        assert_eq!(nvn.draw_color_attachment(1, 5, 1).unwrap(), (4, 1));
+        // Only the view changes. It has never owned a renderer image.
+        nvn.objects
+            .get_mut(&5)
+            .unwrap()
+            .builder
+            .get_mut("Storage")
+            .unwrap()
+            .x[1] = 0x1000;
+        nvn.object_changed(5, "Texture");
+        assert_eq!(nvn.draw_color_attachment(1, 5, 1).unwrap(), (5, 1));
+        nvn.objects
+            .get_mut(&5)
+            .unwrap()
+            .builder
+            .get_mut("Storage")
+            .unwrap()
+            .x[1] = 0;
+        nvn.object_changed(5, "Texture");
+        assert_eq!(nvn.draw_color_attachment(1, 5, 0).unwrap(), (4, 0));
+        nvn.objects
+            .get_mut(&2)
+            .unwrap()
+            .builder
+            .get_mut("Storage")
+            .unwrap()
+            .x[0] = 0x30_0000;
+        nvn.object_changed(2, "MemoryPool");
+        assert_eq!(nvn.draw_color_attachment(1, 5, 0).unwrap(), (5, 0));
+        assert_eq!(nvn.draw_color_attachment(1, 3, 0).unwrap(), (4, 0));
+    }
+
+    #[test]
     fn target_index_updates_when_backing_storage_changes() {
         let Ok(Some(backend)) = Backend::create(None) else {
             return;
@@ -19699,6 +19961,44 @@ mod pool_tests {
         );
         assert_eq!(index.range(0x13ff, 0x400), None);
         assert_eq!(index.range(u64::MAX, 8), None);
+    }
+
+    #[test]
+    fn shared_span_buckets_preserve_overlapping_imports_at_boundaries() {
+        let index = GuestFileIndex::new(
+            1,
+            [
+                (0, 512, 1, 4096),
+                (32, 96, 2, 2048),
+                (96, 8, 3, 1024),
+                (96, 80, 4, 0),
+                (192, 16, 5, 128),
+            ]
+            .into_iter()
+            .chain((0..128).map(|i| (512 + i * 16, 64, 6, i * 1024))),
+        );
+        for start in [0, 1, 31, 32, 95, 96, 127, 128, 191, 207, 511, 512] {
+            for len in [0, 1, 2, 32, 256] {
+                let end = start + len;
+                let expected: Vec<_> = index
+                    .spans
+                    .iter()
+                    .rev()
+                    .filter_map(|span| {
+                        let lo = start.max(span.guest);
+                        let hi = end.min(span.end);
+                        (lo < hi).then(|| SharedRange {
+                            file: span.file,
+                            start: span.offset + (lo - span.guest),
+                            end: span.offset + (hi - span.guest),
+                        })
+                    })
+                    .collect();
+                for _ in 0..2 {
+                    assert_eq!(index.overlapping(start..end).collect::<Vec<_>>(), expected);
+                }
+            }
+        }
     }
 
     #[test]

@@ -241,6 +241,46 @@ runs, so this is a visual check with no claim of pixel identity. An earlier
 loading transition varied by hundreds of presents between runs. The table
 uses only the later interval with a shared transition at 3,941.
 
+## Looking up shared memory during replay
+
+Many draws read a few bytes from one of thousands of allocations. Replay
+now narrows its search by the starting address, then checks all spans
+that could overlap the request. The GPU page table carries forward
+unchanged mappings in memory-pool order. Replacing one mapping also
+invalidates any other mapping over the cleared pages. Two levels of bits
+mark the starts of runs of consecutive pages and unmapped holes, so we
+can project a sparse page table back to the files a shader may write
+without scanning each page. A patch also updates the page after its end.
+
+Draws can also reuse the result of resolving a color or depth attachment
+at a given mip level. Changes to the renderer, texture objects, memory
+pools, views and replay options invalidate those results.
+
+Single-core tests used the same inputs for both implementations. The
+search and merge tests used 4,524 allocations. The sparse projection
+test changed and restored one entry in a table of 16,777,216 pages and ran
+the projection after each change. Both implementations returned the
+same results. The times are medians in milliseconds.
+
+| Operation | Before | After |
+|---|---:|---:|
+| Search 14,400 random addresses | 0.318 | 0.161 |
+| Rebuild the search index | 0.049 | 0.078 |
+| Replace a mapping and restore it | 0.267 | 0.103 |
+| Replace 88 mappings and restore them | 2.697 | 0.164 |
+| Project the sparse table twice | 2.203 | 0.700 |
+| Build the index for 4,194,304 pages | 0.848 | 1.691 |
+
+Both indexes take longer to construct. Applications that repeatedly
+replace a whole table and rarely look it up may see a regression.
+
+In a saved-route run without thumbnails the revised build averaged 10.70 FPS
+over presents 3,800–4,600 with a 95th-percentile interval of 115.0 ms.
+The earlier replay build reached 10.28 FPS and 120.8 ms in its run without
+thumbnails. Over presents 4,200–4,600 the averages were 10.42 and 10.06 FPS
+respectively. The earlier load occurred at different times. This is a
+single comparison of the combined changes.
+
 ## Repeated streaming decompression
 
 With the saved route and profiling starting at present 3,800, the host

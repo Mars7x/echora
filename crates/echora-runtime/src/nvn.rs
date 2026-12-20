@@ -1066,8 +1066,59 @@ impl WindowTiming {
     }
 }
 
+/// Narrow searches in a sorted span list to the starts in one address
+/// bucket. Overlaps still use the full list and its running maximum end.
+/// The shift adapts to sparse or clustered guest addresses.
+#[derive(Debug, Default)]
+struct SpanBuckets {
+    first: u64,
+    shift: u32,
+    bounds: Vec<usize>,
+}
+
+impl SpanBuckets {
+    fn rebuild<T>(&mut self, spans: &[T], start: impl Fn(&T) -> u64) {
+        self.bounds.clear();
+        if spans.len() < 64 {
+            return;
+        }
+        self.first = start(&spans[0]);
+        let width = start(&spans[spans.len() - 1]) - self.first;
+        let bits = spans.len().ilog2().min(12);
+        self.shift = (u64::BITS - width.leading_zeros()).saturating_sub(bits);
+        self.bounds.reserve((width >> self.shift) as usize + 2);
+        for (index, span) in spans.iter().enumerate() {
+            let bucket = ((start(span) - self.first) >> self.shift) as usize;
+            if bucket >= self.bounds.len() {
+                self.bounds.resize(bucket + 1, index);
+            }
+        }
+        self.bounds.push(spans.len());
+    }
+
+    /// First span starting strictly after the address, including when
+    /// the address precedes the whole index or falls in an empty bucket.
+    #[inline]
+    fn after<T>(&self, spans: &[T], address: u64, start: impl Fn(&T) -> u64) -> usize {
+        if self.bounds.is_empty() {
+            return spans.partition_point(|span| start(span) <= address);
+        }
+        let Some(delta) = address.checked_sub(self.first) else {
+            return 0;
+        };
+        let bucket = (delta >> self.shift) as usize;
+        if bucket >= self.bounds.len() - 1 {
+            return spans.len();
+        }
+        let lo = self.bounds[bucket];
+        let hi = self.bounds[bucket + 1];
+        lo + spans[lo..hi].partition_point(|span| start(span) <= address)
+    }
+}
+
 #[derive(Debug, Default)]
 struct PoolRanges {
+    buckets: SpanBuckets,
     epoch: Option<u64>,
     entries: Vec<PoolRange>,
     page_pools: Vec<PagePool>,
@@ -1085,6 +1136,9 @@ struct PoolAllocation {
 /// can name a subrange of the same allocation at a different GPU address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PagePool {
+    /// Address of the memory-pool object, including the virtual owner
+    /// when the pages come from a separate physical allocation.
+    owner: u64,
     base: u64,
     backing_size: u64,
     offset: u64,
@@ -8008,7 +8062,7 @@ impl Nvn {
     fn pool_for(&self, address: u64) -> Option<(u64, u64)> {
         let index = self.indexed_pool_ranges();
         let ranges = &index.entries;
-        let after = ranges.partition_point(|range| range.gpu <= address);
+        let after = index.buckets.after(ranges, address, |range| range.gpu);
         ranges[..after]
             .iter()
             .rev()
@@ -8078,6 +8132,7 @@ impl Nvn {
                 // GPU_NO_ACCESS exposes the allocation only through aliases.
                 if gpu_visible && flags & 8 == 0 {
                     index.page_pools.push(PagePool {
+                        owner: address,
                         base,
                         backing_size: size,
                         offset: 0,
@@ -8107,6 +8162,7 @@ impl Nvn {
                     && gpu.is_multiple_of(PAGE_SIZE)
                 {
                     index.page_pools.push(PagePool {
+                        owner: address,
                         base: backing.storage,
                         backing_size: backing.size,
                         offset: physical_offset,
@@ -8118,6 +8174,7 @@ impl Nvn {
             }
         }
         ranges.sort_by_key(|range| range.gpu);
+        index.buckets.rebuild(ranges, |range| range.gpu);
         let mut end = 0;
         for range in ranges {
             end = end.max(range.gpu.saturating_add(range.size));
@@ -10142,6 +10199,26 @@ mod tests {
             view.equals(end, &[0]),
             Err(Trap::MemoryFault { address, .. }) if address == end
         ));
+    }
+
+    #[test]
+    fn span_buckets_match_a_whole_search_across_gaps_duplicates_and_remaps() {
+        let mut buckets = super::SpanBuckets::default();
+        for count in [4096, 64, 127, 63, 0, 8193] {
+            for step in [0, 1, 4096, 1 << 32] {
+                let mut spans: Vec<_> = (0..count).map(|i| 3 + (i / 3) * step).collect();
+                for _ in 0..2 {
+                    buckets.rebuild(&spans, |&v| v);
+                    for &base in spans.iter().step_by(3).chain([0, u64::MAX].iter()) {
+                        for address in [base.saturating_sub(1), base, base.saturating_add(1)] {
+                            let expected = spans.partition_point(|&start| start <= address);
+                            assert_eq!(buckets.after(&spans, address, |&v| v), expected);
+                        }
+                    }
+                    spans.push(u64::MAX);
+                }
+            }
+        }
     }
 
     #[test]
@@ -14985,6 +15062,7 @@ mod tests {
         assert!(nvn.gpu_to_guest(physical_gpu, 4).is_err());
         assert_eq!(nvn.texture_storage(texture), Some(0x10_d010));
         let expected = [PagePool {
+            owner: 0x10_3100,
             base: 0x10_d000,
             backing_size: 0x2000,
             offset: 0,

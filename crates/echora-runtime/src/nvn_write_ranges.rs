@@ -97,50 +97,74 @@ impl FilePageIndex {
     }
 }
 
-/// Length of the first run of holes or consecutive device pages in each
-/// block. A page-table patch only invalidates the blocks it touches.
-pub(super) struct PageRunHints(Vec<u16>);
+/// Starts of runs of unmapped or consecutive device pages. Each bit
+/// describes one page. A second bitmap lets projection skip 4,096 pages
+/// at a time without reading the page table in long runs or empty holes.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PageRunHints {
+    starts: Vec<u64>,
+    nonempty: Vec<u64>,
+}
 
 impl PageRunHints {
-    const BLOCK: usize = 256;
+    const BLOCK: usize = u64::BITS as usize;
 
     pub(super) fn new(entries: &[u64], page_size: u64) -> Self {
-        Self(
-            entries
-                .chunks(Self::BLOCK)
-                .map(|chunk| Self::prefix(chunk, page_size))
-                .collect(),
-        )
+        let blocks = entries.len().div_ceil(Self::BLOCK);
+        let mut hints = Self {
+            starts: vec![0; blocks],
+            nonempty: vec![0; blocks.div_ceil(Self::BLOCK)],
+        };
+        for block in 0..blocks {
+            hints.refresh(entries, page_size, block);
+        }
+        hints
     }
 
-    fn prefix(chunk: &[u64], page_size: u64) -> u16 {
-        let step = if chunk[0] == 0 { 0 } else { page_size };
-        (1 + chunk
-            .windows(2)
-            .take_while(|pair| pair[0].checked_add(step) == Some(pair[1]))
-            .count()) as u16
+    fn refresh(&mut self, entries: &[u64], page_size: u64, block: usize) {
+        let first = block * Self::BLOCK;
+        let chunk = &entries[first..(first + Self::BLOCK).min(entries.len())];
+        let mut previous = if first == 0 { 0 } else { entries[first - 1] };
+        let mut bits = 0;
+        if previous != 0 || chunk != [0; Self::BLOCK] {
+            for (index, &address) in chunk.iter().enumerate() {
+                let expected = if previous == 0 {
+                    Some(0)
+                } else {
+                    previous.checked_add(page_size)
+                };
+                if expected != Some(address) {
+                    bits |= 1 << index;
+                }
+                previous = address;
+            }
+        }
+        // The first page always begins a run, even when it is unmapped.
+        self.starts[block] = bits | u64::from(first == 0);
+        let occupied = &mut self.nonempty[block / Self::BLOCK];
+        let mask = 1 << (block % Self::BLOCK);
+        if self.starts[block] == 0 {
+            *occupied &= !mask;
+        } else {
+            *occupied |= mask;
+        }
     }
 
-    /// Resize after the table's existing prefix was preserved and any new
-    /// pages were zero-filled. Only the old last block can mix old and new pages.
+    /// Growth appends zeros. Only the first appended page can start a new
+    /// run. On shrink, discard bits past the end, including in partial words.
     pub(super) fn resize(&mut self, previous: usize, entries: &[u64], page_size: u64) {
         if previous == entries.len() {
             return;
         }
-        self.0
-            .resize(entries.len().div_ceil(Self::BLOCK), Self::BLOCK as u16);
-        if entries.len() > previous && !previous.is_multiple_of(Self::BLOCK) {
-            let block = previous / Self::BLOCK;
-            let start = block * Self::BLOCK;
-            self.0[block] = Self::prefix(
-                &entries[start..(start + Self::BLOCK).min(entries.len())],
-                page_size,
-            );
-        }
-        let tail = entries.len() % Self::BLOCK;
-        if tail != 0 {
-            let last = &mut self.0[entries.len() / Self::BLOCK];
-            *last = (*last).min(tail as u16);
+        let blocks = entries.len().div_ceil(Self::BLOCK);
+        self.starts.resize(blocks, 0);
+        self.nonempty.resize(blocks.div_ceil(Self::BLOCK), 0);
+        if previous < entries.len() {
+            self.refresh(entries, page_size, previous / Self::BLOCK);
+        } else if blocks != 0 {
+            let last = (blocks - 1) / Self::BLOCK;
+            self.nonempty[last] &= u64::MAX >> ((Self::BLOCK - blocks % Self::BLOCK) % Self::BLOCK);
+            self.refresh(entries, page_size, blocks - 1);
         }
     }
 
@@ -148,25 +172,39 @@ impl PageRunHints {
         let mut next = 0;
         for patch in patches.iter().filter(|p| !p.is_empty()) {
             let start = (patch.start as usize / Self::BLOCK).max(next);
-            let end = (patch.end as usize).div_ceil(Self::BLOCK);
-            for index in start..end {
-                let at = index * Self::BLOCK;
-                self.0[index] = Self::prefix(
-                    &entries[at..(at + Self::BLOCK).min(entries.len())],
-                    page_size,
-                );
+            // The page immediately after a patch also looks at its predecessor.
+            let end = (patch.end as usize / Self::BLOCK + 1).min(self.starts.len());
+            for block in start..end {
+                self.refresh(entries, page_size, block);
             }
             next = end;
         }
     }
 
-    #[inline]
-    fn advance(&self, page: usize) -> usize {
-        if page.is_multiple_of(Self::BLOCK) {
-            usize::from(self.0[page / Self::BLOCK])
-        } else {
-            1
-        }
+    fn set_bits(mut mask: u64, base: usize) -> impl Iterator<Item = usize> {
+        std::iter::from_fn(move || {
+            if mask == 0 {
+                return None;
+            }
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            Some(base + bit)
+        })
+    }
+
+    fn runs(&self, length: usize) -> impl Iterator<Item = Range<usize>> {
+        let mut starts = self
+            .nonempty
+            .iter()
+            .enumerate()
+            .flat_map(|(index, &mask)| Self::set_bits(mask, index * Self::BLOCK))
+            .flat_map(|index| Self::set_bits(self.starts[index], index * Self::BLOCK));
+        let mut first = starts.next();
+        std::iter::from_fn(move || {
+            let start = first?;
+            first = starts.next();
+            Some(start..first.unwrap_or(length))
+        })
     }
 }
 
@@ -191,6 +229,22 @@ pub(super) fn project_table_with_hints(
     page_size: u64,
     entries: &[u64],
     hints: &PageRunHints,
+    imported: Vec<ImportedSpan>,
+) -> Option<Vec<SharedPages>> {
+    project_runs(
+        first_gpu,
+        page_size,
+        entries,
+        hints.runs(entries.len()),
+        imported,
+    )
+}
+
+fn project_runs(
+    first_gpu: u64,
+    page_size: u64,
+    entries: &[u64],
+    runs: impl Iterator<Item = Range<usize>>,
     mut imported: Vec<ImportedSpan>,
 ) -> Option<Vec<SharedPages>> {
     imported.sort_unstable_by_key(|span| span.device.start);
@@ -204,20 +258,13 @@ pub(super) fn project_table_with_hints(
         .collect();
     let mut mapped: Vec<SharedPages> = Vec::new();
     let mut max_gpu_end = 0;
-    let mut page = 0;
-    while let Some(&address) = entries.get(page) {
-        let first = page;
-        let mut end = address;
-        while entries.get(page) == Some(&end) {
-            let count = hints.advance(page);
-            page += count;
-            if address != 0 {
-                end = end.checked_add((count as u64).checked_mul(page_size)?)?;
-            }
-        }
+    for run in runs {
+        let first = run.start;
+        let address = entries[first];
         if address == 0 {
             continue;
         }
+        let end = address.checked_add((run.len() as u64).checked_mul(page_size)?)?;
         let gpu = first_gpu.checked_add((first as u64).checked_mul(page_size)?)?;
         let since = maximum_ends.partition_point(|&end| end <= address);
         let until = imported.partition_point(|span| span.device.start < end);
@@ -318,6 +365,46 @@ pub(super) fn project_writes(
 mod tests {
     use super::*;
 
+    fn scalar_runs(entries: &[u64], page_size: u64) -> impl Iterator<Item = Range<usize>> {
+        let mut page = 0;
+        std::iter::from_fn(move || {
+            let first = page;
+            let &address = entries.get(first)?;
+            let step = if address == 0 { 0 } else { page_size };
+            page += 1;
+            while page < entries.len() && entries[page - 1].checked_add(step) == Some(entries[page])
+            {
+                page += 1;
+            }
+            Some(first..page)
+        })
+    }
+
+    #[test]
+    fn run_bits_track_patches_across_summary_words_and_following_pages() {
+        let mut entries = vec![0; 4096 * 3 + 5];
+        let mut hints = PageRunHints::new(&entries, 4096);
+        let check = |entries: &[u64], hints: &PageRunHints| {
+            assert!(hints.runs(entries.len()).eq(scalar_runs(entries, 4096)));
+            assert_eq!(hints, &PageRunHints::new(entries, 4096));
+        };
+        for index in [63, 64, 4095, 4096, 8191, 8192, 63, 4096, 12292] {
+            entries[index] ^= ((index + 1) as u64) * 4096;
+            hints.update(
+                &entries,
+                4096,
+                std::slice::from_ref(&(index as u64..(index + 1) as u64)),
+            );
+            check(&entries, &hints);
+        }
+        for size in [8192, 8191, 8193, 4097, 4096, 4095, 4353, 1, 0, 4097, 131072] {
+            let previous = entries.len();
+            entries.resize(size, 0);
+            hints.resize(previous, &entries, 4096);
+            check(&entries, &hints);
+        }
+    }
+
     #[test]
     fn resized_page_runs_match_a_full_scan_across_partial_blocks() {
         let page = 4096;
@@ -327,7 +414,7 @@ mod tests {
             let previous = entries.len();
             entries.resize(size, 0);
             hints.resize(previous, &entries, page);
-            assert_eq!(hints.0, PageRunHints::new(&entries, page).0);
+            assert_eq!(hints, PageRunHints::new(&entries, page));
             // Alternate holes and consecutive device pages before the next resize.
             for (i, value) in entries.iter_mut().enumerate() {
                 *value = if (i / PageRunHints::BLOCK + size).is_multiple_of(3) {
@@ -357,11 +444,16 @@ mod tests {
                 offset: 0,
             },
         ];
-        let scalar = PageRunHints(vec![1; hints.0.len()]);
         let check = |entries: &[u64], hints: &PageRunHints| {
             assert_eq!(
                 project_table_with_hints(0x1500, page, entries, hints, imports.clone()),
-                project_table_with_hints(0x1500, page, entries, &scalar, imports.clone()),
+                project_runs(
+                    0x1500,
+                    page,
+                    entries,
+                    scalar_runs(entries, page),
+                    imports.clone()
+                ),
             );
         };
         check(&entries, &hints);
@@ -387,7 +479,7 @@ mod tests {
                 page,
                 &[start as u64..mid as u64, mid as u64..end as u64],
             );
-            assert_eq!(hints.0, PageRunHints::new(&entries, page).0);
+            assert_eq!(hints, PageRunHints::new(&entries, page));
             check(&entries, &hints);
         }
         entries[800] = u64::MAX;
