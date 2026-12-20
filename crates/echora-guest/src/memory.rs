@@ -90,6 +90,33 @@ struct BackingReuse {
 
 #[cfg(target_os = "linux")]
 impl BackingReuse {
+    /// Visit the free parts of a former scratch range. A live page in it
+    /// may be protected, or still back an alias. Its mapping remains in
+    /// the tree in either case. Both ends of the range may cut a mapping.
+    fn gaps(
+        mappings: &BTreeMap<u64, Mapping>,
+        start: u64,
+        end: u64,
+        mut release: impl FnMut(u64, u64),
+    ) {
+        if start >= end {
+            return;
+        }
+        let mut cursor = start;
+        if let Some((_, prior)) = mappings.range(..start).next_back() {
+            cursor = cursor.max(prior.end());
+        }
+        for (&base, mapping) in mappings.range(start..end) {
+            if cursor < base {
+                release(cursor, base);
+            }
+            cursor = mapping.end();
+        }
+        if cursor < end {
+            release(cursor, end);
+        }
+    }
+
     fn clear_if_repeated(
         &mut self,
         host: &mut HostMemory,
@@ -114,13 +141,15 @@ impl BackingReuse {
         if let Some((old_start, old_end)) = self.retained
             && (old_start, old_end) != range
         {
-            // The old storage may have been partially remapped, split,
-            // aliased or protected. Never discard a live page. Mappings
-            // are non-overlapping, and include both sides of every alias.
-            if overlaps_mapping(mappings, old_start, old_end) {
-                return false;
-            }
-            host.release(old_start, old_end);
+            // A single small allocation inside the old range used to
+            // prevent reuse anywhere else until that allocation went away.
+            // Leave both live mappings and the new scratch range intact.
+            Self::gaps(mappings, old_start, old_end.min(start), |lo, hi| {
+                host.release(lo, hi)
+            });
+            Self::gaps(mappings, old_start.max(end), old_end, |lo, hi| {
+                host.release(lo, hi)
+            });
         }
         self.retained = Some(range);
         for page in (start..end).step_by(PAGE_SIZE as usize) {
@@ -1993,7 +2022,7 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn replacing_retained_pages_requires_the_entire_old_range_to_be_free() {
+    fn replacing_retained_pages_leaves_live_mappings_and_aliases_intact() {
         let mut memory = Memory::new(1 << 27);
         let length = 256 << 10;
         let a = 0x10000;
@@ -2020,7 +2049,7 @@ mod tests {
         for _ in 0..3 {
             cycle(&mut memory, b);
         }
-        assert_eq!(memory.reuse.retained, Some((a, a + length)));
+        assert_eq!(memory.reuse.retained, Some((b, b + length)));
         assert_eq!(memory.read_u32(alias).unwrap(), 1049);
         memory.unmap_stack_alias(alias, middle, PAGE_SIZE).unwrap();
         assert_eq!(memory.read_u32(middle).unwrap(), 1049);
@@ -2035,6 +2064,50 @@ mod tests {
             memory.unmap_exact(a, length).unwrap();
         }
         assert_eq!(memory.reuse.retained, Some((b, b + length)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_backing_only_releases_gaps_between_mappings() {
+        // Exhaust the placements of mapped pages, including mappings
+        // crossing either end and gaps smaller than a mapped run.
+        for mask in 0u32..256 {
+            let mut mappings = BTreeMap::new();
+            let mut page = 0;
+            while page < 8 {
+                if mask & (1 << page) == 0 {
+                    page += 1;
+                    continue;
+                }
+                let first = page;
+                while page < 8 && mask & (1 << page) != 0 {
+                    page += 1;
+                }
+                let base = first * PAGE_SIZE;
+                mappings.insert(
+                    base,
+                    Mapping {
+                        base,
+                        size: (page - first) * PAGE_SIZE,
+                        state: STATE_NORMAL,
+                        permissions: 0,
+                        attributes: ATTRIBUTE_LOCKED,
+                        label: "protected".into(),
+                    },
+                );
+            }
+            for start in 0..=8 {
+                for end in start..=8 {
+                    let mut released = Vec::new();
+                    BackingReuse::gaps(&mappings, start * PAGE_SIZE, end * PAGE_SIZE, |lo, hi| {
+                        assert!(lo < hi);
+                        released.extend(lo / PAGE_SIZE..hi / PAGE_SIZE);
+                    });
+                    let expected: Vec<_> = (start..end).filter(|i| mask & (1 << i) == 0).collect();
+                    assert_eq!(released, expected);
+                }
+            }
+        }
     }
 
     #[test]
