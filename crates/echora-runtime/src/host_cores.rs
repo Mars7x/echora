@@ -8,30 +8,30 @@
 //! workers and the threads they start run on the other cores. Forest scene,
 //! Ryzen 7 5800X3D: 19.2-19.4 frames a second without, 19.8-20.0 with.
 //!
-//! Only on Linux, with at least eight logical CPUs (a smaller host has no
-//! core to spare). ECHORA_REPLAY_CORE=0 leaves placement to the scheduler.
+//! Only on Linux, with at least eight allowed logical CPUs.
+//! ECHORA_REPLAY_CORE=0 leaves placement to the scheduler.
 // sched_setaffinity is a libc call.
 #![allow(unsafe_code)]
 
 /// The logical CPUs of the core kept for the replay thread, and every
-/// other online CPU; `None` when no core is kept.
+/// other allowed CPU; `None` when no core is kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Reserved {
     pub kept: Vec<usize>,
     pub others: Vec<usize>,
 }
 
-/// The core to keep: the one holding the highest-numbered online CPU (CPU 0
-/// takes most interrupts), given the online CPUs and each CPU's siblings.
-fn choose(online: &[usize], siblings: impl Fn(usize) -> Option<Vec<usize>>) -> Option<Reserved> {
-    if online.len() < 8 {
+/// The core to keep: the one holding the highest-numbered allowed CPU (CPU 0
+/// takes most interrupts), given the allowed CPUs and each CPU's siblings.
+fn choose(allowed: &[usize], siblings: impl Fn(usize) -> Option<Vec<usize>>) -> Option<Reserved> {
+    if allowed.len() < 8 {
         return None;
     }
-    let last = *online.iter().max()?;
+    let last = *allowed.iter().max()?;
     let mut kept = siblings(last).unwrap_or_else(|| vec![last]);
-    kept.retain(|cpu| online.contains(cpu));
+    kept.retain(|cpu| allowed.contains(cpu));
     kept.sort_unstable();
-    let others: Vec<usize> = online
+    let others: Vec<usize> = allowed
         .iter()
         .copied()
         .filter(|cpu| !kept.contains(cpu))
@@ -57,37 +57,54 @@ fn parse_list(text: &str) -> Option<Vec<usize>> {
     Some(cpus)
 }
 
-/// The core kept for the replay thread on this host.
+/// A game can inherit a narrower mask than the system's online CPUs,
+/// for example from taskset. The kernel uses the sysfs list format here.
+fn allowed_cpus(status: &str) -> Option<Vec<usize>> {
+    parse_list(
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?,
+    )
+}
+
+/// Choose once per run. Effective affinity belongs to the calling thread
+/// and can differ between runs in the same process.
 pub(crate) fn reserved() -> Option<Reserved> {
-    static RESERVED: std::sync::OnceLock<Option<Reserved>> = std::sync::OnceLock::new();
-    RESERVED
-        .get_or_init(|| {
-            if !cfg!(target_os = "linux")
-                || crate::nvn::debug_var_os("ECHORA_REPLAY_CORE").is_some_and(|value| value == "0")
-            {
-                return None;
-            }
-            let read = |path: &str| std::fs::read_to_string(path).ok();
-            let online = parse_list(&read("/sys/devices/system/cpu/online")?)?;
-            choose(&online, |cpu| {
-                parse_list(&read(&format!(
-                    "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
-                ))?)
-            })
-        })
-        .clone()
+    if !cfg!(target_os = "linux")
+        || crate::nvn::debug_var_os("ECHORA_REPLAY_CORE").is_some_and(|value| value == "0")
+    {
+        return None;
+    }
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    let allowed = allowed_cpus(&read("/proc/thread-self/status")?)?;
+    #[cfg(target_os = "linux")]
+    if allowed
+        .iter()
+        .any(|&cpu| cpu >= 8 * std::mem::size_of::<libc::cpu_set_t>())
+    {
+        return None;
+    }
+    choose(&allowed, |cpu| {
+        parse_list(&read(&format!(
+            "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+        ))?)
+    })
 }
 
 /// Restrict the calling thread to `cpus` (threads it starts inherit that).
 /// A refusal (a container's CPU limit) leaves placement as it was.
-pub(crate) fn run_on(cpus: &[usize]) {
+pub(crate) fn run_on(cpus: Option<&[usize]>) {
+    let Some(cpus) = cpus else { return };
     #[cfg(target_os = "linux")]
     // SAFETY: the set is zeroed and filled within its capacity, and the
     // call reads it for the calling thread only.
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         let capacity = 8 * std::mem::size_of::<libc::cpu_set_t>();
-        for &cpu in cpus.iter().filter(|&&cpu| cpu < capacity) {
+        for &cpu in cpus {
+            if cpu >= capacity {
+                return;
+            }
             libc::CPU_SET(cpu, &mut set);
         }
         libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
@@ -119,6 +136,33 @@ mod tests {
         assert_eq!(reserved.kept, vec![7, 15]);
         assert_eq!(reserved.others.len(), 14);
         assert!(!reserved.others.contains(&7) && !reserved.others.contains(&15));
+    }
+
+    #[test]
+    fn restrict_both_pools_to_the_inherited_mask() {
+        let status =
+            "Cpus_allowed:\t3cf3\nCpus_allowed_list:\t0-1,4-7,10-13\nMems_allowed_list:\t0\n";
+        let cpus = allowed_cpus(status).unwrap();
+        let split = choose(&cpus, |cpu| {
+            assert_eq!(cpu, 13);
+            Some(vec![5, 13])
+        })
+        .unwrap();
+        assert_eq!(split.kept, [5, 13]);
+        assert_eq!(split.others, [0, 1, 4, 6, 7, 10, 11, 12]);
+        // Excluding an SMT sibling must keep that CPU out of both pools.
+        let smaller = allowed_cpus("Cpus_allowed_list: 0-1,4,6-7,10-13").unwrap();
+        let split = choose(&smaller, |_| Some(vec![5, 13])).unwrap();
+        assert_eq!(split.kept, [13]);
+        assert_eq!(split.others, [0, 1, 4, 6, 7, 10, 11, 12]);
+    }
+
+    #[test]
+    fn respect_small_and_unavailable_cpu_sets() {
+        assert_eq!(allowed_cpus("Cpus_allowed: ffff"), None);
+        assert_eq!(allowed_cpus("Cpus_allowed_list: 0-bad"), None);
+        let limited = allowed_cpus("Cpus_allowed_list: 15-20").unwrap();
+        assert_eq!(choose(&limited, |_| panic!("no core to spare")), None);
     }
 
     #[test]
