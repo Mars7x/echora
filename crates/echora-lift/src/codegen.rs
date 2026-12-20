@@ -24,6 +24,14 @@ const WINDOW_BITS: u32 = 12;
 /// otherwise produce single functions too large to compile in bounded memory.
 pub(crate) const SPLIT_WINDOW_BITS: u32 = 10;
 
+const REGION_CRATE_BITS: u32 = 40;
+
+/// A region can be split over several crates. The low bits always give
+/// the region whose options selected this code, even for a later piece.
+pub const fn source_region(crate_id: u64) -> u64 {
+    crate_id & ((1 << REGION_CRATE_BITS) - 1)
+}
+
 #[path = "byte_runs.rs"]
 mod byte_runs;
 #[path = "regalloc.rs"]
@@ -8905,7 +8913,7 @@ pub fn emit_rust_split_to_regions<E>(
             if index == 0 {
                 region
             } else {
-                region | index << 40
+                region | index << REGION_CRATE_BITS
             }
         };
         for (&(window, start), &end) in window_starts.iter().zip(&ends) {
@@ -9108,7 +9116,7 @@ pub fn emit_rust_split_to_regions<E>(
         let extra: Vec<u64> = crate_ids
             .iter()
             .copied()
-            .filter(|id| id >> 40 != 0)
+            .filter(|id| id >> REGION_CRATE_BITS != 0)
             .collect();
         for region in regions_seen
             .iter()

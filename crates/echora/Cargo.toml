@@ -21,6 +21,7 @@ echora-lift.workspace = true
 echora-loader.workspace = true
 echora-nup.workspace = true
 echora-runtime.workspace = true
+rustc-demangle = "0.1"
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

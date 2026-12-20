@@ -11,7 +11,7 @@
 //! final links change; no region is compiled again.
 
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// The directory of a translation's order files.
@@ -53,31 +53,7 @@ pub fn write_order_files(
     profile: &Path,
     coverage: f64,
 ) -> Result<Vec<(String, usize)>> {
-    let text = std::fs::read_to_string(profile)
-        .with_context(|| format!("read the host profile {}", profile.display()))?;
-    let release = translation.join("target/release");
-    let release = release.canonicalize().unwrap_or(release);
-    let samples = profile_samples(&text, &release)?;
-    let mut symbols: HashMap<PathBuf, Symbols> = HashMap::new();
-    let mut weights: HashMap<(PathBuf, String), u64> = HashMap::new();
-    let mut total = 0;
-    for (path, offset, count) in samples {
-        let table = match symbols.entry(path.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry
-                .insert(Symbols::read(&path).with_context(|| format!("read {}", path.display()))?),
-        };
-        total += count;
-        if let Some(name) = table.at_offset(offset) {
-            *weights.entry((path, name.to_owned())).or_default() += count;
-        }
-    }
-    if total == 0 {
-        bail!(
-            "the profile has no guest-thread samples in {}",
-            release.display()
-        );
-    }
+    let Profile { total, weights } = read_profile(translation, profile)?;
     let mut ranked: Vec<_> = weights.into_iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let wanted = (total as f64 * coverage.clamp(0.0, 1.0)).ceil() as u64;
@@ -104,22 +80,126 @@ pub fn write_order_files(
     Ok(written)
 }
 
-/// The host profile's guest-thread samples in files under `release`, as
-/// (file, file offset, count).
-fn profile_samples(text: &str, release: &Path) -> Result<Vec<(PathBuf, u64, u64)>> {
+/// Counts for all guest-thread samples in the translation, including
+/// helpers and runtime code. Only samples inside a symbol have a name.
+struct Profile {
+    total: u64,
+    weights: HashMap<(PathBuf, String), u64>,
+}
+
+fn read_profile(translation: &Path, profile: &Path) -> Result<Profile> {
+    let text = std::fs::read_to_string(profile)
+        .with_context(|| format!("read the host profile {}", profile.display()))?;
+    let release = translation.join("target/release");
+    let release = release.canonicalize().unwrap_or(release);
+    let samples = profile_samples(&text, &release)?;
+    // A bundle can contain hundreds of MiB of code. Finish each file
+    // and release its symbol table before opening the next.
+    let mut weights = HashMap::new();
+    let mut total = 0_u64;
+    for (path, group) in samples {
+        let table = Symbols::read(path).with_context(|| format!("read {}", path.display()))?;
+        let mut hits = HashMap::<&str, u64>::new();
+        for (offset, count) in group {
+            total = total
+                .checked_add(count)
+                .context("host profile count overflow")?;
+            if let Some(name) = table.at_offset(offset) {
+                *hits.entry(name).or_default() += count;
+            }
+        }
+        for (name, count) in hits {
+            weights.insert((path.to_owned(), name.to_owned()), count);
+        }
+    }
+    if total == 0 {
+        bail!(
+            "the profile has no guest-thread samples in {}",
+            release.display()
+        );
+    }
+    Ok(Profile { total, weights })
+}
+
+pub fn hot_regions(translation: &Path, profile: &Path, coverage: f64) -> Result<Vec<u64>> {
+    if !(coverage > 0.0 && coverage <= 1.0) {
+        bail!("coverage must be greater than zero and at most one");
+    }
+    let profile = read_profile(translation, profile)?;
+    rank_regions(
+        profile
+            .weights
+            .into_iter()
+            .map(|((_, name), count)| (name, count)),
+        coverage,
+    )
+}
+
+fn region_of(symbol: &str) -> Option<u64> {
+    let name = format!("{:#}", rustc_demangle::try_demangle(symbol).ok()?);
+    let (crate_name, _) = name.split_once("::")?;
+    let id = u64::from_str_radix(crate_name.strip_prefix("gen_r_")?, 16).ok()?;
+    Some(echora_lift::codegen::source_region(id))
+}
+
+fn rank_regions(weights: impl Iterator<Item = (String, u64)>, coverage: f64) -> Result<Vec<u64>> {
+    let mut counts = HashMap::<u64, u64>::new();
+    for (name, count) in weights {
+        if let Some(region) = region_of(&name) {
+            *counts.entry(region).or_default() += count;
+        }
+    }
+    // Runtime functions and driver work cannot be accelerated by
+    // per-region lift options. Only generated code counts here.
+    let total: u64 = counts.values().sum();
+    if total == 0 {
+        bail!("no generated guest code in this profile. Use the matching unstripped translation");
+    }
+    let mut ranked: Vec<_> = counts.into_iter().collect();
+    ranked.sort_unstable_by_key(|&(id, count)| (std::cmp::Reverse(count), id));
+    let mut covered = 0;
+    let mut regions = Vec::new();
+    for (id, count) in ranked {
+        regions.push(id);
+        covered += count;
+        // Compare the fraction directly. For instance, 0.55 * 100
+        // rounds up past 55, which would add an unnecessary region.
+        if coverage < 1.0 && covered as f64 / total as f64 >= coverage {
+            break;
+        }
+    }
+    Ok(regions)
+}
+
+/// File offsets and counts of guest samples grouped by executable path.
+type Samples<'a> = BTreeMap<&'a Path, Vec<(u64, u64)>>;
+
+fn profile_samples<'a>(text: &'a str, release: &Path) -> Result<Samples<'a>> {
     let Some((maps, samples)) = text.split_once("\n--\n") else {
         bail!("not a host profile (no `--` line after the address map)");
     };
     // Executable file mappings under `release`: (start, end, file offset, path).
-    let mappings: Vec<(u64, u64, u64, PathBuf)> = maps
+    let mappings: Vec<(u64, u64, u64, &Path)> = maps
         .lines()
         .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let range = fields.next()?;
-            let perms = fields.next()?;
-            let offset = u64::from_str_radix(fields.next()?, 16).ok()?;
-            let path = PathBuf::from(fields.nth(2)?);
-            if !perms.contains('x') || !path.starts_with(release) {
+            let mut rest = line;
+            let mut field = || {
+                let (value, next) = rest.trim_start().split_once(char::is_whitespace)?;
+                rest = next;
+                Some(value)
+            };
+            let range = field()?;
+            let perms = field()?;
+            let offset = u64::from_str_radix(field()?, 16).ok()?;
+            field()?; // device
+            field()?; // inode
+            let path = Path::new(rest.trim_start());
+            if !perms.contains('x')
+                || !path.starts_with(release)
+                || path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            {
                 return None;
             }
             let (start, end) = range.split_once('-')?;
@@ -131,7 +211,7 @@ fn profile_samples(text: &str, release: &Path) -> Result<Vec<(PathBuf, u64, u64)
             ))
         })
         .collect();
-    let mut out = Vec::new();
+    let mut out = Samples::new();
     for line in samples.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         let [count, address, _thread, _top, guest] = fields[..] else {
@@ -146,11 +226,17 @@ fn profile_samples(text: &str, release: &Path) -> Result<Vec<(PathBuf, u64, u64)
         ) else {
             continue;
         };
+        if count == 0 {
+            continue;
+        }
         if let Some((start, _, offset, path)) = mappings
             .iter()
             .find(|(start, end, _, _)| (*start..*end).contains(&address))
         {
-            out.push((path.clone(), address - start + offset, count));
+            let position = (address - start)
+                .checked_add(*offset)
+                .context("host profile offset overflow")?;
+            out.entry(path).or_default().push((position, count));
         }
     }
     Ok(out)
@@ -306,9 +392,76 @@ mod tests {
         std::fs::write(&path, profile).unwrap();
         let written = write_order_files(&release, &path, 1.0).unwrap();
         assert_eq!(written, vec![("echora-run".to_owned(), 2)]);
+        let err = hot_regions(&release, &path, 0.8).unwrap_err();
+        assert!(err.to_string().contains("no generated guest code"));
         let order = std::fs::read_to_string(release.join("layout/echora-run.order")).unwrap();
         assert_eq!(order, "hot\nwarm\n");
         std::fs::remove_dir_all(&release).unwrap();
+    }
+
+    #[test]
+    fn guest_coverage_merges_split_crates_before_ranking() {
+        assert_eq!(region_of("_RNvC8gen_r_ab3run"), Some(0xab));
+        assert_eq!(region_of("_RNvCs123_8gen_r_ab3run"), Some(0xab));
+        assert_eq!(region_of("_RNvC4util8gen_r_ab"), None);
+        let weights = || {
+            [
+                ("_ZN8gen_r_ab3runE", 2),
+                ("_ZN17gen_r_100000000ab3runE", 4),
+                ("_ZN8gen_r_243runE", 2),
+                ("_ZN8gen_r_cd3runE", 2),
+                ("_ZN7runtime6helperE", 100),
+                ("_ZN8gen_r_gg3runE", 100),
+                ("driver", 200),
+            ]
+            .into_iter()
+            .map(|(name, n)| (name.to_owned(), n))
+        };
+        assert_eq!(rank_regions(weights(), 0.6).unwrap(), [0xab]);
+        assert_eq!(rank_regions(weights(), 0.61).unwrap(), [0xab, 0x24]);
+        assert_eq!(rank_regions(weights(), 1.0).unwrap(), [0xab, 0x24, 0xcd]);
+        assert!(rank_regions(std::iter::empty(), 0.95).is_err());
+        let two = |a, b| {
+            [
+                ("_ZN8gen_r_ab3runE".to_owned(), a),
+                ("_ZN8gen_r_243runE".to_owned(), b),
+            ]
+            .into_iter()
+        };
+        assert_eq!(rank_regions(two(55, 45), 0.55).unwrap(), [0xab]);
+        assert_eq!(
+            rank_regions(two(u64::MAX - 1, 1), 1.0).unwrap(),
+            [0xab, 0x24]
+        );
+    }
+
+    #[test]
+    fn hot_region_input_requires_a_valid_fraction() {
+        for coverage in [0.0, -1.0, f64::NAN, 1.01] {
+            let err = hot_regions(Path::new(""), Path::new(""), coverage).unwrap_err();
+            assert!(err.to_string().contains("coverage"));
+        }
+    }
+
+    #[test]
+    fn paths_may_contain_spaces_but_stay_in_the_build_directory() {
+        let text = "1000-2000 r-xp 00001000 00:00 0      /a b/target/release/test app\n\
+        2000-3000 r-xp 00000000 00:00 0 /a b/target/release/../escape\n--\n\
+        22 0x1100 1 0 4\n1 0x2100 0 0 4\n99 0x1150 0 0 0\n0 0x1101 1 0 4\n";
+        assert_eq!(
+            profile_samples(text, Path::new("/a b/target/release")).unwrap(),
+            BTreeMap::from([(
+                Path::new("/a b/target/release/test app"),
+                vec![(0x1100, 22)]
+            )])
+        );
+    }
+
+    #[test]
+    fn invalid_sample_offsets_are_rejected() {
+        let profile = "1000-2000 r-xp ffffffffffffffff 00:00 0 /r/test\n--\n1 0x1001 1 0 9\n";
+        let err = profile_samples(profile, Path::new("/r")).unwrap_err();
+        assert!(err.to_string().contains("offset overflow"));
     }
 
     #[test]

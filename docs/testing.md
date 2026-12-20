@@ -17,7 +17,7 @@
 | `echora-gpu` | Vulkan on the host's driver: a triangle draw, a compute dispatch into a storage buffer, whole and partial clears read back; the shader library's ABI layout and short-program rejection; loop guards on SPIR-V; rational resolution scales and aspect-preserving presentation. |
 | `echora-runtime` menu | Navigation and controller repeat, release of game input, help text bounds, blurred backgrounds, applying or discarding edits and preserving hidden or newer settings. |
 | `echora-launcher` | Installation, selection, supported builds, preparation progress, desktop controls, starting a prepared game without a display server, environment overrides and report policy. The ignored installation test uses `ECHORA_TEST_NUP`. See [setup checks](design.md#maintenance). |
-| `echora` | Preparation progress, matching the runner to its build stamp, job counts, selecting only host packages for tuning and limiting profile collection to the active directory. |
+| `echora` | Preparation progress, matching the runner to its build stamp, job counts, counting samples by source region, selecting only host packages for tuning and limiting profile collection to the active directory. |
 | `echora-shader` | Instruction decoding from known fields; translations run in the simulator against models written apart from the translator (texture, half-float and branch forms, matrix multiplies on each path). |
 | `echora-shader-abi` | The push-constant block's field offsets, the descriptor layout and vertex formats. |
 | `echora-av1` | Header elements on hand-written bitstreams, and every picture checked against rav1d ([AV1 decoding](av1-decode.md#tests)). |

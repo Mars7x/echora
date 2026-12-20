@@ -155,6 +155,17 @@ enum Command {
         #[arg(long, default_value_t = 1_000_000_000)]
         budget: u64,
     },
+    /// List the most active guest regions in a host profile. The output
+    /// can be saved as a file for ECHORA_LIFT_OPTIONS_REGIONS.
+    HotRegions {
+        /// Directory of the translation that produced the profile.
+        translation: PathBuf,
+        /// ECHORA_HOST_PROFILE from a run of this build on Linux.
+        profile: PathBuf,
+        /// Fraction of samples in generated guest code to include.
+        #[arg(long, default_value_t = 0.95)]
+        coverage: f64,
+    },
     /// Write a translation's code layout from a run's host profile
     /// (ECHORA_HOST_PROFILE): per library, the functions its guest threads
     /// ran, hottest first, to <translation>/layout/<file>.order. The next
@@ -420,6 +431,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 mode,
                 jobs.unwrap_or_else(prepare::default_jobs),
             )?;
+        }
+        Command::HotRegions {
+            translation,
+            profile,
+            coverage,
+        } => {
+            for region in layout::hot_regions(&translation, &profile, coverage)? {
+                println!("{region:x}");
+            }
         }
         Command::Layout {
             translation,
