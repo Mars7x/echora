@@ -85,6 +85,7 @@ read.
 | Variable | Effect |
 |---|---|
 | `ECHORA_WINDOW=1`, `ECHORA_AUDIO=1` | Show the game in a window, and play its sound. |
+| `ECHORA_RUN_REPORT=always` or `=on-error` | A normal launcher session writes a JSON report only if the guest stops with an error. The CLI, timed runs and captures keep their usual reports. Set `always` to keep successful play sessions too. Existing reports are left in place. |
 | `ECHORA_STOP_PRESENT=N` | End the run, with its report, at presented frame N. |
 | `ECHORA_WALL_SECONDS=N` | End an idle run after N host seconds, so the report shows what every thread waits on. |
 | `ECHORA_AUTO_PRESS=N`, `ECHORA_AUTO_KEYS=A,PLUS,...` | Press the listed buttons in turn, one every N frames. The script replaces the keyboard and gamepads, so a windowed run (`ECHORA_WINDOW=1`) can follow the same route. Use `STICK_L_UP`, `STICK_L_DOWN`, `STICK_L_LEFT` or `STICK_L_RIGHT` to move and `NONE` for an idle interval. |
