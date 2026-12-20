@@ -13,8 +13,8 @@
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 
@@ -145,8 +145,44 @@ pub fn built_region(message: &str) -> bool {
             .is_some_and(|name| name.starts_with("gen_r_"))
 }
 
-/// The running cargo build's process id, 0 when none.
-static CARGO: AtomicU32 = AtomicU32::new(0);
+// Hold this lock across spawn and registration so a launcher's EOF
+// always finds the child, including during the transition between phases.
+static ACTIVE: Mutex<Option<u32>> = Mutex::new(None);
+
+fn start(command: &mut Command) -> std::io::Result<Child> {
+    let mut active = ACTIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let child = command.stdin(Stdio::null()).spawn()?;
+    *active = Some(child.id());
+    Ok(child)
+}
+
+fn wait(child: &mut Child) -> std::io::Result<ExitStatus> {
+    let result = child.wait();
+    *ACTIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    result
+}
+
+/// A separate process releases the entire discovery graph and the
+/// allocator's retained pages before we choose a job count and start
+/// rustc. Pass progress and errors directly through the current pipes.
+pub fn lift(input: &Path, cache: &Path, translation: &Path) -> Result<bool> {
+    let mut child = start(
+        Command::new(std::env::current_exe()?)
+            .arg("lift")
+            .arg("--cache")
+            .arg(std::path::absolute(cache)?)
+            .arg("--prepare-at")
+            .arg(std::path::absolute(translation)?)
+            .arg("--")
+            .arg(input),
+    )
+    .context("start the translation")?;
+    Ok(wait(&mut child)?.success())
+}
 
 /// Ends the preparation once standard input closes: the launcher keeps it
 /// open, so a launcher that quits or is killed stops the build with it
@@ -154,8 +190,10 @@ static CARGO: AtomicU32 = AtomicU32::new(0);
 pub fn stop_with_stdin() {
     std::thread::spawn(|| {
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
-        let pid = CARGO.load(Ordering::SeqCst);
-        if pid != 0 {
+        let active = ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pid) = *active {
             let _ = if cfg!(windows) {
                 Command::new("taskkill")
                     .args(["/T", "/F", "/PID", &pid.to_string()])
@@ -173,15 +211,15 @@ pub fn build(translation: &Path, jobs: usize) -> Result<()> {
     let regions = std::fs::read_dir(translation.join("regions"))
         .context("read the translation's regions")?
         .count();
-    let mut child = Command::new(cargo())
-        .args(["build", "--release", "-p", "echora-run"])
-        .args(["-j", &jobs.to_string()])
-        .args(["--message-format", "json-render-diagnostics"])
-        .current_dir(translation)
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("start cargo (is Rust installed?)")?;
-    CARGO.store(child.id(), Ordering::SeqCst);
+    let mut child = start(
+        Command::new(cargo())
+            .args(["build", "--release", "-p", "echora-run"])
+            .args(["-j", &jobs.to_string()])
+            .args(["--message-format", "json-render-diagnostics"])
+            .current_dir(translation)
+            .stdout(Stdio::piped()),
+    )
+    .context("start cargo (is Rust installed?)")?;
     let stdout = child.stdout.take().context("cargo's output")?;
     let mut built = 0;
     println!("{PREFIX}built 0 of {regions}");
@@ -191,8 +229,7 @@ pub fn build(translation: &Path, jobs: usize) -> Result<()> {
             println!("{PREFIX}built {built} of {regions}");
         }
     }
-    let status = child.wait()?;
-    CARGO.store(0, Ordering::SeqCst);
+    let status = wait(&mut child)?;
     if !status.success() {
         bail!("building the translation failed ({status})");
     }

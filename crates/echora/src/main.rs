@@ -111,6 +111,9 @@ enum Command {
         /// Guest bytes per generated crate, as a power of two.
         #[arg(long, default_value_t = 16)]
         region_bits: u32,
+        /// An internal lift for prepare. Report progress and verify its destination.
+        #[arg(long, hide = true)]
+        prepare_at: Option<PathBuf>,
     },
     /// Set the game up to run: lift the game and build its translation.
     /// Does nothing when this build of Echora already prepared it.
@@ -378,8 +381,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             cache,
             limit,
             region_bits,
+            prepare_at,
         } => {
-            lift(input, cache, limit, region_bits, false)?;
+            lift(input, cache, limit, region_bits, prepare_at.as_deref())?;
         }
         Command::Prepare {
             input,
@@ -408,10 +412,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             if !ready || force {
                 prepare::step("lift");
-                let lifted = lift(input, Some(cache), 20_000_000, 16, true)?;
+                if !prepare::lift(&input, &cache, &translation)? {
+                    // The child reported the cause directly to the launcher.
+                    return Ok(ExitCode::FAILURE);
+                }
                 prepare::step("build");
-                prepare::build(&lifted, jobs.unwrap_or_else(prepare::default_jobs))?;
-                prepare::mark_ready(&lifted)?;
+                prepare::build(&translation, jobs.unwrap_or_else(prepare::default_jobs))?;
+                prepare::mark_ready(&translation)?;
             }
             println!("{}ready", prepare::PREFIX);
         }
@@ -800,8 +807,8 @@ fn lift(
     cache: Option<PathBuf>,
     limit: usize,
     region_bits: u32,
-    report_progress: bool,
-) -> Result<PathBuf> {
+    prepare_at: Option<&std::path::Path>,
+) -> Result<()> {
     use echora_lift::codegen::{EmitOptions, emit_rust_split_to_regions};
     use std::collections::BTreeSet;
 
@@ -809,6 +816,10 @@ fn lift(
         bail!("region-bits must be between 10 and 24");
     }
     let d = discover_game(input, cache, &[], limit)?;
+    let out = d.cache.join("translations").join(&d.exefs_key);
+    if prepare_at.is_some_and(|expected| expected != out) {
+        bail!("the input changed during preparation");
+    }
     let report = d.translation.report();
     println!(
         "discovered {} instructions in {} blocks ({:.1} s){}",
@@ -857,7 +868,7 @@ fn lift(
         "float runs (at least {} scalar single-precision operations): {runs}, holding {operations} operations; with S loads in them: {load_runs}, holding {load_operations}",
         echora_lift::codegen::FLOAT_RUN_MINIMUM
     );
-    let out = d.cache.join("translations").join(&d.exefs_key);
+
     let guest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../echora-guest")
         .canonicalize()
@@ -1171,7 +1182,7 @@ fn lift(
             }
             written += usize::from(write_if_changed(&dir.join("src/lib.rs"), &source)?);
             regions.push(region);
-            if report_progress {
+            if prepare_at.is_some() {
                 println!("{}lifted {} of {total}", prepare::PREFIX, regions.len());
             }
             Ok::<(), std::io::Error>(())
@@ -1427,7 +1438,7 @@ fn lift(
         emit_time.as_secs_f64()
     );
     println!("translation: {}", out.display());
-    Ok(out)
+    Ok(())
 }
 
 /// Regions per shared library: about 500 MB of code each at the current
