@@ -241,6 +241,47 @@ runs, so this is a visual check with no claim of pixel identity. An earlier
 loading transition varied by hundreds of presents between runs. The table
 uses only the later interval with a shared transition at 3,941.
 
+## Recording and replay on different threads
+
+The recording worker publishes a finished list under the same locks
+as the renderer, in buffer then registry order. A submitted list keeps
+its command array even if a new list later reuses its control address.
+Inline replay, list logs and call profiling still use the renderer's
+path. A worker reports successful publications at its next scheduler
+boundary.
+
+Some calls need the entire queue to drain. When the replay thread is
+running, the caller can park until replay finishes. Competing to execute
+the next chunk moved render state between cores and repeatedly left
+another worker waiting for the same lock. An interval of 8 ms without
+progress allows the caller to help. The replay thread signals completion
+and errors, so a normal wait can end immediately. Calls that must cross
+a machine boundary, such as presenting a frame, retain their earlier
+stopping conditions.
+
+On a saved outdoor route, two trials on the same executable varied
+whether waiting callers helped drain the queue. Both published finished
+lists on the recording worker. Over presents 4,200–4,600 throughput
+rose from 10.73 to 11.56 FPS and the 95th percentile fell from 110.8 to
+101.0 ms. In a trace of 24 presents within this interval, the replay
+thread spent 27.8 and 4.2 ms per present waiting for the graphics lock.
+It also ran more of the queue itself. The reduction in lock time
+therefore exceeds the change in frame time.
+
+A second pair included both the publication and waiting changes. Over
+presents 3,800–4,600 throughput rose from 10.92 to 12.17 FPS. The 95th
+percentile fell from 109.3 to 97.3 ms. Both recordings had 855 thumbnails
+with the largest change at 3,941, no blank frames and no identical
+consecutive frames. This checks broad visual continuity. Thread timing
+can still change the number of draws and the motion between frames.
+Neither run met a 16.67 ms frame budget during this interval.
+
+The first 3D scene of the opening gave essentially the same results
+with both waiting policies. In the same-executable comparison over
+presents 10,400–10,900, throughput was 25.70 and 25.76 FPS, and the
+95th percentile was 43.7 and 43.9 ms. This interval excludes the movie
+and the transition to the forest.
+
 ## Looking up shared memory during replay
 
 Many draws read a few bytes from one of thousands of allocations. Replay
