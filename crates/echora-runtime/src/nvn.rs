@@ -7526,17 +7526,13 @@ impl Nvn {
             core.memory
                 .read(source, &mut linear)
                 .map_err(TexelError::Trap)?;
-            for (row, line) in linear.chunks_exact(row_size as usize).enumerate() {
-                for (start, offset) in crate::nvn_format::block_linear_row_runs(
-                    info, width, height, shape, row as u32, 0,
-                ) {
-                    let (start, offset) = (start as usize, offset as usize);
-                    let length = 16.min(line.len() - start);
-                    if let Some(out) = tiled.get_mut(offset..offset + length) {
-                        out.copy_from_slice(&line[start..start + length]);
-                    }
-                }
-            }
+            crate::nvn_format::pack_block_linear_level(
+                &linear,
+                &mut tiled,
+                info,
+                [width, height],
+                shape,
+            );
             core.memory.write(base, &tiled).map_err(TexelError::Trap)?;
             *self.tiled_scratch.borrow_mut() = tiled;
             // Padding can be read as texels by an alias with another layout.

@@ -637,10 +637,289 @@ pub fn block_linear_row_runs(
     })
 }
 
+/// Untile one band of a mip slice. The source starts at the mip, the
+/// packed destination at its first requested row. As for
+/// `block_linear_row_runs`, the format's block size must divide 16.
+pub(crate) fn unpack_block_linear_slice(
+    tiled: &[u8],
+    packed: &mut [u8],
+    format: FormatInfo,
+    extent: [u32; 2],
+    shape: BlockShape,
+    first_row: u32,
+    z: u32,
+) {
+    copy_block_linear::<false>(tiled, packed, format, extent, shape, first_row, z);
+}
+
+/// Write packed rows to a tiled 2D image. Keep its padding, which can
+/// be visible through another texture over the same storage.
+pub(crate) fn pack_block_linear_level(
+    packed: &[u8],
+    tiled: &mut [u8],
+    format: FormatInfo,
+    extent: [u32; 2],
+    shape: BlockShape,
+) {
+    copy_block_linear::<true>(packed, tiled, format, extent, shape, 0, 0);
+}
+
+fn copy_block_linear<const PACK: bool>(
+    source: &[u8],
+    dest: &mut [u8],
+    format: FormatInfo,
+    [width, height]: [u32; 2],
+    shape: BlockShape,
+    first_row: u32,
+    z: u32,
+) {
+    let row_bytes = width.div_ceil(format.block_width) as usize * format.bytes_per_block as usize;
+    let (packed_len, tiled_len) = if PACK {
+        (source.len(), dest.len())
+    } else {
+        (dest.len(), source.len())
+    };
+    if packed_len == 0 {
+        return;
+    }
+    debug_assert!(packed_len.is_multiple_of(row_bytes));
+    let rows = packed_len / row_bytes;
+    let step = (GOB_SIZE as usize) << (shape.y + shape.z);
+    let mut row = 0;
+    while row < rows {
+        let y = first_row + row as u32;
+        let count = (8 - y as usize % 8).min(rows - row);
+        let offset = row * row_bytes;
+        let mut copied = 0;
+
+        // A GOB contains eight 64-byte rows. Neighboring GOBs along a
+        // row can be many pages apart. Read or write all eight lines
+        // before moving right to keep accesses to each GOB together.
+        if count == 8 && row_bytes >= 64 {
+            let start = block_linear_offset_in(format, width, height, shape, 0, y, z) as usize;
+            let columns = row_bytes / 64;
+            let span = (columns - 1) * step + 512;
+            if tiled_len.saturating_sub(start) >= span {
+                let band = offset..offset + 8 * row_bytes;
+                let tiles = start..start + span;
+                if PACK {
+                    pack_gobs(&source[band], &mut dest[tiles], row_bytes, step);
+                } else {
+                    unpack_gobs(&source[tiles], &mut dest[band], row_bytes, step);
+                }
+                copied = columns * 64;
+            }
+        }
+
+        // Retain the per-run checks on partial GOBs and clipped storage.
+        if copied < row_bytes {
+            for line in row..row + count {
+                let y = first_row + line as u32;
+                for (x, tiled) in
+                    block_linear_row_runs(format, width, height, shape, y, z).skip(copied / 16)
+                {
+                    let x = x as usize;
+                    let len = (row_bytes - x).min(16);
+                    let begin = line * row_bytes + x;
+                    let packed = begin..begin + len;
+                    let tiled = tiled as usize..tiled as usize + len;
+                    if PACK {
+                        if let Some(out) = dest.get_mut(tiled) {
+                            out.copy_from_slice(&source[packed]);
+                        }
+                    } else if let Some(bytes) = source.get(tiled) {
+                        dest[packed].copy_from_slice(bytes);
+                    } else {
+                        dest[packed].fill(0);
+                    }
+                }
+            }
+        }
+        row += count;
+    }
+}
+
+// The first 16-byte run of each row in a GOB. Its other three runs
+// start 64, 256 and 320 bytes later (see block_linear_offset_in).
+const GOB_LINES: [usize; 8] = [0, 16, 32, 48, 128, 144, 160, 176];
+
+fn unpack_gobs(tiled: &[u8], packed: &mut [u8], row_bytes: usize, step: usize) {
+    let mut lines = packed.chunks_exact_mut(row_bytes);
+    let mut rows: [&mut [u8]; 8] =
+        std::array::from_fn(|_| lines.next().expect("eight rows in a GOB"));
+    for (col, block) in tiled.chunks(step).enumerate() {
+        let gob = &block[..512];
+        let x = col * 64;
+        for (line, by) in rows.iter_mut().zip(GOB_LINES) {
+            let line = &mut line[x..x + 64];
+            line[..16].copy_from_slice(&gob[by..by + 16]);
+            line[16..32].copy_from_slice(&gob[by + 64..by + 80]);
+            line[32..48].copy_from_slice(&gob[by + 256..by + 272]);
+            line[48..64].copy_from_slice(&gob[by + 320..by + 336]);
+        }
+    }
+}
+
+fn pack_gobs(packed: &[u8], tiled: &mut [u8], row_bytes: usize, step: usize) {
+    let mut lines = packed.chunks_exact(row_bytes);
+    let rows: [&[u8]; 8] = std::array::from_fn(|_| lines.next().expect("eight rows in a GOB"));
+    for (col, block) in tiled.chunks_mut(step).enumerate() {
+        let gob = &mut block[..512];
+        let x = col * 64;
+        for (line, by) in rows.iter().zip(GOB_LINES) {
+            let line = &line[x..x + 64];
+            gob[by..by + 16].copy_from_slice(&line[..16]);
+            gob[by + 64..by + 80].copy_from_slice(&line[16..32]);
+            gob[by + 256..by + 272].copy_from_slice(&line[32..48]);
+            gob[by + 320..by + 336].copy_from_slice(&line[48..64]);
+        }
+    }
+}
+
 #[allow(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpacking_block_linear_bands_matches_row_runs() {
+        // Exercise mip offsets, nonzero bands and slices, a partial GOB on
+        // both axes, and layers whose height and depth differ from level 0.
+        for index in [1, 37, 46, 77, 121, 123, 134] {
+            let format = info(index).unwrap();
+            for dims @ [width, height, depth] in [
+                [127, 103, 1],
+                [128, 128, 1],
+                [131, 67, 5],
+                [1024, 33, 1],
+                [3, 17, 1],
+                [80, 320, 3],
+            ] {
+                for shape in [
+                    None,
+                    Some(BlockShape { y: 1, z: 0 }),
+                    Some(BlockShape { y: 2, z: 1 }),
+                ] {
+                    let layout = Layers { count: 2, shape };
+                    let size =
+                        block_linear_size(format, width, height, depth, layout, 3).0 as usize;
+                    let bytes: Vec<_> = (0..size)
+                        .map(|i| ((i ^ (i >> 5) ^ (i >> 13)).wrapping_mul(37)) as u8)
+                        .collect();
+                    for (level, mip) in block_linear_mips(format, dims, layout, 3).enumerate() {
+                        let [w, h, d] = dims.map(|dim| (dim >> level).max(1));
+                        let row_bytes = w.div_ceil(format.block_width) as usize
+                            * format.bytes_per_block as usize;
+                        let rows = h.div_ceil(format.block_height);
+                        let src = &bytes[size / 2 + mip.offset as usize..];
+                        for z in 0..d {
+                            for first in [0, 3, 8].into_iter().filter(|&n| n < rows) {
+                                let count = (rows - first).min(27);
+                                let mut expected = Vec::new();
+                                for row in first..first + count {
+                                    for (at, off) in
+                                        block_linear_row_runs(format, w, h, mip.shape, row, z)
+                                    {
+                                        let length = (row_bytes - at as usize).min(16);
+                                        expected.extend_from_slice(&src[off as usize..][..length]);
+                                    }
+                                }
+                                let mut actual = vec![0xa5; expected.len() + 9];
+                                unpack_block_linear_slice(
+                                    src,
+                                    &mut actual[5..5 + expected.len()],
+                                    format,
+                                    [w, h],
+                                    mip.shape,
+                                    first,
+                                    z,
+                                );
+                                assert_eq!(
+                                    &actual[5..5 + expected.len()],
+                                    expected,
+                                    "format {index}, mip {level} slice {z} row {first} {shape:?}"
+                                );
+                                assert_eq!(&actual[..5], &[0xa5; 5]);
+                                assert_eq!(&actual[5 + expected.len()..], &[0xa5; 4]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn unpacking_a_short_level_zeroes_each_missing_run() {
+        let format = info(1).unwrap();
+        let shape = BlockShape { y: 0, z: 0 };
+        let mut expected = vec![0; 8 * 131];
+        let bytes: Vec<_> = (0u32..1536).map(|i| ((i + 17) ^ (i >> 8)) as u8).collect();
+        for n in [
+            0, 1, 15, 16, 17, 63, 64, 80, 511, 512, 513, 994, 1024, 1026, 1027, 1400, 1535, 1536,
+        ] {
+            let raw = &bytes[..n];
+            for (row, line) in expected.chunks_exact_mut(131).enumerate() {
+                for (at, off) in block_linear_row_runs(format, 131, 8, shape, row as u32, 0) {
+                    let start = at as usize;
+                    let length = (131 - start).min(16);
+                    let dst = &mut line[start..start + length];
+                    if let Some(slice) = raw.get(off as usize..off as usize + length) {
+                        dst.copy_from_slice(slice);
+                    } else {
+                        dst.fill(0)
+                    }
+                }
+            }
+            let mut out = vec![0xcc; expected.len()];
+            unpack_block_linear_slice(raw, &mut out, format, [131, 8], shape, 0, 0);
+            assert_eq!(out, expected, "{n} bytes");
+        }
+    }
+
+    #[test]
+    fn packing_a_level_preserves_padding_and_clipped_runs() {
+        for (index, width, height) in [(1, 131, 23), (37, 192, 120), (121, 649, 288), (77, 4, 1)] {
+            let format = info(index).unwrap();
+            let shape = level_block_shape(format, height, 1, 1, 0);
+            let size = block_linear_size(format, width, height, 1, 1, 1).0 as usize;
+            let rows = height.div_ceil(format.block_height) as usize;
+            let row_bytes =
+                width.div_ceil(format.block_width) as usize * format.bytes_per_block as usize;
+            let pixels: Vec<_> = (0..rows * row_bytes)
+                .map(|i| (i ^ (i >> 4) ^ (i >> 10)) as u8)
+                .collect();
+            for len in [0, 7, 16, 511, size - 13, size] {
+                let mut expected = vec![0xac; len];
+                let mut actual = expected.clone();
+                for (row, line) in pixels.chunks_exact(row_bytes).enumerate() {
+                    for (at, off) in
+                        block_linear_row_runs(format, width, height, shape, row as u32, 0)
+                    {
+                        let start = at as usize;
+                        let length = 16.min(row_bytes - start);
+                        if let Some(dst) = expected.get_mut(off as usize..off as usize + length) {
+                            dst.copy_from_slice(&line[start..start + length]);
+                        }
+                    }
+                }
+                pack_block_linear_level(&pixels, &mut actual, format, [width, height], shape);
+                assert_eq!(actual, expected);
+                if len == size {
+                    let mut output = vec![0; pixels.len()];
+                    unpack_block_linear_slice(
+                        &actual,
+                        &mut output,
+                        format,
+                        [width, height],
+                        shape,
+                        0,
+                        0,
+                    );
+                    assert_eq!(output, pixels);
+                }
+            }
+        }
+    }
 
     #[test]
     fn row_runs_match_block_offsets() {

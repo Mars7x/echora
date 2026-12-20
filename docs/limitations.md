@@ -464,6 +464,34 @@ With private copies of the save and settings, the test paused with **Esc**,
 changed the volume from 100% to 95%, applied and resumed. Reopening the
 menu and cancelling a second edit preserved the applied value.
 
+### Block-linear texture copies
+
+The CPU now copies complete groups of eight 64-byte rows together. At
+band edges and in short source buffers it still checks the individual
+16-byte runs. Writes preserve the padding another view might read.
+
+On the same Ryzen 7 5800X3D, a 1920 × 1080 packing test went from 0.375 to
+0.047 ms for R8 and from 1.483 to 0.191 ms for RGBA8. Each result is the
+median of 19 trials. All 19 pairs favored the new path for both formats.
+
+Two headless runs loaded the same save and reached present 4655. The
+Radeon uploaded 645 compressed ASTC images (496,579,456 bytes) in each.
+Across all formats, cumulative upload time fell from 721 ms for 2,750
+uploads to 408 ms for 2,786 uploads. This counter includes packing and
+registration and excludes the initial read from guest memory. The frame
+ending at present 3941 took 402 and 382 ms respectively.
+
+These runs show lower upload cost. Sustained forest throughput was
+12.45 and 12.27 FPS over presents 3800–4600. Both runs captured 855
+nonblank 160 × 90 frames. Camera motion and draw counts varied. The
+unit tests separately compare packed and unpacked bytes with the
+previous row walker, including clipped bands, mip levels and 3D slices.
+
+A second pair ran the opening through present 10900. Movie throughput
+went from 73.09 to 75.39 FPS over presents 1000–9900. The first 3D
+section went from 25.68 to 25.97 FPS over presents 10400–10900. Its
+95th percentile frame interval fell from 43.73 to 42.50 ms.
+
 ### Other measurements
 
 - A 1440p saved-route profile attributed 26,734 of 81,875 Vulkan
