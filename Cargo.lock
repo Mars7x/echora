@@ -2082,6 +2082,7 @@ dependencies = [
  "echora-loader",
  "echora-nup",
  "echora-runtime",
+ "rustc-demangle",
  "serde_json",
  "tracing",
  "tracing-subscriber",

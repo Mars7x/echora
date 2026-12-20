@@ -2228,6 +2228,37 @@ with every other region holding functions, the table and transitive
 summaries and the rest without, so calls cross both ways, against the
 reference interpreter; the unlisted regions must name no function.
 
+### Select regions from a local run
+
+On Linux, `hot-regions` measures how the guest threads divide their time
+among generated code regions. Run the installed game with
+`ECHORA_HOST_PROFILE="$PWD/host.txt"` and exit normally. Use
+`ECHORA_PROFILE_FROM=N` to drop startup samples before present N. Keep
+the profile local. It includes paths and addresses from the process map.
+
+Before rebuilding, run this against the same unstripped translation
+directory that produced the profile. Rebuilding can move functions.
+`TRANSLATION` is the directory containing `target/release`, and `GAME`
+is the input used for setup. Use the same cache for all steps.
+
+```sh
+target/release/echora hot-regions "$TRANSLATION" host.txt --coverage 0.80 > regions.txt &&
+  ECHORA_LIFT_OPTIONS_REGIONS="$PWD/regions.txt" \
+  ECHORA_LIFT_OPTIONS=window-calls,direct-q-pairs \
+  target/release/echora prepare --force "$GAME"
+```
+
+The list covers at least 80% of samples resolved to generated guest
+functions in this example. The default is 95%. A region split across
+multiple Rust crates gets one entry. Runtime, driver and unresolved
+samples do not count toward the fraction. Ties go to the lower region
+ID. A new profile and list can target a different scene.
+
+The example opts into two additional optimizations on the selected
+regions. Compare frame times on the same route with sampling disabled,
+then try a different route. To restore the ordinary translation, unset
+the lift option variables and run `target/release/echora prepare --force "$GAME"`.
+
 ## Measurements behind the initial default set (2026-11)
 
 **Turn on `inline-vector,fused-flags,whole-vector-checks,fp-status-locals`
@@ -2372,3 +2403,10 @@ throughput over presents 3,800–4,600 from 10.68 to 11.91 FPS. The 95th
 percentile fell from 132.4 to 117.9 ms. This pair used experimental sharing
 of uniforms whose writers had unknown bounds. It measures the same route
 used to train the compiler. Other workloads can respond differently.
+
+A repeat using bounded uniform writes improved the same interval from
+10.71 to 12.01 FPS, with a 95th percentile of 111.2 and 99.3 ms respectively.
+On an opening scene outside the training run, presents 10,500–10,700
+improved from 25.49 to 26.79 FPS and the 95th percentile fell from 43.0
+to 42.0 ms. The movie before this scene is excluded. These results apply
+to the tested builds and scenes.
