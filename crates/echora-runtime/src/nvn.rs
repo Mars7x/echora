@@ -937,6 +937,10 @@ pub struct Nvn {
     replay_budget: Option<u32>,
     #[serde(skip)]
     replay_paused: bool,
+    /// Progress under the NVN lock lets observers distinguish contention
+    /// from an inactive replay thread.
+    #[serde(skip)]
+    pub(crate) replay_pieces: u64,
     #[serde(skip)]
     replay_waiting_on_inputs: Option<ReplayInputWait>,
     /// `program_memo` for mesh draws, by program handle in each graphics slot.
@@ -2080,7 +2084,7 @@ struct CommandBufferState<'a> {
 }
 
 /// Command buffer management calls `command_buffer_call` makes without
-/// the NVN state. EndRecording publishes the finished list under the NVN lock.
+/// the NVN state. EndRecording also needs the command-list registry.
 fn command_buffer_unlocked(rest: &str) -> bool {
     COMMAND_BUFFER_MANAGEMENT.contains(&rest) && rest != "EndRecording"
 }
@@ -2405,6 +2409,7 @@ fn lock_shared<T>(lock: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Finished lists are published before the handle is returned to the guest.
 #[derive(Clone, Debug)]
 pub struct Recorder {
+    lists: SharedCommandLists,
     bags: Bags,
     recordings: Recordings,
     command_buffers: CommandBuffers,
@@ -2586,8 +2591,27 @@ impl Recorder {
     ) -> Result<bool, Trap> {
         match call {
             RecordedCall::Command(rest) => self.record_known(name, rest, core),
-            // Hand the finished buffer to the NVN path that shares a lock with replay.
-            RecordedCall::EndRecording => Ok(false),
+            RecordedCall::EndRecording => {
+                call_watch(name, core);
+                let this = core.cpu.regs[0];
+                if this == 0 {
+                    return Err(Trap::InvalidState {
+                        message: format!("{name}: null object"),
+                    });
+                }
+                // Publication takes the same buffer and list locks in the
+                // same order as the NVN path. A replay that already looked
+                // up the handle keeps the old Arc. The present is used
+                // only by list logging, which stays on the NVN path.
+                let (handle, _) = self
+                    .command_buffer_state()
+                    .end_recording(this, &self.lists, 0)
+                    .map_err(|message| Trap::InvalidState {
+                        message: format!("{name}: {message}"),
+                    })?;
+                core.cpu.regs[0] = handle;
+                Ok(true)
+            }
             RecordedCall::Management(rest) => {
                 call_watch(name, core);
                 command_buffer_call(self.command_buffer_state(), name, rest, core)
@@ -5609,6 +5633,7 @@ impl Nvn {
 
     /// The replay thread ran a piece for `time`.
     pub fn note_replay_thread(&mut self, time: std::time::Duration) {
+        self.replay_pieces = self.replay_pieces.wrapping_add(1);
         if let Some(backend) = self.gpu.as_mut() {
             backend.stat("stat: replay thread pieces", 1);
             backend.stat("stat: replay thread us", time.as_micros() as u64);
@@ -8307,6 +8332,7 @@ impl Nvn {
 
     pub fn recorder(&self) -> Recorder {
         Recorder {
+            lists: self.lists.clone(),
             bags: self.bags.clone(),
             recordings: self.recording.clone(),
             command_buffers: self.command_buffers.clone(),
@@ -11374,7 +11400,7 @@ mod tests {
     }
 
     #[test]
-    fn guest_worker_records_commands_then_publishes_once_under_the_nvn_lock() {
+    fn guest_worker_publishes_once_and_accounts_for_the_call() {
         use crate::runtime::{Layout, Machine};
         use echora_guest::memory::{EXECUTE, PAGE_SIZE, STATE_CODE};
 
@@ -14477,6 +14503,11 @@ mod tests {
             "nvnCommandBufferCallCommands",
             "nvnCommandBufferCopyCommands",
         ] {
+            for publish in [false, true] {
+                check(nested, publish);
+            }
+        }
+        fn check(nested: &'static str, publish: bool) {
             let (direct, indirect, leaf, caller, device, pool, event) = (1, 2, 3, 4, 5, 6, 7);
             let (address, handles) = (0x1000, 0x1100);
             let mut memory = Memory::new(1 << 39);
@@ -14529,8 +14560,11 @@ mod tests {
             let end = |nvn: &mut Nvn, guest: &mut Guest, buffer| {
                 guest.cpu.regs[0] = buffer;
                 let name = "nvnCommandBufferEndRecording";
-                assert!(!recorder.record(name, guest).unwrap());
-                assert!(nvn.call(name, guest).unwrap());
+                if publish {
+                    assert!(recorder.record(name, guest).unwrap());
+                } else {
+                    assert!(nvn.call(name, guest).unwrap());
+                }
                 guest.cpu.regs[0]
             };
             let start = |guest: &mut Guest, buffer, control| {
@@ -15630,9 +15664,7 @@ mod tests {
             ("nvnSyncInitialize", &[buffer, device]),
         ];
         for &(name, args) in script {
-            let locked = !lock_free
-                || !name.starts_with("nvnCommandBuffer")
-                || name == "nvnCommandBufferEndRecording";
+            let locked = !lock_free || !name.starts_with("nvnCommandBuffer");
             let result = if locked {
                 core.cpu.regs[..args.len()].copy_from_slice(args);
                 nvn.call(name, &mut core).map(|made| {
@@ -15730,6 +15762,42 @@ mod tests {
         assert_eq!(locked_lists[0].len(), 2);
     }
 
+    #[test]
+    fn publishing_at_reused_control_memory_preserves_submitted_commands() {
+        let mut nvn = Nvn::default();
+        let (buffer, device) = (0x1000, 0x2000);
+        nvn.initialize(device, "Device", BTreeMap::new()).unwrap();
+        let mut memory = Memory::new(1 << 39);
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let recorder = nvn.recorder();
+        let end = "nvnCommandBufferEndRecording";
+        let mut record = |x: u64| {
+            let mut issue =
+                |name, args: &[u64]| made_free(&recorder, &mut core, name, args).unwrap();
+            issue("nvnCommandBufferInitialize", &[buffer, device]);
+            issue("nvnCommandBufferAddControlMemory", &[buffer, 0x4000, 256]);
+            issue("nvnCommandBufferBeginRecording", &[buffer]);
+            issue("nvnCommandBufferSetScissor", &[buffer, x, 2, 3, 4]);
+            let handle = issue(end, &[buffer]);
+            issue("nvnCommandBufferFinalize", &[buffer]);
+            handle
+        };
+        let first = record(8);
+        let submitted = nvn.lists.lock().use_command_list(first, 0).unwrap();
+        let second = record(13);
+        assert_eq!(first, second);
+        let current = nvn.lists.lock().use_command_list(second, 1).unwrap();
+        assert_eq!(submitted[0].x[1], 8);
+        assert_eq!(current[0].x[1], 13);
+        assert!(matches!(made_free(&recorder, &mut core, end, &[0]),
+            Err(Trap::InvalidState { message }) if message == format!("{end}: null object")));
+    }
+
     /// Several threads manage and record their own command buffers at once
     /// without the NVN state, publishing each list at EndRecording: each
     /// list holds its thread's commands, at the handle its control memory
@@ -15743,10 +15811,9 @@ mod tests {
         nvn.initialize(device, "Device", BTreeMap::new()).unwrap();
         nvn.initialize(pool, "MemoryPool", BTreeMap::new()).unwrap();
         let recorder = nvn.recorder();
-        let nvn = std::sync::Mutex::new(nvn);
         std::thread::scope(|scope| {
             for thread in 0..THREADS {
-                let (nvn, recorder) = (&nvn, recorder.clone());
+                let recorder = recorder.clone();
                 scope.spawn(move || {
                     let mut memory = Memory::new(1 << 39);
                     let mut cpu = Cpu::default();
@@ -15799,14 +15866,11 @@ mod tests {
                             let control_used =
                                 free(&mut core, "nvnCommandBufferGetControlMemoryUsed", &[buffer]);
                             assert_eq!(control_used, 16 * list);
-                            core.cpu.regs[0] = buffer;
-                            let end = "nvnCommandBufferEndRecording";
-                            let mut nvn = lock_shared(nvn);
-                            assert!(nvn.call(end, &mut core).unwrap());
-                            let handle = core.cpu.regs[0];
+                            let handle = free(&mut core, "nvnCommandBufferEndRecording", &[buffer]);
                             assert_eq!(handle, 0x4e56_8000_0000_0000 | (control + control_used));
-                            let commands = nvn.lists.lock().command_lists[&handle].commands.clone();
-                            drop(nvn);
+                            let commands = recorder.lists.lock().command_lists[&handle]
+                                .commands
+                                .clone();
                             assert_eq!(commands.len() as u64, count);
                             for (index, command) in commands.iter().enumerate() {
                                 assert_eq!(command.name, "nvnCommandBufferSetScissor");
@@ -15825,7 +15889,6 @@ mod tests {
                 });
             }
         });
-        let nvn = nvn.into_inner().unwrap();
         assert!(read_shared(&nvn.command_buffers).is_empty());
         assert!(read_shared(&nvn.recording).is_empty());
         assert_eq!(nvn.lists.lock().command_lists.len() as u64, THREADS * LISTS);

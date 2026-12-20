@@ -376,8 +376,7 @@ pub struct Machine {
     lock_free_yields: u64,
     /// Of those, calls made without even the NVN state's lock (see
     /// `Worker::recorded_nvn_call`): commands recorded on command buffers,
-    /// command buffer management but EndRecording, and the property-bag
-    /// and registry calls.
+    /// command buffer management, and the property-bag and registry calls.
     recorded_nvn_calls: u64,
     /// Microseconds those calls waited for the NVN state's own lock, and
     /// held it.
@@ -2913,6 +2912,7 @@ impl Machine {
                 (std::sync::RwLock::new(()), ids)
             }),
             replay_wake: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+            replay_idle: parking_lot::Condvar::new(),
             replay_failed: std::sync::Mutex::new(None),
         };
         let finished: Vec<(Core, Option<Trap>)> = std::thread::scope(|scope| {
@@ -2936,6 +2936,7 @@ impl Machine {
                         nvn_call_path: None,
                         lock_free_calls: 0,
                         recorded_calls: 0,
+                        published_lists: 0,
                         nvn_thunks: Vec::new(),
                         nvn_lock_micros: [0; 2],
                         quiet_yields_until: None,
@@ -5109,6 +5110,9 @@ struct Shared<'a> {
     /// after a piece with work left (`replay_thread`), and the error that
     /// ended its replay, which the next NVN call reports.
     replay_wake: (std::sync::Mutex<bool>, std::sync::Condvar),
+    /// A replay observer waits here without joining the set of NVN
+    /// callers asking for the state between commands.
+    replay_idle: parking_lot::Condvar,
     replay_failed: std::sync::Mutex<Option<Trap>>,
 }
 
@@ -5146,6 +5150,39 @@ impl<'a> Shared<'a> {
             *pending = true;
             wake.notify_one();
         }
+    }
+
+    fn take_replay_failure(&self) -> Option<Trap> {
+        self.replay_failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Both completion and failure are published with NVN locked. This
+    /// keeps a waiter from missing a wake between its test and the wait.
+    fn fail_replay(&self, trap: Trap) {
+        *self
+            .replay_failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(trap);
+        self.replay_idle.notify_all();
+    }
+
+    /// Drop the NVN lock without becoming a competing caller between
+    /// commands. On timeout the caller can take over if replay stalled.
+    fn observe_replay(
+        &self,
+        nvn: &mut parking_lot::MutexGuard<'_, crate::nvn::Nvn>,
+        timeout: std::time::Duration,
+    ) -> Result<bool, Trap> {
+        let progress = nvn.replay_pieces;
+        self.wake_replay();
+        let status = self.replay_idle.wait_for(nvn, timeout);
+        if let Some(trap) = self.take_replay_failure() {
+            return Err(trap);
+        }
+        Ok(!status.timed_out() || nvn.replay_pieces != progress)
     }
 
     /// The NVN state, counted among its waiters until it is held.
@@ -5293,6 +5330,8 @@ struct Worker {
     lock_free_calls: u64,
     /// Of those, calls recorded without the NVN state's lock.
     recorded_calls: u64,
+    /// Successful EndRecording calls to add to the profile at this boundary.
+    published_lists: u64,
     /// Previously published thunks and their recorder routes.
     nvn_thunks: Vec<(&'static str, Option<crate::nvn::RecordedCall<'static>>)>,
     /// Their microseconds waiting for the NVN state's lock and holding it.
@@ -5386,21 +5425,17 @@ fn replay_thread(shared: &Shared, mut core: Core) {
             nvn.note_replay_thread(started.elapsed());
             crate::timeline::span(u64::MAX, "replay", started, std::time::Instant::now());
             if let Err(trap) = result {
-                *shared
-                    .replay_failed
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(trap);
+                shared.fail_replay(trap);
+            } else if !nvn.replay_paused() {
+                shared.replay_idle.notify_all();
             }
             // Hand the next replay piece to an already queued caller.
             parking_lot::MutexGuard::unlock_fair(nvn);
             if let Some(wait) = waiting_on_inputs
                 && let Err(message) = wait_for_replay_inputs(wait, u64::MAX)
             {
-                *shared
-                    .replay_failed
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(Trap::InvalidState { message });
+                let _nvn = shared.lock_nvn();
+                shared.fail_replay(Trap::InvalidState { message });
             }
             continue;
         }
@@ -5637,6 +5672,16 @@ impl Worker {
                 machine.lock_free_nvn_calls += std::mem::take(&mut self.lock_free_calls);
                 machine.lock_free_yields += std::mem::take(&mut self.lock_free_yields);
                 machine.recorded_nvn_calls += std::mem::take(&mut self.recorded_calls);
+                if self.published_lists != 0 {
+                    let calls = &mut machine.nvn.calls;
+                    let total = match calls.get_mut("nvnCommandBufferEndRecording") {
+                        Some(total) => total,
+                        None => calls
+                            .entry("nvnCommandBufferEndRecording".into())
+                            .or_default(),
+                    };
+                    *total += std::mem::take(&mut self.published_lists);
+                }
                 let [nvn_waited, nvn_held] = std::mem::take(&mut self.nvn_lock_micros);
                 machine.nvn_lock_stats[0] += nvn_waited;
                 if nvn_waited != 0 {
@@ -5745,6 +5790,8 @@ impl Worker {
                     // replay thread.
                     if crate::nvn::Nvn::replay_thread() && nvn.replay_paused() {
                         shared.wake_replay();
+                    } else {
+                        shared.replay_idle.notify_all();
                     }
                     // A lookup added entry points: the machine's table must
                     // know their thunks are host calls.
@@ -5971,6 +6018,22 @@ impl Worker {
         let Some(&(name, Some(call))) = self.nvn_thunks.get(index) else {
             return false;
         };
+        let publishing = matches!(call, crate::nvn::RecordedCall::EndRecording);
+        // Inline replay must advance before this call. Logs use the
+        // renderer's present and call timing, and a failed replay must
+        // still reach the caller before another list is published.
+        if publishing
+            && (!crate::nvn::Nvn::replay_thread()
+                || crate::nvn::debug_var_os("ECHORA_LIST_LOG").is_some()
+                || crate::nvn::debug_var_os("ECHORA_NVN_PROFILE").is_some()
+                || shared
+                    .replay_failed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some())
+        {
+            return false;
+        }
         self.core.settle_block_trap();
         let recorded = {
             let mut guest = crate::nvn::Guest {
@@ -5987,6 +6050,7 @@ impl Worker {
                 self.core.cpu.pc = self.core.cpu.regs[30];
                 self.lock_free_calls += 1;
                 self.recorded_calls += 1;
+                self.published_lists += u64::from(publishing);
                 true
             }
             Ok(false) => false,
@@ -6008,18 +6072,13 @@ impl Worker {
     /// where a failed call's error is reported, or a call this path cannot
     /// make is made (`held_failed`).
     fn held_nvn_call(&mut self, shared: &Shared, pc: u64) -> bool {
-        if let Some(trap) = shared
-            .replay_failed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            self.held_failed = Some(Some(trap));
-            return false;
-        }
         let asked = std::time::Instant::now();
         let mut nvn = shared.lock_nvn();
         let locked = std::time::Instant::now();
+        if let Some(trap) = shared.take_replay_failure() {
+            self.held_failed = Some(Some(trap));
+            return false;
+        }
         // Time this call let the lock go (its GPU-wait pauses, a replay
         // in pieces) and waited to take it again: held time and wait time
         // count only while it held or waited for the lock.
@@ -6062,6 +6121,10 @@ impl Worker {
             && crate::nvn::Nvn::present_queued_mode()
             && name == Some("nvnQueuePresentTexture");
         let waited = (thread && settle && nvn.replay_paused()).then(std::time::Instant::now);
+        // Keep replay on its own core while ordinary callers wait for
+        // the queue to drain. Machine calls can have a shorter stopping
+        // condition, such as a particular queued present.
+        let mut observe = waited.is_some() && !machine_call;
         while crate::nvn::Nvn::replay_async()
             && nvn.replay_paused()
             && (settle || !thread)
@@ -6069,6 +6132,31 @@ impl Worker {
         {
             if shared.stop.load(std::sync::atomic::Ordering::Acquire) {
                 return false;
+            }
+            if observe {
+                let before = std::time::Instant::now();
+                // Give a delayed thread a chance to run, then help after
+                // an interval with no progress. Completion wakes us early.
+                let result = shared.observe_replay(&mut nvn, std::time::Duration::from_millis(8));
+                let after = std::time::Instant::now();
+                crate::timeline::span(
+                    self.core.current_thread_id,
+                    "replay-observer",
+                    before,
+                    after,
+                );
+                released += after.duration_since(before);
+                match result {
+                    Ok(active) => observe = active,
+                    Err(trap) => {
+                        self.held_failed = Some(Some(trap));
+                        return false;
+                    }
+                }
+                if shared.stop.load(std::sync::atomic::Ordering::Acquire) {
+                    return false;
+                }
+                continue;
             }
             let counter = self.core.physical_counter_ticks();
             let mut guest = crate::nvn::Guest {
@@ -6083,6 +6171,9 @@ impl Worker {
             }
             if !settle {
                 break;
+            }
+            if !nvn.replay_paused() {
+                shared.replay_idle.notify_all();
             }
             let waiting_on_inputs = nvn.replay_waiting_on_inputs();
             let let_go = std::time::Instant::now();
@@ -6315,6 +6406,7 @@ impl Worker {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.swap_out(&mut machine, false);
         drop(machine);
+        shared.replay_idle.notify_all();
         shared.wake_workers(u64::MAX);
         (self.core, Some(trap))
     }
@@ -6339,10 +6431,67 @@ fn rearm_lowered_dispatch_limit(core: &Core) {
 mod tests {
     use super::*;
 
+    fn replay_test_state(machine: &mut Machine, nvn: crate::nvn::Nvn) -> Shared<'_> {
+        use std::sync::{Condvar, Mutex, RwLock, atomic::AtomicBool};
+        let recorder = nvn.recorder();
+        Shared {
+            cpu_hooks: Vec::new(),
+            zstd_streams: None,
+            machine: Mutex::new(machine),
+            nvn: parking_lot::Mutex::new(nvn),
+            nvn_waiters: &crate::nvn::NVN_WAITERS,
+            recorder,
+            thunks: RwLock::default(),
+            exclusive: None,
+            world: None,
+            wake: Vec::new(),
+            stop: AtomicBool::new(false),
+            serial: None,
+            replay_wake: (Mutex::new(false), Condvar::new()),
+            replay_idle: parking_lot::Condvar::new(),
+            replay_failed: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn replay_wait_releases_nvn_and_forwards_completion_or_failure() {
+        use std::time::Duration;
+        let mut machine = Machine::new(Layout::default(), 100);
+        let shared = replay_test_state(&mut machine, crate::nvn::Nvn::default());
+        let mut nvn = shared.lock_nvn();
+        // No active replay worker. An expired wait returns control.
+        assert!(!shared.observe_replay(&mut nvn, Duration::ZERO).unwrap());
+        drop(nvn);
+        for fail in [false, true] {
+            std::thread::scope(|scope| {
+                let mut nvn = shared.lock_nvn();
+                scope.spawn(|| {
+                    let mut state = shared.lock_nvn();
+                    state.note_replay_thread(Duration::ZERO);
+                    if fail {
+                        shared.fail_replay(Trap::InvalidState {
+                            message: "test failure".into(),
+                        });
+                    } else {
+                        shared.replay_idle.notify_all();
+                    }
+                });
+                let result = shared.observe_replay(&mut nvn, Duration::from_secs(5));
+                if fail {
+                    assert!(
+                        matches!(result,Err(Trap::InvalidState{message}) if message=="test failure")
+                    );
+                    assert!(shared.take_replay_failure().is_none());
+                } else {
+                    assert!(result.unwrap());
+                }
+            });
+        }
+    }
+
     #[test]
     fn stopped_worker_leaves_a_pending_gpu_sync_wait() {
         use crate::nvn::{HostEntry, Nvn};
-        use std::sync::{Condvar, Mutex, RwLock, atomic::AtomicBool};
 
         let sync = 0x2000;
         let entry = 0x3000;
@@ -6356,23 +6505,10 @@ mod tests {
         let mut machine = Machine::new(Layout::default(), 100);
         let mut core = Core::new(machine.memory.view());
         core.cpu.regs[..2].copy_from_slice(&[sync, u64::MAX]);
-        let recorder = nvn.recorder();
-        let shared = Shared {
-            cpu_hooks: Vec::new(),
-            zstd_streams: None,
-            machine: Mutex::new(&mut machine),
-            nvn: parking_lot::Mutex::new(nvn),
-            nvn_waiters: &crate::nvn::NVN_WAITERS,
-            recorder,
-            thunks: RwLock::default(),
-            exclusive: None,
-            world: None,
-            wake: Vec::new(),
-            stop: AtomicBool::new(true),
-            serial: None,
-            replay_wake: (Mutex::new(false), Condvar::new()),
-            replay_failed: Mutex::new(None),
-        };
+        let shared = replay_test_state(&mut machine, nvn);
+        shared
+            .stop
+            .store(true, std::sync::atomic::Ordering::Release);
         let mut worker = Worker {
             core,
             synced: 0,
@@ -6382,6 +6518,7 @@ mod tests {
             nvn_call_path: None,
             lock_free_calls: 0,
             recorded_calls: 0,
+            published_lists: 0,
             nvn_thunks: Vec::new(),
             nvn_lock_micros: [0; 2],
             quiet_yields_until: None,
