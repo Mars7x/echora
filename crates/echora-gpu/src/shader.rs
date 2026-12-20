@@ -80,15 +80,8 @@ pub fn set_denorm_flush_32(on: bool) {
 /// Lets the Rust translator use cooperative matrices for HMMA when the
 /// device multiplies 16x16x16 half matrices at subgroup scope.
 pub fn set_cooperative_matrix(shapes: &[crate::vulkan::CooperativeMatrixShape]) {
-    use ash::vk::{ComponentTypeKHR as T, ScopeKHR};
-    let has = |result: T| {
-        shapes.iter().any(|shape| {
-            (shape.m, shape.n, shape.k) == (16, 16, 16)
-                && (shape.a, shape.b) == (T::FLOAT16, T::FLOAT16)
-                && (shape.c, shape.result) == (result, result)
-                && shape.scope == ScopeKHR::SUBGROUP
-        })
-    };
+    use ash::vk::ComponentTypeKHR as T;
+    let has = |result: T| shapes.iter().any(|shape| shape.supports_hmma(result));
     // Cooperative matrices where the device has both shapes (the device
     // losses once blamed on them were a mistranslated loop exit);
     // ECHORA_HMMA=subgroup forces the shuffle path, and ECHORA_HMMA=exact

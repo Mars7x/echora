@@ -244,11 +244,13 @@ impl Gpu {
         // width where the driver allows it (RADV runs 64 by default).
         let mut subgroup_properties = vk::PhysicalDeviceSubgroupProperties::default();
         let mut size_control = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+        let mut matrix_properties = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
         let mut object_properties = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
         let mut properties12 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut properties2 = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut subgroup_properties)
             .push_next(&mut size_control)
+            .push_next(&mut matrix_properties)
             .push_next(&mut object_properties)
             .push_next(&mut properties12);
         // SAFETY: the chain is well formed and outlives the call.
@@ -438,8 +440,16 @@ impl Gpu {
         if float_atomic_add {
             enabled_extensions.push(ash::ext::shader_atomic_float::NAME.as_ptr());
         }
-        // Matrix multiply-add on the GPU's matrix units (guest HMMA).
-        let cooperative_matrix = supported_cooperative.cooperative_matrix != 0
+        // Guest HMMA uses the Vulkan memory model. Atomics or barriers
+        // in the same module can require Device scope.
+        let vulkan_device_scope =
+            s12.vulkan_memory_model != 0 && s12.vulkan_memory_model_device_scope != 0;
+        let cooperative_matrix = vulkan_device_scope
+            && s12.shader_float16 != 0
+            && matrix_properties
+                .cooperative_matrix_supported_stages
+                .contains(vk::ShaderStageFlags::COMPUTE)
+            && supported_cooperative.cooperative_matrix != 0
             && has(ash::khr::cooperative_matrix::NAME);
         if cooperative_matrix {
             enabled_extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
@@ -481,10 +491,6 @@ impl Gpu {
                 s11.uniform_and_storage_buffer16_bit_access != 0,
             )
             .shader_draw_parameters(s11.shader_draw_parameters != 0);
-        // Guest atomics use device scope. Keep the legacy memory model
-        // on devices without support for Vulkan device scope.
-        let vulkan_device_scope =
-            s12.vulkan_memory_model != 0 && s12.vulkan_memory_model_device_scope != 0;
         let sampler_mirror_clamp_to_edge = s12.sampler_mirror_clamp_to_edge != 0;
         let mut enable12 = vk::PhysicalDeviceVulkan12Features::default()
             .sampler_mirror_clamp_to_edge(sampler_mirror_clamp_to_edge)
@@ -662,7 +668,13 @@ impl Gpu {
         } else {
             Vec::new()
         };
-        crate::shader::set_cooperative_matrix(&cooperative_matrix);
+        // The per-warp scratch layout assumes exactly 32 lanes.
+        let shapes = if compute_subgroup_32 || subgroup_properties.subgroup_size == 32 {
+            &cooperative_matrix[..]
+        } else {
+            &[]
+        };
+        crate::shader::set_cooperative_matrix(shapes);
         Ok(Self {
             entry,
             instance,
@@ -936,6 +948,18 @@ pub struct CooperativeMatrixShape {
     pub scope: vk::ScopeKHR,
 }
 
+impl CooperativeMatrixShape {
+    /// One non-saturating guest matrix multiply, padded to 16 columns.
+    pub fn supports_hmma(&self, accumulator: vk::ComponentTypeKHR) -> bool {
+        use vk::ComponentTypeKHR as T;
+        (self.m, self.n, self.k) == (16, 16, 16)
+            && (self.a, self.b) == (T::FLOAT16, T::FLOAT16)
+            && (self.c, self.result) == (accumulator, accumulator)
+            && self.scope == vk::ScopeKHR::SUBGROUP
+            && !self.saturating
+    }
+}
+
 pub use echora_shader_abi::{SAMPLER_POOL_CAPACITY, TEXTURE_POOL_CAPACITY};
 
 /// The set layout of `echora_shader_abi::texture_pool`: arrays updated
@@ -1037,6 +1061,40 @@ fn radv_too_old(driver_info: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hmma_needs_the_requested_accumulator_without_saturation() {
+        use vk::ComponentTypeKHR as T;
+        let shape = CooperativeMatrixShape {
+            m: 16,
+            n: 16,
+            k: 16,
+            a: T::FLOAT16,
+            b: T::FLOAT16,
+            c: T::FLOAT32,
+            result: T::FLOAT32,
+            saturating: false,
+            scope: vk::ScopeKHR::SUBGROUP,
+        };
+        assert!(shape.supports_hmma(T::FLOAT32));
+        assert!(!shape.supports_hmma(T::FLOAT16));
+        for unsupported in [
+            CooperativeMatrixShape {
+                saturating: true,
+                ..shape
+            },
+            CooperativeMatrixShape { k: 8, ..shape },
+            CooperativeMatrixShape {
+                c: T::FLOAT16,
+                ..shape
+            },
+            CooperativeMatrixShape {
+                scope: vk::ScopeKHR::WORKGROUP,
+                ..shape
+            },
+        ] {
+            assert!(!unsupported.supports_hmma(T::FLOAT32));
+        }
+    }
 
     #[test]
     fn graphics_request_32_lanes_only_for_supported_subgroup_stages() {

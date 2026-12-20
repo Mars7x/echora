@@ -81,6 +81,11 @@ fn capability_features(capability: u32) -> &'static [(&'static str, &'static str
             "AtomicFloat32AddEXT (RED/ATOM .F32 ADD)",
         )],
         capability::COOPERATIVE_MATRIX => &[("cooperativeMatrix", "CooperativeMatrixKHR (HMMA)")],
+        capability::VULKAN_MEMORY_MODEL => &[("vulkanMemoryModel", "VulkanMemoryModel (HMMA)")],
+        capability::VULKAN_MEMORY_MODEL_DEVICE_SCOPE => &[(
+            "vulkanMemoryModelDeviceScope",
+            "VulkanMemoryModelDeviceScope (HMMA)",
+        )],
         capability::MESH_SHADING_EXT => &[("meshShader", "MeshShadingEXT")],
         capability::SHADER_LAYER => {
             &[("shaderOutputLayer", "ShaderLayer (layer outside geometry)")]

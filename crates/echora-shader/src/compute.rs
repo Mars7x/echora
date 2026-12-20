@@ -901,14 +901,14 @@ impl Emitter {
 
     fn finish(mut self) -> Translated {
         let _ = self.void;
-        // GLSL450 memory model, with physical pointers when global memory
-        // is used.
+        // The addressing model depends on global memory use regardless
+        // of the memory model selected by the emitted instructions.
         let addressing = if self.memory.physical {
             capability::ADDRESSING_PHYSICAL_STORAGE_BUFFER64
         } else {
             0
         };
-        self.module.memory_model(addressing, 1);
+        self.module.shader_memory_model(addressing);
         // Each stage's bindings start at its slot times MAX_DESCRIPTORS;
         // compute programs are alone in their pipeline.
         let slot = match self.stage {
@@ -5968,6 +5968,88 @@ mod tests {
                 ..Layout::workgroup([32, 2, 1])
             };
             valid_with(&words, &layout);
+        }
+    }
+
+    #[test]
+    fn only_emitted_cooperative_matrices_select_the_vulkan_memory_model() {
+        let hmma = word(&[
+            (0, 12, 0x23c),
+            (16, 8, 8),
+            (24, 8, 0),
+            (32, 8, 4),
+            (64, 8, 8),
+            (75, 1, 1),
+        ]);
+        let store = word(&[
+            (0, 12, 0x386),
+            (24, 8, 4),
+            (32, 8, 2),
+            (72, 1, 1),
+            (73, 3, 4),
+            (77, 4, 0xa),
+        ]);
+        for matrices in [
+            MatrixPath::Subgroup,
+            MatrixPath::Cooperative,
+            MatrixPath::Cooperative32,
+        ] {
+            let layout = Layout {
+                matrices,
+                ..Layout::workgroup([32, 1, 1])
+            };
+            for (words, physical, matrix) in [
+                (&[hmma, EXIT][..], false, true),
+                (&[hmma, store, EXIT][..], true, true),
+                (&[store, EXIT][..], true, false),
+            ] {
+                let code: Vec<_> = words.iter().copied().map(decode).collect();
+                let (program, needs) = translate_with_needs(&code, &layout).unwrap();
+                if let Some(problem) = validate(&program.spirv) {
+                    panic!("{problem}");
+                }
+                let coop = matrix && matrices != MatrixPath::Subgroup;
+                let mut models = Vec::new();
+                let mut declared = Vec::new();
+                let mut words = &program.spirv[5..];
+                while !words.is_empty() {
+                    let (insn, rest) = words.split_at((words[0] >> 16) as usize);
+                    match insn[0] as u16 {
+                        op::MEMORY_MODEL => models.push((insn[1], insn[2])),
+                        op::CAPABILITY => declared.push(insn[1]),
+                        _ => {}
+                    }
+                    words = rest;
+                }
+                let address = if physical {
+                    capability::ADDRESSING_PHYSICAL_STORAGE_BUFFER64
+                } else {
+                    0
+                };
+                assert_eq!(models, [(address, if coop { 3 } else { 1 })]);
+                let features =
+                    crate::requirements::requirements(&program, &needs, &Default::default());
+                for (cap, feature) in [
+                    (capability::COOPERATIVE_MATRIX, "cooperativeMatrix"),
+                    (capability::VULKAN_MEMORY_MODEL, "vulkanMemoryModel"),
+                    (
+                        capability::VULKAN_MEMORY_MODEL_DEVICE_SCOPE,
+                        "vulkanMemoryModelDeviceScope",
+                    ),
+                ] {
+                    assert_eq!(
+                        declared.iter().filter(|&&v| v == cap).count(),
+                        usize::from(coop)
+                    );
+                    assert_eq!(
+                        features
+                            .iter()
+                            .find(|item| item.feature == feature)
+                            .map(|item| item.first_use),
+                        coop.then_some(Some(0))
+                    );
+                }
+            }
         }
     }
 

@@ -221,6 +221,8 @@ pub mod capability {
     pub const SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
     pub const ATOMIC_FLOAT32_ADD: u32 = 6033;
     pub const COOPERATIVE_MATRIX: u32 = 6022;
+    pub const VULKAN_MEMORY_MODEL: u32 = 5345;
+    pub const VULKAN_MEMORY_MODEL_DEVICE_SCOPE: u32 = 5346;
     pub const MESH_SHADING_EXT: u32 = 5283;
     pub const SHADER_LAYER: u32 = 69;
     pub const SHADER_VIEWPORT_INDEX: u32 = 70;
@@ -474,6 +476,29 @@ impl Module {
         instruction(&mut self.imports, op::EXT_INST_IMPORT, &operands);
         self.glsl = Some(id);
         id
+    }
+
+    /// CooperativeMatrixKHR requires the Vulkan memory model. A guest
+    /// program may also issue atomics and barriers with Device scope.
+    /// Declare the features at the matrix instruction so requirement
+    /// reports can attribute them to the correct instruction.
+    pub fn cooperative_matrix(&mut self) {
+        self.capability(capability::COOPERATIVE_MATRIX);
+        self.extension("SPV_KHR_cooperative_matrix");
+        self.capability(capability::VULKAN_MEMORY_MODEL);
+        self.capability(capability::VULKAN_MEMORY_MODEL_DEVICE_SCOPE);
+    }
+
+    /// Choose the model from the emitted capabilities. Selecting a
+    /// cooperative lowering alone does not change ordinary shaders.
+    pub fn shader_memory_model(&mut self, addressing: u32) {
+        const GLSL450: u32 = 1;
+        const VULKAN: u32 = 3;
+        let vulkan = self
+            .capability_sites
+            .iter()
+            .any(|&(cap, _)| cap == capability::VULKAN_MEMORY_MODEL);
+        self.memory_model(addressing, if vulkan { VULKAN } else { GLSL450 });
     }
 
     pub fn memory_model(&mut self, addressing: u32, memory: u32) {

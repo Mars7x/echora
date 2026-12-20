@@ -52,6 +52,21 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(2);
     });
+    let ty = if wide {
+        vk::ComponentTypeKHR::FLOAT32
+    } else {
+        vk::ComponentTypeKHR::FLOAT16
+    };
+    if !gpu
+        .cooperative_matrix
+        .iter()
+        .any(|shape| shape.supports_hmma(ty))
+    {
+        eprintln!(
+            "the Vulkan device lacks the requested cooperative matrix shape or its memory model"
+        );
+        std::process::exit(2);
+    }
     if full && !gpu.compute_full_subgroups {
         eprintln!("the Vulkan device lacks computeFullSubgroups");
         std::process::exit(2);
@@ -86,9 +101,8 @@ fn shader(lanes: u32, wide: bool) -> Vec<u32> {
     let mut m = Module::new();
     m.capability(capability::SHADER);
     m.capability(capability::FLOAT16);
-    m.capability(capability::COOPERATIVE_MATRIX);
-    m.extension("SPV_KHR_cooperative_matrix");
-    m.memory_model(0, 1);
+    m.cooperative_matrix();
+    m.shader_memory_model(0);
     let void = m.void();
     let u32_type = m.u32();
     let f32_type = m.f32();

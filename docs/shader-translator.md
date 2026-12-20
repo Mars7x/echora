@@ -272,9 +272,18 @@ programs (their function inlined; a mesh program's outputs shared by the
 workgroup) and reports the mesh output counts, indices and positions or
 the emitted task groups.
 
-**Matrix multiply.** Where the device has cooperative matrices at 16x16x16
-(half and 32-bit accumulators), HMMA uses them by default; otherwise, or
-with ECHORA_HMMA=subgroup, it runs on the subgroup: each lane gathers its A
+**Matrix multiply.** The cooperative path needs 32-lane compute subgroups,
+half arithmetic and non-saturating 16×16×16 matrix products with both half
+and 32-bit accumulators. A shader using this path declares the
+[Vulkan memory model](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_vulkan_memory_model.html)
+as required by [SPV_KHR_cooperative_matrix](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_cooperative_matrix.html).
+The device must support Device scope too, since a guest program can issue
+atomics or barriers in the same shader. The addressing model still depends
+on the use of physical pointers. Programs without cooperative matrix
+instructions keep their existing memory model.
+
+When the device lacks the required features, or with
+`ECHORA_HMMA=subgroup`, each lane gathers its A
 row from its own quad and its B columns from the quads of lanes 8t and
 8t + 4. Half products are exact in 32-bit floats and are summed in k
 order with 32-bit round-to-nearest; a half result is rounded once at the
