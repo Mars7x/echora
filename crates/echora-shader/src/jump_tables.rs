@@ -155,27 +155,48 @@ fn bounded(code: &[Instruction], index: usize, target: Src) -> Option<Site> {
     if d != target || offset % 4 != 0 || address.0 >= zero.0 {
         return None;
     }
-    let Op::Shf {
-        d,
-        low: bounded,
-        shift,
-        high,
-        kind: 3,
-        right: false,
-        high_word: false,
-        ..
-    } = instruction()?
-    else {
-        return None;
+    let bounded = match instruction()? {
+        Op::Shf {
+            d,
+            low,
+            shift,
+            high,
+            kind: 3,
+            right: false,
+            high_word: false,
+            ..
+        } if d == address
+            && simple_operand(shift) == Some(Src::Imm(2))
+            && simple_operand(high) == Some(Src::Reg(zero)) =>
+        {
+            low
+        }
+        // The index into a word table can also be multiplied by four.
+        // Neither a carry input nor a nonzero addend is part of this form.
+        Op::Imad {
+            d,
+            a,
+            b,
+            c,
+            carry_in: None,
+        } if d == address && simple_operand(c) == Some(Src::Reg(zero)) => {
+            match (simple_operand(a)?, simple_operand(b)?) {
+                (Src::Reg(r), Src::Imm(4)) | (Src::Imm(4), Src::Reg(r)) => r,
+                _ => return None,
+            }
+        }
+        _ => return None,
     };
-    if d != address
-        || bounded.0 >= zero.0
-        || simple_operand(shift) != Some(Src::Imm(2))
-        || simple_operand(high) != Some(Src::Reg(zero))
-    {
+    if bounded.0 >= zero.0 {
         return None;
     }
-    let upper = match instruction()? {
+    // An independent addition may be scheduled between the clamp
+    // and the scale. Keep it inside the span checked for side entries.
+    let clamp = match instruction()? {
+        Op::Iadd3 { d, .. } if d != bounded => instruction()?,
+        op => op,
+    };
+    let upper = match clamp {
         Op::Imnmx {
             d,
             b,
