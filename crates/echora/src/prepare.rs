@@ -66,7 +66,7 @@ pub fn step(name: &str) {
 
 /// `cargo`, from `PATH` or rustup's default location (a launcher started
 /// from the desktop may not have `~/.cargo/bin` on its `PATH`).
-fn cargo() -> PathBuf {
+pub(super) fn cargo() -> PathBuf {
     if let Some(cargo) = std::env::var_os("CARGO") {
         return cargo.into();
     }

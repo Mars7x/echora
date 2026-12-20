@@ -2335,3 +2335,40 @@ Full-frame timing also includes guest scheduling and GPU replay.
 Run `cargo test -p echora-aot-tests --test byte_runs` to check both window
 and structured emission against the interpreter, including page edges,
 branch outcomes and instruction budgets.
+
+## Profile-guided host builds
+
+After preparing the game, you can optimize the runner on the same
+machine using [Rust profile-guided optimization](https://doc.rust-lang.org/rustc/profile-guided-optimization.html).
+The compiler learns which paths the host uses during play. The same
+procedure works for different games and requires no per-game profiles
+in the repository.
+
+Use the compiler and cache that prepared the game. Install the matching
+LLVM tools once with `rustup component add llvm-tools-preview`. If you
+have set `LLVM_PROFILE_FILE` for other tools, unset it before collecting
+so that LLVM writes to the translation's own profile directory.
+
+1. Close the game and run `target/release/echora tune collect GAME`.
+   Replace `GAME` with the same NUP file or directory used for setup.
+2. Start the game as usual. Visit representative scenes, then close the
+   game normally to write the counters. The instrumented build can run
+   more slowly. Exclude this session from performance comparisons.
+3. Run `target/release/echora tune apply GAME` and play again. Use
+   `target/release/echora tune reset GAME` to restore the ordinary build
+   at any point. All three commands support `--cache DIR` and `-j N`.
+
+The [Cargo compiler wrapper](https://doc.rust-lang.org/cargo/reference/environment-variables.html)
+selects only the runtime, GPU library and runner. A compile-time
+[environment dependency](https://doc.rust-lang.org/cargo/reference/build-scripts.html)
+makes Cargo rebuild those three when the profile changes. With unchanged
+sources and toolchain, the translated regions stay built. A successful
+apply or reset removes that collection's generated counters. A failed
+build leaves an existing collection available for retry. A new collection
+starts fresh. The ordinary install and launch paths do not collect data.
+
+On a Linux x86-64 test, a profile from the saved forest route changed
+throughput over presents 3,800–4,600 from 10.68 to 11.91 FPS. The 95th
+percentile fell from 132.4 to 117.9 ms. This pair used experimental sharing
+of uniforms whose writers had unknown bounds. It measures the same route
+used to train the compiler. Other workloads can respond differently.

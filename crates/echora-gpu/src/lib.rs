@@ -7,6 +7,10 @@
     clippy::all,
     clippy::unwrap_used
 )]
+// Track changes to the compiler flags set by `echora tune` in Cargo's
+// dependency information without invalidating guest translations.
+const _: Option<&str> = option_env!("ECHORA_HOST_TUNE");
+
 pub use ash;
 pub mod compute;
 pub mod condition;
