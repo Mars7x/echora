@@ -208,6 +208,39 @@ with `vk_require_astc=true` and `--nocapture`. It prints sampled values for
 each supported format. The local Mesa build printed a Vulkan conformance
 warning with emulation both on and off.
 
+## Command replay on the saved route
+
+NVN records full commands. Replay now keeps just the bound arguments in the
+slots for textures, uniform buffers and storage buffers. It decodes fixed
+raster state when a state object is bound and tracks each queue separately.
+A draw borrows scratch tables and clears the entries before reusing their
+capacity. Texture properties follow the texture object's lifetime.
+
+A single-core test replayed 400 lists of 104 commands each, with six stage
+numbers, 16 slots and a mixture of direct and deferred bindings. Each run
+omitted five warmups. The median of four runs fell from 3.75 to 1.92 ms for
+the mixed lists and from 2.47 to 0.92 ms for buffer bindings only. The final
+334 named bindings and arguments matched. This isolates state handling and
+excludes the cost of drawing.
+
+On the same hardware and route as the ASTC tests, both versions requested
+driver decoding. The first comparison recorded thumbnails. The second ran
+in reverse order without capture. The 95th percentile is the interval
+between presents, in milliseconds.
+
+| Pair | State handling | FPS from 3,800 to 4,600 | 95th percentile | FPS from 4,200 to 4,600 |
+|---|---|---:|---:|---:|
+| A | Original | 9.75 | 124.6 | 9.50 |
+| A | Revised | 10.04 | 121.9 | 9.81 |
+| B | Original | 9.70 | 126.7 | 9.41 |
+| B | Revised | 10.28 | 120.8 | 10.06 |
+
+Both streams of 855 thumbnails had their largest change at 3,941. Neither
+had blank frames or identical consecutive images. Motion varied between
+runs, so this is a visual check with no claim of pixel identity. An earlier
+loading transition varied by hundreds of presents between runs. The table
+uses only the later interval with a shared transition at 3,941.
+
 ## Mesh and task shaders
 
 Historical: this is the C++ shader recompiler Echora used before its own

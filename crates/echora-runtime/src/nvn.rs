@@ -492,15 +492,16 @@ pub(crate) fn debug_var_os(name: &'static str) -> Option<&'static std::ffi::OsSt
     })
 }
 
-/// The switches every replayed command checks (`Nvn::execute`), looked up
-/// once per switch generation: two lookups per command showed in the
-/// replay thread's profile.
-#[derive(Clone, Copy)]
+/// Cache the logging and capture switches checked by the command loop.
+/// A replay request can override them between runs of the same list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CommandSwitches {
-    /// ECHORA_NVN_PROFILE.
     profile: bool,
-    /// ECHORA_READBACK_LOG.
     readback_log: bool,
+    capture_frame: bool,
+    command_log: bool,
+    work_log: bool,
+    unpooled_log: bool,
 }
 
 fn command_switches() -> CommandSwitches {
@@ -518,6 +519,10 @@ fn command_switches() -> CommandSwitches {
         let value = CommandSwitches {
             profile: debug_var_os("ECHORA_NVN_PROFILE").is_some(),
             readback_log: debug_var_os("ECHORA_READBACK_LOG").is_some(),
+            capture_frame: debug_var_os("ECHORA_CAPTURE_FRAME").is_some(),
+            command_log: debug_var_os("ECHORA_COMMAND_LOG").is_some(),
+            work_log: debug_var_os("ECHORA_WORK_LOG").is_some(),
+            unpooled_log: debug_var_os("ECHORA_UNPOOLED_LOG").is_some(),
         };
         switches.set(Some((generation, value)));
         value
@@ -747,6 +752,10 @@ pub struct Nvn {
     /// again over a live one, a window going): the memo starts empty.
     #[serde(skip)]
     binding_epoch: u64,
+    /// Fixed creation properties. Mappings and contents have their own
+    /// invalidation rules and never enter this cache.
+    #[serde(skip)]
+    texture_properties: std::cell::RefCell<FastMap<u64, TextureProperties>>,
     /// Texture sizes depend only on each initialized texture's builder.
     #[serde(skip)]
     size_memo: std::cell::RefCell<FastMap<u64, Option<u64>>>,
@@ -1133,9 +1142,9 @@ pub struct RenderState {
     /// Root tables written by Push{Graphics,Compute}Constants: [graphics,
     /// compute] x 8 tables of 64 words (256 bytes each).
     pub roots: [Vec<[u32; 64]>; 2],
-    /// The latest submitted state command of each kind (viewports, bound
-    /// programs, state objects, pools, resources). Kept for the host
-    /// renderer; nothing consumes it until draws are implemented.
+    /// Decoded raster state follows the queue across switches and replays.
+    raster: gpu::RasterBindings,
+    /// Original bindings are also available to diagnostic command dumps.
     pub state: FastMap<&'static str, Command>,
     descriptor_epoch: Option<u64>,
     /// A queue released by a guest wait can see registrations published
@@ -1145,8 +1154,8 @@ pub struct RenderState {
     /// The texture handle bound at each (NVN stage, slot), indexed for
     /// individual bindings and for gathering all handles from a stage.
     pub bound_textures: TextureBindings,
-    bound_uniforms: StageBindings<Command>,
-    bound_storage: StageBindings<Command>,
+    bound_uniforms: StageBindings<BindingArgs>,
+    bound_storage: StageBindings<BindingArgs>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1166,8 +1175,24 @@ impl Default for StencilValues {
     }
 }
 
-/// Texture handles by stage and slot.
-pub type TextureBindings = StageBindings<u64>;
+/// Integer arguments needed to replay and dump a resource binding. A
+/// binding never reads the original command's snapshot or captured data.
+#[derive(Clone, Copy, Debug)]
+struct BindingArgs {
+    x: [u64; 6],
+}
+
+impl BindingArgs {
+    fn from_command(command: &Command) -> Self {
+        Self {
+            x: *command.x.first_chunk().unwrap(),
+        }
+    }
+}
+
+/// Per stage and slot, the handle (x3) and the two trailing arguments
+/// shown in draw dumps. Keep a single copy even for array binds.
+pub type TextureBindings = StageBindings<[u64; 3]>;
 
 /// Resource bindings indexed by stage and slot.
 #[derive(Clone, Debug)]
@@ -1222,16 +1247,20 @@ impl<T> StageBindings<T> {
 }
 
 impl TextureBindings {
+    fn handle(&self, stage: u64, slot: u64) -> Option<&u64> {
+        self.get(stage, slot).map(|args| &args[0])
+    }
+
     fn handles(&self, stage: u64) -> impl Iterator<Item = u64> + '_ {
         usize::try_from(stage)
             .ok()
             .and_then(|stage| self.stages.get(stage))
             .into_iter()
-            .flat_map(|slots| slots.iter().copied().flatten())
+            .flat_map(|slots| slots.iter().flatten().map(|args| args[0]))
             .chain(
                 self.extended
                     .range((stage, 0)..=(stage, u64::MAX))
-                    .map(|(_, &handle)| handle),
+                    .map(|(_, args)| args[0]),
             )
     }
 }
@@ -1259,7 +1288,7 @@ impl RenderState {
 
     /// Bindings read through the driver's fixed 16-entry storage table.
     /// Explicit zero bindings remain present in the table.
-    fn storage_table(&self, stage: usize) -> impl Iterator<Item = (usize, &Command)> {
+    fn storage_table(&self, stage: usize) -> impl Iterator<Item = (usize, &BindingArgs)> {
         self.bound_storage.stages[stage]
             .iter()
             .take(16)
@@ -1267,7 +1296,7 @@ impl RenderState {
             .filter_map(|(slot, binding)| Some((slot, binding.as_ref()?)))
     }
 
-    fn named_storage_bindings(&self) -> impl Iterator<Item = (&'static str, &Command)> {
+    fn named_storage_bindings(&self) -> impl Iterator<Item = (&'static str, &BindingArgs)> {
         self.bound_storage.iter().map(|((stage, slot), command)| {
             (
                 gpu::bind_key("BindStorageBuffer", Some(stage), slot),
@@ -1276,7 +1305,7 @@ impl RenderState {
         })
     }
 
-    fn named_uniform_bindings(&self) -> impl Iterator<Item = (&'static str, &Command)> {
+    fn named_uniform_bindings(&self) -> impl Iterator<Item = (&'static str, &BindingArgs)> {
         self.bound_uniforms.iter().map(|((stage, slot), command)| {
             (
                 gpu::bind_key("BindUniformBuffer", Some(stage), slot),
@@ -1285,13 +1314,28 @@ impl RenderState {
         })
     }
 
-    fn named_bindings(&self) -> impl Iterator<Item = (&'static str, &Command)> {
+    fn named_bindings(&self) -> impl Iterator<Item = (&'static str, BindingArgs)> {
         self.state
             .iter()
             .filter(|(key, _)| key.contains('/'))
-            .map(|(&key, bind)| (key, bind))
-            .chain(self.named_uniform_bindings())
-            .chain(self.named_storage_bindings())
+            .map(|(&key, bind)| (key, BindingArgs::from_command(bind)))
+            .chain(
+                self.bound_textures
+                    .iter()
+                    .map(|((stage, slot), &[handle, x4, x5])| {
+                        (
+                            gpu::bind_key("BindTexture", Some(stage), slot),
+                            BindingArgs {
+                                x: [0, stage, slot, handle, x4, x5],
+                            },
+                        )
+                    }),
+            )
+            .chain(
+                self.named_uniform_bindings()
+                    .chain(self.named_storage_bindings())
+                    .map(|(key, bind)| (key, *bind)),
+            )
     }
 }
 
@@ -2933,6 +2977,41 @@ pub struct Object {
     pub builder: BTreeMap<String, Args>,
     /// Properties set on the object afterwards (nvn<Kind>Set<Prop>).
     pub state: BTreeMap<String, Args>,
+}
+
+/// A texture's builder is immutable between initialization and
+/// finalization. Decode its frequently read scalar properties once. Retain
+/// absent sizes separately from explicit zeroes as uploads and render
+/// targets handle them differently.
+#[derive(Clone, Copy, Debug)]
+struct TextureProperties {
+    width: Option<u32>,
+    height: Option<u32>,
+    depth: u32,
+    levels: u32,
+    target: u32,
+    format: Option<u64>,
+}
+
+impl TextureProperties {
+    fn from_builder(builder: &BTreeMap<String, Args>) -> Self {
+        let value = |name: &str| builder.get(name).map(|args| args.x[0] as u32);
+        Self {
+            width: value("Width"),
+            height: value("Height"),
+            depth: value("Depth").unwrap_or(1),
+            levels: value("Levels").unwrap_or(1),
+            target: value("Target").unwrap_or(1),
+            format: builder.get("Format").map(|args| args.x[0]),
+        }
+    }
+
+    fn extent(self, texture: u64) -> Result<(u32, u32), String> {
+        match (self.width, self.height) {
+            (Some(width @ 1..=16384), Some(height @ 1..=16384)) => Ok((width, height)),
+            _ => Err(format!("texture {texture:#x} has no usable size")),
+        }
+    }
 }
 
 /// Key of the copy kept of a texture whose structure was finalized or
@@ -5564,6 +5643,13 @@ impl Nvn {
         force: bool,
     ) -> Result<bool, Trap> {
         let mut progressed = false;
+        // Replay overrides are installed between requests. A present
+        // can turn the timeline on or off inside this piece.
+        let observe = command_switches();
+        let direct = !observe.profile
+            && !observe.readback_log
+            && !observe.capture_frame
+            && !observe.command_log;
         let mut replayed_list: Option<std::sync::Arc<Vec<Command>>> = None;
         loop {
             let Some(work) = self.pending.get_mut(&queue) else {
@@ -5698,7 +5784,11 @@ impl Nvn {
                     self.select_descriptors(
                         descriptor_epoch.max(self.render.descriptors_after_wait),
                     );
-                    self.execute(command, core)?;
+                    if direct && !crate::timeline::on() {
+                        self.run_command(command, rest, core)?;
+                    } else {
+                        self.execute(command, core)?;
+                    }
                 }
                 QueueItem::Fence { sync, args } => {
                     let (sync, args) = (*sync, *args);
@@ -5781,7 +5871,8 @@ impl Nvn {
         // presents): each copy, report, counter or query command as it
         // runs, with its arguments and captured words (what the GPU hands
         // the CPU, a meter's luminance, say).
-        if command_switches().readback_log {
+        let switches = command_switches();
+        if switches.readback_log {
             let present = |name: &'static str, default: u64| {
                 debug_var(name)
                     .ok()
@@ -5808,7 +5899,8 @@ impl Nvn {
         // ECHORA_CAPTURE_FRAME=N[,M...]: present N's commands, from the
         // render state the first of them met (each listed present is held
         // for replays in turn).
-        if !self.replaying
+        if switches.capture_frame
+            && !self.replaying
             && debug_var("ECHORA_CAPTURE_FRAME").is_ok_and(|value| {
                 value
                     .split(',')
@@ -5837,7 +5929,8 @@ impl Nvn {
         // while preparing presents FROM to TO, with its first arguments.
         // ECHORA_COMMAND_LOG_ONLY=<text>[,...]: only commands whose name
         // contains one of them.
-        if let Ok(range) = debug_var("ECHORA_COMMAND_LOG")
+        if switches.command_log
+            && let Ok(range) = debug_var("ECHORA_COMMAND_LOG")
             && let Some((from, to)) = range.split_once('-')
             && let (Ok(from), Ok(to)) = (from.parse::<u64>(), to.parse::<u64>())
             && (from..=to).contains(&self.presented_frames)
@@ -5853,8 +5946,17 @@ impl Nvn {
                 &command.x[1..8]
             );
         }
+        self.run_command(
+            command,
+            without_prefix(command.name, "nvnCommandBuffer"),
+            core,
+        )
+    }
+
+    #[inline]
+    fn run_command(&mut self, command: &Command, rest: &str, core: &mut Guest) -> Result<(), Trap> {
         // A guest memory fault names the command that made it.
-        self.execute_command(command, core)
+        self.execute_known(command, rest, core)
             .map_err(|trap| match trap {
                 Trap::MemoryFault { address, access } => Trap::UnsupportedService {
                     pc: core.cpu.pc,
@@ -5917,7 +6019,74 @@ impl Nvn {
         Ok(())
     }
 
+    fn bind_texture(&mut self, stage: u64, slot: u64, args: [u64; 3]) {
+        let old = self.render.bound_textures.insert((stage, slot), args);
+        if old.is_none_or(|previous| previous[0] != args[0]) {
+            *self.stage_binds.entry(stage).or_default() += 1;
+        }
+    }
+
+    fn bind_buffer(&mut self, operation: &str, uniform: bool, bind: BindingArgs) {
+        let [_, stage, slot, address, size, _] = bind.x;
+        // ECHORA_UNPOOLED_LOG logs the first use of each unpooled address.
+        if address != 0
+            && command_switches().unpooled_log
+            && self.pool_for(address).is_none()
+            && self.unpooled_seen.insert(address)
+        {
+            let finalized: Vec<_> = self
+                .finalized_pools
+                .iter()
+                .copied()
+                .filter(|&(gpu, size, _)| (gpu..gpu + size).contains(&address))
+                .collect();
+            eprintln!(
+                "unpooled bind present {} {operation} stage {stage} slot {slot} at {address:#x} size {size:#x}: finalized pools over it (gpu, size, present) {finalized:x?}",
+                self.presented_frames
+            );
+        }
+        let slots = if uniform {
+            &mut self.render.bound_uniforms
+        } else {
+            &mut self.render.bound_storage
+        };
+        slots.insert((stage, slot), bind);
+    }
+
     fn execute_command(&mut self, command: &Command, core: &mut Guest) -> Result<(), Trap> {
+        self.execute_known(
+            command,
+            without_prefix(command.name, "nvnCommandBuffer"),
+            core,
+        )
+    }
+
+    #[inline]
+    fn execute_known(
+        &mut self,
+        command: &Command,
+        rest: &str,
+        core: &mut Guest,
+    ) -> Result<(), Trap> {
+        // Most replayed commands replace one slot. No other work is
+        // needed before the next command, so keep that path short.
+        match rest {
+            "BindTexture" => self.bind_texture(
+                command.x[1],
+                command.x[2],
+                [command.x[3], command.x[4], command.x[5]],
+            ),
+            "BindUniformBuffer" | "BindStorageBuffer" => self.bind_buffer(
+                rest,
+                rest == "BindUniformBuffer",
+                BindingArgs::from_command(command),
+            ),
+            _ => return self.execute_other(command, core),
+        }
+        Ok(())
+    }
+
+    fn execute_other(&mut self, command: &Command, core: &mut Guest) -> Result<(), Trap> {
         match command.name {
             "nvnCommandBufferSetRenderEnable" => {
                 self.render.render_enable = (command.x[1] & 0xff == 0).then_some((2, 0));
@@ -6551,10 +6720,12 @@ impl Nvn {
                 // each work command, barrier and program bind replayed at
                 // presents FROM..TO, with an indirect mesh draw's guest
                 // bytes at its address.
-                if let Some(range) = debug_var("ECHORA_WORK_LOG").ok().and_then(|value| {
-                    let (from, to) = value.split_once('-')?;
-                    Some(from.parse::<u64>().ok()?..to.parse::<u64>().ok()?)
-                }) && range.contains(&self.presented_frames)
+                if command_switches().work_log
+                    && let Some(range) = debug_var("ECHORA_WORK_LOG").ok().and_then(|value| {
+                        let (from, to) = value.split_once('-')?;
+                        Some(from.parse::<u64>().ok()?..to.parse::<u64>().ok()?)
+                    })
+                    && range.contains(&self.presented_frames)
                     && (is_work_command(rest) || matches!(rest, "Barrier" | "BindProgram"))
                 {
                     let mut line = format!(
@@ -6594,58 +6765,27 @@ impl Nvn {
                         let slot = command.x[2] + index as u64;
                         // Built directly: a clone would copy the whole
                         // captured array per slot only to drop it.
-                        let mut bind = Command {
-                            name: match single {
-                                "BindTexture" => "nvnCommandBufferBindTexture",
-                                "BindImage" => "nvnCommandBufferBindImage",
-                                "BindUniformBuffer" => "nvnCommandBufferBindUniformBuffer",
-                                _ => "nvnCommandBufferBindStorageBuffer",
-                            },
+                        if words == 2 {
+                            let bind = BindingArgs {
+                                x: [command.x[0], command.x[1], slot, value[0], value[1], 0],
+                            };
+                            self.bind_buffer(rest, single == "BindUniformBuffer", bind);
+                            continue;
+                        }
+                        if single == "BindTexture" {
+                            self.bind_texture(command.x[1], slot, [value[0], 0, 0]);
+                            continue;
+                        }
+                        let bind = Command {
+                            name: "nvnCommandBufferBindImage",
                             x: [command.x[0], command.x[1], slot, value[0], 0, 0, 0, 0],
                             v: command.v,
                             captured: Vec::new(),
                             states: command.states.clone(),
                         };
-                        if words == 2 {
-                            bind.x[4] = value[1];
-                            // ECHORA_UNPOOLED_LOG, as for single binds.
-                            if value[0] != 0
-                                && debug_var_os("ECHORA_UNPOOLED_LOG").is_some()
-                                && self.pool_for(value[0]).is_none()
-                                && self.unpooled_seen.insert(value[0])
-                            {
-                                let finalized: Vec<(u64, u64, u64)> = self
-                                    .finalized_pools
-                                    .iter()
-                                    .copied()
-                                    .filter(|&(gpu, size, _)| (gpu..gpu + size).contains(&value[0]))
-                                    .collect();
-                                eprintln!(
-                                    "unpooled bind present {} {rest} stage {} slot {slot} at {:#x} size {:#x}: finalized pools over it (gpu, size, present) {finalized:x?}",
-                                    self.presented_frames, command.x[1], value[0], value[1]
-                                );
-                            }
-                        }
-                        if single == "BindTexture"
-                            && self
-                                .render
-                                .bound_textures
-                                .insert((command.x[1], slot), value[0])
-                                != Some(value[0])
-                        {
-                            *self.stage_binds.entry(command.x[1]).or_default() += 1;
-                        }
-                        if single == "BindUniformBuffer" {
-                            self.render
-                                .bound_uniforms
-                                .insert((command.x[1], slot), bind);
-                        } else if single == "BindStorageBuffer" {
-                            self.render.bound_storage.insert((command.x[1], slot), bind);
-                        } else {
-                            self.render
-                                .state
-                                .insert(gpu::bind_key(single, Some(command.x[1]), slot), bind);
-                        }
+                        self.render
+                            .state
+                            .insert(gpu::bind_key(single, Some(command.x[1]), slot), bind);
                     }
                     return Ok(());
                 }
@@ -6663,27 +6803,6 @@ impl Nvn {
                         backend.renderer.guest_barrier(command.x[1]).map_err(stop)?;
                     }
                     return Ok(());
-                }
-                // ECHORA_UNPOOLED_LOG (debugging, works without a GPU): a
-                // storage or uniform buffer bound at an address no pool
-                // holds, once per address, with the pools finalized over it.
-                if matches!(rest, "BindStorageBuffer" | "BindUniformBuffer")
-                    && command.x[3] != 0
-                    && debug_var_os("ECHORA_UNPOOLED_LOG").is_some()
-                    && self.pool_for(command.x[3]).is_none()
-                    && self.unpooled_seen.insert(command.x[3])
-                {
-                    let address = command.x[3];
-                    let finalized: Vec<(u64, u64, u64)> = self
-                        .finalized_pools
-                        .iter()
-                        .copied()
-                        .filter(|&(gpu, size, _)| (gpu..gpu + size).contains(&address))
-                        .collect();
-                    eprintln!(
-                        "unpooled bind present {} {rest} stage {} slot {} at {address:#x} size {:#x}: finalized pools over it (gpu, size, present) {finalized:x?}",
-                        self.presented_frames, command.x[1], command.x[2], command.x[4]
-                    );
                 }
                 if is_state_command(rest) {
                     if matches!(
@@ -6706,38 +6825,16 @@ impl Nvn {
                     // Per-slot bindings are kept per stage and slot; the
                     // others keep their latest command.
                     let key = match rest {
-                        "BindUniformBuffer" => {
-                            self.render
-                                .bound_uniforms
-                                .insert((command.x[1], command.x[2]), command.clone());
-                            return Ok(());
-                        }
-                        "BindStorageBuffer" => {
-                            self.render
-                                .bound_storage
-                                .insert((command.x[1], command.x[2]), command.clone());
-                            return Ok(());
-                        }
-                        "BindTexture"
-                        | "BindImage"
-                        | "BindSeparateTexture"
-                        | "BindSeparateSampler" => {
+                        "BindImage" | "BindSeparateTexture" | "BindSeparateSampler" => {
                             gpu::bind_key(rest, Some(command.x[1]), command.x[2])
                         }
                         "BindVertexBuffer" => gpu::bind_key(rest, None, command.x[1]),
-                        // A blend state holds one target's factors (its
-                        // BlendTarget, read at record time): each target
-                        // keeps the latest state bound for it. The decal
-                        // pass binds one per G-buffer target; keeping only
-                        // the last left target 0 overwritten, not blended.
-                        "BindBlendState" => {
-                            let target = command
-                                .states
-                                .first()
-                                .and_then(|state| state.get("BlendTarget"))
-                                .map_or(0, |value| value.x[0]);
-                            gpu::bind_key(rest, None, target)
-                        }
+                        "BindPolygonState"
+                        | "BindDepthStencilState"
+                        | "BindMultisampleState"
+                        | "BindColorState"
+                        | "BindChannelMaskState"
+                        | "BindBlendState" => self.render.raster.bind(rest, command),
                         // BindProgram(cmd, program, stage bits): a program
                         // replaces the stages its bits name (inferred).
                         "BindProgram" => {
@@ -6761,15 +6858,6 @@ impl Nvn {
                         }
                         _ => rest,
                     };
-                    if rest == "BindTexture"
-                        && self
-                            .render
-                            .bound_textures
-                            .insert((command.x[1], command.x[2]), command.x[3])
-                            != Some(command.x[3])
-                    {
-                        *self.stage_binds.entry(command.x[1]).or_default() += 1;
-                    }
                     self.render.state.insert(key, command.clone());
                     return Ok(());
                 }
@@ -7643,7 +7731,7 @@ impl Nvn {
                 }
             }
         }
-        let mut binds: Vec<(&str, &Command)> = self.render.named_bindings().collect();
+        let mut binds: Vec<_> = self.render.named_bindings().collect();
         binds.sort_unstable_by_key(|(key, _)| *key);
         for (key, bind) in binds {
             text += &format!("bind {key} x {:x?}\n", &bind.x[1..6]);
@@ -8059,18 +8147,20 @@ impl Nvn {
         Some((backing, base.checked_add(offset)?..base.checked_add(end)?))
     }
 
-    fn texture_extent(&self, texture: u64) -> Result<(u32, u32), String> {
-        let object = self.object(texture, "Texture")?;
-        let width = object.builder.get("Width").map(|value| value.x[0] as u32);
-        let height = object.builder.get("Height").map(|value| value.x[0] as u32);
-        match (width, height) {
-            (Some(width), Some(height))
-                if width > 0 && height > 0 && width <= 16384 && height <= 16384 =>
-            {
-                Ok((width, height))
-            }
-            _ => Err(format!("texture {texture:#x} has no usable size")),
+    #[inline]
+    fn texture_properties(&self, texture: u64) -> Result<TextureProperties, String> {
+        let mut map = self.texture_properties.borrow_mut();
+        if let Some(known) = map.get(&texture) {
+            return Ok(*known);
         }
+        let object = self.object(texture, "Texture")?;
+        let properties = TextureProperties::from_builder(&object.builder);
+        map.insert(texture, properties);
+        Ok(properties)
+    }
+
+    fn texture_extent(&self, texture: u64) -> Result<(u32, u32), String> {
+        self.texture_properties(texture)?.extent(texture)
     }
 
     fn bag(&self, address: u64, kind: &str) -> Result<BTreeMap<String, Args>, String> {
@@ -8225,6 +8315,7 @@ impl Nvn {
             "Texture" => {
                 self.target_shapes.1.remove(&address);
                 self.storage_memo.get_mut().remove(&address);
+                self.texture_properties.get_mut().remove(&address);
                 self.size_memo.get_mut().remove(&address);
                 self.invalidate_target_texture(address);
             }
@@ -10011,14 +10102,18 @@ mod tests {
         set_debug_overrides(Some(HashMap::from_iter([
             ("ECHORA_READBACK_LOG".to_string(), Some("1".to_string())),
             ("ECHORA_NVN_PROFILE".to_string(), None),
+            ("ECHORA_COMMAND_LOG".to_string(), Some("1-0".to_string())),
+            ("ECHORA_CAPTURE_FRAME".to_string(), Some("".to_string())),
+            ("ECHORA_WORK_LOG".to_string(), Some("0-0".to_string())),
+            ("ECHORA_UNPOOLED_LOG".to_string(), None),
         ])));
         let overridden = command_switches();
         assert!(overridden.readback_log);
         assert!(!overridden.profile);
+        assert!(overridden.command_log && overridden.capture_frame && overridden.work_log);
+        assert!(!overridden.unpooled_log);
         set_debug_overrides(None);
-        let after = command_switches();
-        assert_eq!(after.readback_log, before.readback_log);
-        assert_eq!(after.profile, before.profile);
+        assert_eq!(command_switches(), before);
     }
     #[test]
     fn guest_view_compares_unaligned_ranges_across_pages() {
@@ -10999,6 +11094,59 @@ mod tests {
             RecordedCall::classify("nvnSyncWait"),
             Some(RecordedCall::SyncWait)
         ));
+    }
+
+    #[test]
+    fn texture_properties_follow_finalization_and_address_reuse() {
+        let mut nvn = Nvn::default();
+        let mut memory = Memory::new(1 << 39);
+        let mut cpu = Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let texture = 0x2000;
+        let value = |n| Args {
+            x: [n, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(nvn.texture_properties(texture).is_err());
+        nvn.initialize(
+            texture,
+            "Texture",
+            BTreeMap::from([
+                ("Width".into(), value(32)),
+                ("Height".into(), value(16)),
+                ("Format".into(), value(123)),
+                ("Levels".into(), value(4)),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(nvn.texture_extent(texture).unwrap(), (32, 16));
+        let properties = nvn.texture_properties(texture).unwrap();
+        assert_eq!(properties.format, Some(123));
+        assert_eq!(properties.levels, 4);
+        assert_eq!(properties.depth, 1);
+        assert_eq!(properties.target, 1);
+        call(&mut nvn, &mut guest, "nvnTextureFinalize", &[texture]);
+        assert!(nvn.texture_extent(texture).is_err());
+
+        // A new builder may omit a size. Upload defaults only apply to
+        // missing properties, and a render target needs a valid extent.
+        nvn.initialize(
+            texture,
+            "Texture",
+            BTreeMap::from([("Width".into(), value(0)), ("Target".into(), value(0))]),
+        )
+        .unwrap();
+        let properties = nvn.texture_properties(texture).unwrap();
+        assert_eq!(properties.width, Some(0));
+        assert_eq!(properties.height, None);
+        assert_eq!(properties.format, None);
+        assert_eq!(properties.levels, 1);
+        assert_eq!(properties.target, 0);
+        assert!(nvn.texture_extent(texture).is_err());
     }
 
     #[test]
@@ -13439,9 +13587,9 @@ mod tests {
             .unwrap();
         }
         let bindings = &nvn.render.bound_textures;
-        assert_eq!(bindings.get(1, 2), None);
-        assert_eq!(bindings.get(1, 3), Some(&0));
-        assert_eq!(bindings.get(1, 128), Some(&4003));
+        assert_eq!(bindings.handle(1, 2), None);
+        assert_eq!(bindings.handle(1, 3), Some(&0));
+        assert_eq!(bindings.handle(1, 128), Some(&4003));
         assert_eq!(bindings.handles(1).collect::<Vec<_>>(), [0, 4002, 4003]);
         assert_eq!(bindings.handles(7).collect::<Vec<_>>(), [9001]);
         let uniforms = &nvn.render.bound_uniforms;
@@ -13456,6 +13604,52 @@ mod tests {
             .collect();
         assert!(named.contains(&"BindUniformBuffer/1/128"));
         assert!(named.contains(&"BindUniformBuffer/5/1"));
+    }
+
+    #[test]
+    fn compact_bindings_keep_dump_arguments_and_track_only_changed_handles() {
+        let mut memory = Memory::new(1 << 39);
+        let mut cpu = Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut nvn = Nvn::default();
+        for (name, handle, trailing) in [
+            ("nvnCommandBufferBindTexture", 91, 33),
+            ("BindTexture", 91, 44),
+            ("BindTexture", 0, 55),
+            ("BindUniformBuffer", 512, 66),
+            ("BindStorageBuffer", 768, 77),
+        ] {
+            nvn.execute_command(
+                &Command {
+                    name,
+                    x: [2, 9, 128, handle, 24, trailing, 0, 0],
+                    v: [0; 8],
+                    captured: Vec::new(),
+                    states: StateSnapshots::default(),
+                },
+                &mut guest,
+            )
+            .unwrap();
+        }
+        assert_eq!(nvn.stage_binds[&9], 2);
+        let mut named: Vec<_> = nvn
+            .render
+            .named_bindings()
+            .map(|(name, args)| (name, args.x[1..6].to_vec()))
+            .collect();
+        named.sort_unstable();
+        assert_eq!(
+            named,
+            [
+                ("BindStorageBuffer/9/128", vec![9, 128, 768, 24, 77]),
+                ("BindTexture/9/128", vec![9, 128, 0, 24, 55]),
+                ("BindUniformBuffer/9/128", vec![9, 128, 512, 24, 66]),
+            ]
+        );
     }
 
     #[test]
