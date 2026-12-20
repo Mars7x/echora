@@ -253,6 +253,24 @@ fn game_environment(command: &mut Command, settings: Option<&Path>, is_set: impl
             command.env(name, "1");
         }
     }
+    // A normal play session can produce a multi-megabyte JSON report.
+    // Preserve diagnostics for failed runs and explicit measurements.
+    if ![
+        "ECHORA_RUN_REPORT",
+        "ECHORA_STOP_PRESENT",
+        "ECHORA_WALL_SECONDS",
+        "ECHORA_PRESENT_INTERVALS",
+        "ECHORA_TIMELINE",
+        "ECHORA_PROFILE_FROM",
+        "ECHORA_GPU_TIME",
+        "ECHORA_CAPTURE_PRESENTS",
+        "ECHORA_CAPTURE_EVERY",
+    ]
+    .into_iter()
+    .any(is_set)
+    {
+        command.env("ECHORA_RUN_REPORT", "on-error");
+    }
 }
 
 impl Launcher {
@@ -826,10 +844,31 @@ mod tests {
             ("ECHORA_SETTINGS", "s.toml"),
             ("ECHORA_WINDOW", "1"),
             ("ECHORA_AUDIO", "1"),
+            ("ECHORA_RUN_REPORT", "on-error"),
         ] {
             assert!(
                 env.contains(&(name.into(), Some(value.into()))),
                 "{name} in {env:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn measured_runs_and_explicit_report_settings_keep_their_reports() {
+        for variable in [
+            "ECHORA_RUN_REPORT",
+            "ECHORA_STOP_PRESENT",
+            "ECHORA_PRESENT_INTERVALS",
+            "ECHORA_CAPTURE_EVERY",
+            "ECHORA_GPU_TIME",
+        ] {
+            let mut command = std::process::Command::new("echora");
+            game_environment(&mut command, None, |name| name == variable);
+            assert!(
+                !environment(&command)
+                    .iter()
+                    .any(|(name, _)| name == "ECHORA_RUN_REPORT"),
+                "{variable}"
             );
         }
     }

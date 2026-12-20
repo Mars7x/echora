@@ -429,7 +429,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 input
             };
-            println!("report: {}", report.display());
+            if std::env::var_os("ECHORA_RUN_REPORT").is_some_and(|v| v == "on-error") {
+                println!("report on error: {}", report.display());
+            } else {
+                println!("report: {}", report.display());
+            }
             let mut command = std::process::Command::new(&runner);
             // ECHORA_CAPTURE_EVERY=N: presented frames are saved as PNGs in
             // run-<stamp>-frames beside the report.
@@ -689,15 +693,18 @@ fn main() -> anyhow::Result<()> {
         Err(stop) => stop,
     };
     let elapsed = start.elapsed();
-    let report = program.run_report(&stop);
+    let success = matches!(stop, Trap::Exit { code: 0 });
+    let pc = program.machine.core.cpu.pc;
     eprintln!("stop: {stop:?}");
-    eprintln!("pc: {:#x} {}", program.machine.core.cpu.pc, report["pc_location"]);
+    eprintln!("pc: {pc:#x} {}", program.describe_address(pc).unwrap_or(serde_json::Value::Null));
     eprintln!("steps: {} in {:.2} s", program.machine.core.steps, elapsed.as_secs_f64());
-    if let Some(path) = report_path {
+    let on_error = std::env::var_os("ECHORA_RUN_REPORT").is_some_and(|v| v == "on-error");
+    if let Some(path) = report_path.filter(|_| !success || !on_error) {
+        let report = program.run_report(&stop);
         std::fs::write(&path, serde_json::to_vec_pretty(&report)?)
             .with_context(|| format!("write {}", path.display()))?;
     }
-    if !matches!(stop, Trap::Exit { code: 0 }) {
+    if !success {
         std::process::exit(2);
     }
     Ok(())

@@ -24,6 +24,7 @@ case "$1" in
         test "$4" = 18446744073709551615
         test "$ECHORA_WINDOW" = 1
         test "$ECHORA_AUDIO" = 1
+        test "$ECHORA_RUN_REPORT" = on-error
         test "$ECHORA_SETTINGS" = "$HOME/settings.toml" ;;
     *) exit 2 ;;
 esac
