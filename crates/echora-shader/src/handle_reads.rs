@@ -53,6 +53,7 @@ enum Expr {
 pub struct HandleReads {
     expressions: Vec<Expr>,
     handles: Vec<Id>,
+    constant_banks: u32,
 }
 
 impl HandleReads {
@@ -78,15 +79,31 @@ impl HandleReads {
                 break;
             }
         }
+        // Include both sides of a selection, even if a particular draw
+        // can only reach one. Compute once per shader, outside replay.
+        let mut constant_banks = 0;
+        for expression in &compiler.expressions {
+            if let Expr::Constant { bank, .. } = *expression {
+                constant_banks |= 1u32.checked_shl(u32::from(bank)).unwrap_or(0);
+            }
+        }
         Self {
             expressions: compiler.expressions,
             handles: compiler.handles,
+            constant_banks,
         }
     }
 
     /// Whether any of the shader's bindless handles could be expressed.
     pub fn is_empty(&self) -> bool {
         self.handles.is_empty()
+    }
+
+    /// Whether evaluating a handle can read from this constant bank.
+    /// Include all referenced constants in the analyzed prefix. Treat a
+    /// bank outside the mask conservatively.
+    pub fn may_read_bank(&self, bank: u32) -> bool {
+        bank >= u32::BITS || self.constant_banks & (1 << bank) != 0
     }
 
     /// Report the handles whose inputs were available for this draw.
@@ -1123,6 +1140,10 @@ mod tests {
     #[test]
     fn bindless_handle_reads_the_selected_word_of_uniform_storage() {
         let plan = HandleReads::compile(&program());
+        assert!(plan.may_read_bank(0));
+        assert!(plan.may_read_bank(3));
+        assert!(!plan.may_read_bank(4));
+        assert!(plan.may_read_bank(32));
         let mut handles = Vec::new();
         let mut loads = Vec::new();
         let mut evaluate = |material, handle| {
