@@ -369,8 +369,10 @@ synthetic fixtures and runs without the game files.
   With unrestricted in-place uniform reads, all 64 slices had the contents
   of the final slice. Restricting those reads to tracked GPU-written ranges
   restored 64 distinct slices and matched the forced-copy readback byte for
-  byte. The run reached present 10,560 with the cloned save intact. Dark
-  foliage is still visible in the captured frames.
+  byte. A second test allowed sharing when a pending shader store had
+  unknown bounds, with queued CPU writes waiting for overlapping reads.
+  It matched all 64 reference slices and reached present 10,560 with the
+  cloned save intact. Dark foliage is still visible in the captured frames.
 - In a capture near the Great Deku Tree, 18 visible foliage fragments
   matched both the depth prepass and the color stored in the render target.
   On the middle bank the material retained about 96% of the sampled leaf

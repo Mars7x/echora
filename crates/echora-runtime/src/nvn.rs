@@ -707,8 +707,12 @@ pub struct Nvn {
     /// Height of the first window's guest output texture for resolution settings.
     #[serde(skip)]
     guest_display_height: Option<u32>,
-    /// Next free host GPU virtual address for memory pools.
+    /// Next unused GPU virtual address for memory pools.
     next_gpu_address: u64,
+    /// Physical mappings available again after the last submission that
+    /// could read them. No buffers, imports or guest objects are retained.
+    #[serde(skip)]
+    retired_pool_addresses: VecDeque<(u64, PoolAllocation)>,
     /// Bumped when a memory pool is initialized or finalized: the GPU page
     /// table is rebuilt only then (and when pools are shared).
     pub(super) pool_epoch: u64,
@@ -3538,19 +3542,24 @@ impl Nvn {
                         "memory pool storage {memory:#x}+{size:#x}"
                     )));
                 }
-                let gpu = if self.next_gpu_address == 0 {
-                    GPU_ADDRESS_BASE
-                } else {
-                    self.next_gpu_address
-                };
-                let next_gpu_address = gpu
-                    .checked_add(size)
+                let flags = builder.get("Flags").copied();
+                let bits = flags.map_or(0x21, |args| args.x[0]);
+                let completed = self.gpu.as_ref().map_or(0, |gpu| gpu.renderer.completed_serial());
+                let recycled = self.reusable_pool_address(memory, size, bits, completed);
+                let gpu = recycled.map_or(self.next_gpu_address.max(GPU_ADDRESS_BASE), |(_, address)| address);
+                let end = gpu.checked_add(size)
                     .and_then(|end| end.checked_next_multiple_of(GPU_ADDRESS_ALIGNMENT))
                     .ok_or_else(|| invalid("GPU address space exhausted".into()))?;
-                let flags = builder.get("Flags").copied();
                 self.initialize(this, "MemoryPool", builder)
                     .map_err(invalid)?;
-                self.next_gpu_address = next_gpu_address;
+                if let Some((index, _)) = recycled {
+                    self.retired_pool_addresses.remove(index);
+                    if let Some(backend) = self.gpu.as_mut() {
+                        backend.stat("stat: recycled GPU pool addresses",1);
+                    }
+                } else {
+                    self.next_gpu_address = end;
+                }
                 // SHADER_CODE (0x40): program code lives here; a flush over
                 // it resolves bound programs again (`program_memo`).
                 if flags.is_some_and(|flags| flags.x[0] & 0x40 != 0) {
@@ -3580,7 +3589,7 @@ impl Nvn {
                         storage: memory,
                         size,
                         gpu: Some(gpu),
-                        flags: flags.map_or(0x21, |args| args.x[0]),
+                        flags: bits,
                     }),
                 );
                 self.pool_epoch += 1;
@@ -4709,6 +4718,21 @@ impl Nvn {
                         })
                         .collect();
                     self.gpu_forget_pool(base, others.is_empty());
+                    if let Some(&Some(pool)) = self.memory_pools.get(&this)
+                        && let Some(gpu) = pool.gpu
+                        && base != 0
+                    {
+                        let recorded = self.gpu.as_mut().map_or(0, |backend| {
+                            backend.forget_reports(&(gpu..gpu + size));
+                            backend.renderer.recorded_serial()
+                        });
+                        // Bound the history even for workloads that never repeat a mapping.
+                        const KEPT: usize = (64 << 10) / size_of::<(u64, PoolAllocation)>();
+                        if self.retired_pool_addresses.len() >= KEPT {
+                            self.retired_pool_addresses.pop_front();
+                        }
+                        self.retired_pool_addresses.push_back((recorded, pool));
+                    }
                     if base != 0 && !others.is_empty() {
                         // ECHORA_POOL_SHARE_LOG (debugging, works without a
                         // GPU): each such finalize.
@@ -6652,6 +6676,8 @@ impl Nvn {
                 let guest = self.gpu_to_guest(address, size).map_err(stop)?;
                 self.resolve_queued_buffer_read(core, address, guest, size)
                     .map_err(stop)?;
+                self.wait_for_queue_reads(guest..guest + size)
+                    .map_err(stop)?;
                 if !self
                     .gpu_read_texels(core, texture, transfer, guest)
                     .map_err(stop)?
@@ -6684,6 +6710,7 @@ impl Nvn {
                         .ok()
                         .and_then(|value| value.parse::<u64>().ok())
                 {
+                    self.wait_for_queue_reads(to..to + 16).map_err(stop)?;
                     self.resolve_storage(core, Some(to..to + 16))
                         .map_err(|message| stop(format!("{}: {message}", command.name)))?;
                     let mut report = [0u8; 16];
@@ -6712,6 +6739,7 @@ impl Nvn {
                 }
                 // Written on the CPU: earlier GPU writes to the slot land
                 // first, so this one is the newest.
+                self.wait_for_queue_reads(to..to + 16).map_err(stop)?;
                 self.resolve_storage(core, Some(to..to + 16))
                     .map_err(|message| stop(format!("{}: {message}", command.name)))?;
                 let mut report = [0u8; 16];
@@ -6748,6 +6776,7 @@ impl Nvn {
                     return Err(stop(format!("{size:#x}-byte clear")));
                 }
                 let to = self.gpu_to_guest(address, size).map_err(stop)?;
+                self.wait_for_queue_reads(to..to + size).map_err(stop)?;
                 // Written a megabyte at a time from one repeated pattern.
                 let pattern: Vec<u8> =
                     std::iter::repeat_n(value.to_le_bytes(), (size as usize / 4).min(1 << 18))
@@ -7163,6 +7192,8 @@ impl Nvn {
                         .flat_map(|word| word.to_le_bytes())
                         .take(size as usize)
                         .collect();
+                    self.wait_for_queue_reads(guest..guest + size)
+                        .map_err(stop)?;
                     core.memory.write(guest, &bytes)?;
                     self.gpu_invalidate(guest..guest + size, None);
                     return Ok(());
@@ -7171,6 +7202,8 @@ impl Nvn {
                     let serial = self.gpu_recorded_serial();
                     self.gpu_observable(serial);
                     let address = self.event_address(command.x[1]).map_err(stop)?;
+                    self.wait_for_queue_reads(address..address + 4)
+                        .map_err(stop)?;
                     let value = command.x[5] as u32;
                     let new = match command.x[2] as u32 {
                         0 => value,
@@ -7358,6 +7391,12 @@ impl Nvn {
         };
         let whole_level = (rx, ry, rz, rd) == (0, 0, 0, 1) && (rw, rh) == (width, height);
         let single_sample = get("Samples").unwrap_or(1) <= 1;
+        if to_texture {
+            for (_, range) in backing.pieces() {
+                self.wait_for_queue_reads(range.clone())
+                    .map_err(TexelError::Stop)?;
+            }
+        }
         // A copy into the whole of a single 2D block-linear level (a movie
         // picture every present): tiled in memory with the rows' 16-byte
         // runs, then written back at once, instead of a guest write per run.
@@ -8045,6 +8084,36 @@ impl Nvn {
             std::fs::write(&path, &code[..]).map_err(|error| error.to_string())?;
         }
         Ok(())
+    }
+
+    /// Issuing ever higher addresses for transient pools grows the dense
+    /// GPU page table while the working set stays constant. Reuse only an
+    /// identical mapping after its last recorded work completes. A stale
+    /// GPU address must never resolve to a different allocation. Virtual
+    /// pools can remap arbitrary pages and always get fresh addresses.
+    fn reusable_pool_address(
+        &self,
+        storage: u64,
+        size: u64,
+        flags: u64,
+        completed: u64,
+    ) -> Option<(usize, u64)> {
+        if storage == 0 || debug_var_os("ECHORA_RECYCLE_GPU_ADDRESSES").is_some_and(|v| v == "0") {
+            return None;
+        }
+        self.retired_pool_addresses
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, &(recorded, pool))| {
+                if recorded <= completed
+                    && (pool.storage, pool.size, pool.flags) == (storage, size, flags)
+                {
+                    Some((index, pool.gpu?))
+                } else {
+                    None
+                }
+            })
     }
 
     /// Guest address of `size` bytes at GPU address `address`: the memory
@@ -14842,6 +14911,89 @@ mod tests {
         assert!(!flush(&mut nvn, 5000));
         call(&mut nvn, &mut core, "nvnMemoryPoolFinalize", &[2]);
         assert!(!flush(&mut nvn, 0));
+    }
+
+    #[test]
+    fn address_reuse_needs_the_same_physical_mapping_and_a_completed_serial() {
+        let mut nvn = Nvn::default();
+        let gpu = GPU_ADDRESS_BASE;
+        let pool = PoolAllocation {
+            storage: 0x10000,
+            size: 0x20000,
+            flags: 4,
+            gpu: Some(gpu),
+        };
+        nvn.retired_pool_addresses.push_back((3, pool));
+        nvn.retired_pool_addresses
+            .push_back((0, PoolAllocation { storage: 0, ..pool }));
+        let find = |base, size, bits, serial| nvn.reusable_pool_address(base, size, bits, serial);
+        assert_eq!(find(0, 0x20000, 4, 3), None);
+        assert_eq!(find(0x10000, 0x20000, 4, 2), None);
+        assert_eq!(find(0x10000, 0x20000, 8, 3), None);
+        assert_eq!(find(0x10000, 0x10000, 4, 3), None);
+        assert_eq!(find(0x20000, 0x20000, 4, 3), None);
+        assert_eq!(find(0x10000, 0x20000, 4, 3), Some((0, gpu)));
+    }
+
+    #[test]
+    fn a_transient_physical_pool_does_not_grow_the_gpu_page_table() {
+        let mut memory = Memory::new(1 << 39);
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut nvn = Nvn {
+            gpu_checked: true,
+            ..Nvn::default()
+        };
+        let (device, builder, live, transient) = (0x10000, 0x11000, 0x12000, 0x13000);
+        nvn.initialize(device, "Device", BTreeMap::new()).unwrap();
+        call(
+            &mut nvn,
+            &mut core,
+            "nvnMemoryPoolBuilderSetDefaults",
+            &[builder],
+        );
+        call(
+            &mut nvn,
+            &mut core,
+            "nvnMemoryPoolBuilderSetDevice",
+            &[builder, device],
+        );
+        call(
+            &mut nvn,
+            &mut core,
+            "nvnMemoryPoolBuilderSetStorage",
+            &[builder, 0x20000, 0x10000],
+        );
+        call(
+            &mut nvn,
+            &mut core,
+            "nvnMemoryPoolInitialize",
+            &[live, builder],
+        );
+        let first = GPU_ADDRESS_BASE;
+        let second = first + GPU_ADDRESS_ALIGNMENT;
+        for _ in 0..64 {
+            // Failure must not lose a reservation, even when an address is available.
+            core.cpu.regs[..2].copy_from_slice(&[live, builder]);
+            assert!(nvn.call("nvnMemoryPoolInitialize", &mut core).is_err());
+            call(
+                &mut nvn,
+                &mut core,
+                "nvnMemoryPoolInitialize",
+                &[transient, builder],
+            );
+            assert_eq!(nvn.gpu_to_guest(first + 12, 4), Ok(0x2000c));
+            assert_eq!(nvn.gpu_to_guest(second + 8, 8), Ok(0x20008));
+            assert!(nvn.gpu_to_guest(second + 0xffff, 2).is_err());
+            call(&mut nvn, &mut core, "nvnMemoryPoolFinalize", &[transient]);
+            assert!(nvn.gpu_to_guest(second, 1).is_err());
+        }
+        assert_eq!(nvn.next_gpu_address, second + GPU_ADDRESS_ALIGNMENT);
+        assert_eq!(nvn.retired_pool_addresses.len(), 1);
     }
 
     #[test]
