@@ -241,6 +241,47 @@ runs, so this is a visual check with no claim of pixel identity. An earlier
 loading transition varied by hundreds of presents between runs. The table
 uses only the later interval with a shared transition at 3,941.
 
+## Repeated streaming decompression
+
+With the saved route and profiling starting at present 3,800, the host
+repeatedly received the same three streaming packets. Together they hold
+2,429,212 bytes and expand to 11,339,576 bytes with a 131,072-byte
+dictionary. The streaming decoder now remembers one successful sequence
+of inputs, output buffer sizes, consumed positions and results. A short
+prefix decides when to start recording. Reuse requires byte equality of
+the dictionary and every packet so far. If the next packet or available
+room differs, the real decoder advances through the matching steps in
+scratch memory and continues from there. This preserves guest writes,
+cursor changes, partial reads and faults. The record holds at most 24 MiB
+of payload and 256 input or output steps.
+
+In two runs of the same experimental binary, the original path handled
+790 complete groups at 17.54 ms per group. With reuse enabled, it handled
+835 at 7.75 ms per group. Each timing includes writes to guest memory.
+The route averaged 9.59 and 9.49 FPS respectively over presents
+3,800–4,600. Decoding can overlap GPU replay, so the savings in the
+decoder do not transfer directly to frame time.
+
+### Remapping scratch memory on Linux
+
+Repeatedly unmapping the output buffer discarded its physical pages.
+Writing the next buffer then incurred a page fault for each page touched.
+For one repeated mapping between 256 KiB and 16 MiB, the Linux memory
+backend now keeps the backing pages if host writes touched at least three
+quarters of the pages. It clears every byte after removing guest access,
+including bytes written only by the guest. It checks for live mappings
+before releasing a previous range. Sparse buffers still release storage
+on unmap. Mapping and alias checks now look up the last mapping that
+starts before the proposed end in the ordered map of disjoint ranges.
+
+A pinned single-core test mapped 11,620,352 bytes, decoded the three
+packets above, checked the cursors and unmapped the buffer. The test also
+compared the output with a full decode. In four paired runs in alternating
+order, each with five warmups and 20 measured iterations, the median of
+run medians fell from 16.39 ms to 1.39 ms with both changes. Minor page
+faults in a steady iteration fell from 2,769 to zero. This test isolates
+the repeated operation and excludes the rest of the game.
+
 ## Mesh and task shaders
 
 Historical: this is the C++ shader recompiler Echora used before its own
