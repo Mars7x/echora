@@ -772,8 +772,8 @@ pub struct Nvn {
     /// Initialized command buffers (see `CommandBufferObject`).
     #[serde(skip)]
     command_buffers: CommandBuffers,
-    /// Devices, memory pools, buffers and events as workers query them
-    /// without the NVN state's lock (see `Registry`). Buffers live only here.
+    /// Workers query devices, pools, buffers, samplers and events here
+    /// without the NVN lock. This registry owns the buffers and samplers.
     #[serde(skip)]
     registry: SharedRegistry,
     /// Handles identify retained lists. Each submitted queue item keeps its
@@ -2420,8 +2420,9 @@ pub struct Recorder {
 /// pool's flags and addresses, buffers, event addresses), kept apart from
 /// the NVN state so workers make those calls without its lock: none of them
 /// is read by command replay. Pools, devices and events are added and
-/// removed by their calls under the NVN state's lock; buffers are created,
-/// queried and finalized here only.
+/// removed by their calls under the NVN state's lock. Buffer and sampler
+/// objects live here. Registration copies sampler properties into the
+/// descriptor pool under the NVN lock, so replay never reads this map.
 #[derive(Debug, Default)]
 pub struct Registry {
     devices: FastSet<u64>,
@@ -2431,6 +2432,7 @@ pub struct Registry {
     objects: FastMap<u64, &'static str>,
     pools: FastMap<u64, RegisteredPool>,
     buffers: FastMap<u64, RegisteredBuffer>,
+    samplers: FastMap<u64, Object>,
     /// Each event's guest address (its u32), by event object.
     events: FastMap<u64, u64>,
     /// Sync objects not signaled (a zero-timeout wait on one times out).
@@ -2448,6 +2450,14 @@ pub struct Registry {
     /// polls of syncs and events go to the NVN state, whose calls run the
     /// next piece first, so the polled work gets done.
     replay_pending: bool,
+}
+
+impl Registry {
+    fn sampler(&self, address: u64) -> Result<&Object, String> {
+        self.samplers
+            .get(&address)
+            .ok_or_else(|| format!("Sampler {address:#x} is not initialized"))
+    }
 }
 
 type SharedRegistry = std::sync::Arc<std::sync::RwLock<Registry>>;
@@ -2493,6 +2503,9 @@ const REGISTRY_CALLS: &[&str] = &[
     "nvnBufferGetMemoryOffset",
     "nvnBufferFlushMappedRange",
     "nvnBufferSetDebugLabel",
+    "nvnSamplerInitialize",
+    "nvnSamplerFinalize",
+    "nvnSamplerSetDebugLabel",
     "nvnEventGetValue",
 ];
 
@@ -2561,11 +2574,12 @@ impl<'a> RecordedCall<'a> {
 }
 
 /// A property-bag call workers make without the NVN state: any on a kind
-/// in `FRONT_KINDS`, and setters on texture builders and texture views.
+/// in `FRONT_KINDS`, and setters on texture and sampler builders and texture views.
 /// Their getters use type-specific logic in `Nvn::call`.
 fn front_bag(kind: &str, rest: &str) -> bool {
     FRONT_KINDS.contains(&kind)
-        || (matches!(kind, "TextureBuilder" | "TextureView") && rest.starts_with("Set"))
+        || (matches!(kind, "TextureBuilder" | "TextureView" | "SamplerBuilder")
+            && rest.starts_with("Set"))
 }
 
 /// Kinds handled entirely by `bag_call`, including the vertex states
@@ -2849,6 +2863,62 @@ fn registry_call(
         return Ok(false);
     }
     match name {
+        // Only registration changes a sampler descriptor. Keep its immutable
+        // snapshot independent of both the mutable builder and the GPU.
+        "nvnSamplerInitialize" => {
+            let builder = {
+                let bags = read_shared(bags.at(x[1]));
+                bag_in(&bags, x[1], "SamplerBuilder")
+                    .map_err(invalid)?
+                    .props
+                    .clone()
+            };
+            let device = builder
+                .get("Device")
+                .ok_or_else(|| invalid("builder device was never set".into()))?
+                .x[0];
+            let mut registry = write_shared(registry);
+            if registry.objects.get(&device) != Some(&"Device") {
+                return Err(invalid(format!("Device {device:#x} is not initialized")));
+            }
+            if registry.objects.contains_key(&this) {
+                return Err(invalid(format!("Sampler {this:#x} is already initialized")));
+            }
+            registry.objects.insert(this, "Sampler");
+            registry.samplers.insert(
+                this,
+                Object {
+                    kind: "Sampler".into(),
+                    builder,
+                    state: BTreeMap::new(),
+                },
+            );
+            core.cpu.regs[0] = 1;
+            Ok(true)
+        }
+        "nvnSamplerFinalize" => {
+            let mut registry = write_shared(registry);
+            if registry.samplers.remove(&this).is_none() {
+                return Err(invalid(format!("Sampler {this:#x} is not initialized")));
+            }
+            registry.objects.remove(&this);
+            Ok(true)
+        }
+        "nvnSamplerSetDebugLabel" => {
+            let mut registry = write_shared(registry);
+            let sampler = registry
+                .samplers
+                .get_mut(&this)
+                .ok_or_else(|| invalid("Sampler is not initialized".into()))?;
+            sampler.state.insert(
+                "DebugLabel".into(),
+                Args {
+                    x: [x[1], x[2], x[3], x[4]],
+                    v: [core.cpu.vectors[0] as u64, core.cpu.vectors[1] as u64],
+                },
+            );
+            Ok(true)
+        }
         // nvnMemoryPoolGetFlags: the builder's Flags (the generic getter).
         "nvnMemoryPoolGetFlags" => {
             let Some(flags) = read_shared(registry)
@@ -3356,7 +3426,7 @@ impl Nvn {
         if this == 0 {
             return Err(invalid("null object".into()));
         }
-        // Calls the registry answers (buffers live only there).
+        // Calls the registry answers (buffers and samplers live only there).
         if REGISTRY_CALLS.contains(&name)
             && !(name == "nvnEventGetValue" && debug_var_os("ECHORA_GPU_FLOW").is_some())
             && registry_call(&self.registry, &self.bags, name, core)?
@@ -4104,14 +4174,7 @@ impl Nvn {
                 core.cpu.regs[0] = 1;
                 return Ok(true);
             }
-            "nvnSamplerInitialize" => {
-                let builder = self.bag(x[1], "SamplerBuilder").map_err(invalid)?;
-                self.require_device(&builder).map_err(invalid)?;
-                self.initialize(this, "Sampler", builder).map_err(invalid)?;
-                core.cpu.regs[0] = 1;
-                return Ok(true);
-            }
-            "nvnSamplerFinalize" | "nvnTexturePoolFinalize" | "nvnSamplerPoolFinalize" => {
+            "nvnTexturePoolFinalize" | "nvnSamplerPoolFinalize" => {
                 let kind = without_prefix(&name, "nvn").trim_end_matches("Finalize");
                 self.object(this, kind).map_err(invalid)?;
                 self.forget_object(this);
@@ -4158,7 +4221,8 @@ impl Nvn {
                         (Some(Self::sampler_from_properties(&builder.props)), None)
                     }
                     "RegisterSampler" => {
-                        let object = self.object(x[2], "Sampler").map_err(invalid)?;
+                        let registry = read_shared(&self.registry);
+                        let object = registry.sampler(x[2]).map_err(invalid)?;
                         (Some(Self::sampler_from_properties(&object.builder)), None)
                     }
                     _ => {
@@ -4589,7 +4653,6 @@ impl Nvn {
             | "nvnQueueSetDebugLabel"
             | "nvnSyncSetDebugLabel"
             | "nvnWindowSetDebugLabel"
-            | "nvnSamplerSetDebugLabel"
             | "nvnTexturePoolSetDebugLabel"
             | "nvnSamplerPoolSetDebugLabel" => {
                 let (kind, rest) = split_name(name).unwrap();
@@ -4831,7 +4894,8 @@ impl Nvn {
                 "GetBorderColor" | "GetBorderColori" | "GetBorderColorui"
             ) {
                 let props = if kind == "Sampler" {
-                    self.object(this, "Sampler")
+                    read_shared(&self.registry)
+                        .sampler(this)
                         .map_err(invalid)?
                         .builder
                         .clone()
@@ -4854,7 +4918,8 @@ impl Nvn {
             if let Some((count, floats)) = outputs {
                 let property = &rest[3..];
                 let props = if kind == "Sampler" {
-                    self.object(this, "Sampler")
+                    read_shared(&self.registry)
+                        .sampler(this)
                         .map_err(invalid)?
                         .builder
                         .clone()
@@ -4892,9 +4957,15 @@ impl Nvn {
         if kind == "CommandBuffer" {
             return command_buffer_call(self.command_buffer_state(), name, rest, core);
         }
-        if let (Some(property), Some(object)) = (rest.strip_prefix("Get"), self.objects.get(&this))
-        {
-            if object.kind == kind {
+        if let Some(property) = rest.strip_prefix("Get") {
+            let registry;
+            let object = if kind == "Sampler" {
+                registry = read_shared(&self.registry);
+                registry.samplers.get(&this)
+            } else {
+                self.objects.get(&this)
+            };
+            if let Some(object) = object.filter(|object| object.kind == kind) {
                 let default = match kind {
                     "Sampler" => sampler_default(property),
                     "Texture" => texture_default(property),
@@ -8525,7 +8596,9 @@ impl Nvn {
     }
 
     pub fn report(&self) -> serde_json::Value {
-        let objects = self.objects.len() + read_shared(&self.command_buffers).len();
+        let objects = self.objects.len()
+            + read_shared(&self.command_buffers).len()
+            + read_shared(&self.registry).samplers.len();
         let lists = self.lists.lock();
         let mut report = serde_json::json!({
             "model": "host_nvn_entry_points",
@@ -12641,6 +12714,62 @@ mod tests {
     }
 
     #[test]
+    fn recorder_sampler_lifecycle_checks_object_owners_and_preserves_properties() {
+        let mut nvn = Nvn::default();
+        let (device, builder, sampler) = (0x1234, 0x2345, 0x3456);
+        let mut memory = Memory::new(1 << 39);
+        let mut cpu = Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let recorder = nvn.recorder();
+        let send = |name: &'static str, args: &[u64], guest: &mut Guest| {
+            guest.cpu.regs[..args.len()].copy_from_slice(args);
+            recorder.front(name, guest)
+        };
+        assert!(send("nvnSamplerBuilderSetDevice", &[builder, device], &mut guest).unwrap());
+        assert!(send("nvnSamplerBuilderSetDefaults", &[builder], &mut guest).unwrap());
+        assert!(send("nvnSamplerInitialize", &[sampler, builder], &mut guest).is_err());
+        nvn.initialize(device, "Device", BTreeMap::new()).unwrap();
+        assert!(send("nvnSamplerInitialize", &[device, builder], &mut guest).is_err());
+        assert!(send("nvnSamplerFinalize", &[device], &mut guest).is_err());
+        assert!(
+            send(
+                "nvnSamplerBuilderSetMaxAnisotropy",
+                &[builder, 4],
+                &mut guest
+            )
+            .unwrap()
+        );
+        assert!(send("nvnSamplerInitialize", &[sampler, builder], &mut guest).unwrap());
+        assert_eq!(guest.cpu.regs[0], 1);
+        assert!(send("nvnSamplerInitialize", &[sampler, builder], &mut guest).is_err());
+        assert!(nvn.initialize(sampler, "Texture", BTreeMap::new()).is_err());
+        assert!(send("nvnSamplerBuilderSetDefaults", &[builder], &mut guest).unwrap());
+        assert_eq!(
+            call(
+                &mut nvn,
+                &mut guest,
+                "nvnSamplerGetMaxAnisotropy",
+                &[sampler]
+            ),
+            4
+        );
+        assert!(send("nvnSamplerSetDebugLabel", &[sampler, 42], &mut guest).unwrap());
+        assert_eq!(
+            call(&mut nvn, &mut guest, "nvnSamplerGetDebugLabel", &[sampler]),
+            42
+        );
+        assert!(send("nvnSamplerFinalize", &[sampler], &mut guest).unwrap());
+        assert!(send("nvnSamplerFinalize", &[sampler], &mut guest).is_err());
+        nvn.initialize(sampler, "Texture", BTreeMap::new()).unwrap();
+        assert!(send("nvnSamplerInitialize", &[sampler, builder], &mut guest).is_err());
+        assert!(nvn.object(sampler, "Texture").is_ok());
+    }
+
+    #[test]
     fn sampler_initialization_captures_builder_state_before_reset() {
         let mut memory = Memory::new(1 << 39);
         memory
@@ -12757,7 +12886,7 @@ mod tests {
             "nvnSamplerBuilderSetDevice",
             &[builder, device],
         );
-        for (generation, suffix) in ["", "i", "ui"].into_iter().enumerate() {
+        for (generation, suffix) in ["", "i", "ui"].into_iter().cycle().take(6).enumerate() {
             let words = [0x7fa1_2345, 0x8000_0000, u32::MAX, generation as u32];
             for (index, word) in words.iter().enumerate() {
                 core.memory
@@ -12766,8 +12895,11 @@ mod tests {
             }
             let setter = format!("nvnSamplerBuilderSetBorderColor{suffix}");
             core.cpu.regs[..2].copy_from_slice(&[builder, input]);
-            assert!(!recorder.front(&setter, &mut core).unwrap());
-            assert!(nvn.call(&setter, &mut core).unwrap());
+            if generation < 3 {
+                assert!(recorder.front(&setter, &mut core).unwrap());
+            } else {
+                assert!(nvn.call(&setter, &mut core).unwrap());
+            }
             core.memory.write(input, &[0; 16]).unwrap();
             call(
                 &mut nvn,
@@ -13590,6 +13722,15 @@ mod tests {
 
     #[test]
     fn queued_sampler_keeps_the_registration_visible_when_its_wait_released() {
+        check_queued_sampler(false);
+    }
+
+    #[test]
+    fn queued_sampler_survives_destruction_and_reuse_of_the_registered_object() {
+        check_queued_sampler(true);
+    }
+
+    fn check_queued_sampler(use_object: bool) {
         use echora_gpu::ash::vk;
         let mut nvn = Nvn::default();
         let mut cpu = Cpu::default();
@@ -13626,6 +13767,16 @@ mod tests {
             "nvnSamplerBuilderSetDefaults",
             &[builder],
         );
+        let (device, sampler) = (7, 8);
+        if use_object {
+            nvn.initialize(device, "Device", BTreeMap::new()).unwrap();
+            call(
+                &mut nvn,
+                &mut guest,
+                "nvnSamplerBuilderSetDevice",
+                &[builder, device],
+            );
+        }
         let register = |nvn: &mut Nvn, guest: &mut Guest, filter| {
             call(
                 nvn,
@@ -13633,12 +13784,28 @@ mod tests {
                 "nvnSamplerBuilderSetMinMagFilter",
                 &[builder, filter, filter],
             );
-            call(
-                nvn,
-                guest,
-                "nvnSamplerPoolRegisterSamplerBuilder",
-                &[pool, 1, builder],
-            );
+            if use_object {
+                // Destroy the sampler immediately after registration and use
+                // the same address for a different filter while work is queued.
+                let recorder = nvn.recorder();
+                guest.cpu.regs[..2].copy_from_slice(&[sampler, builder]);
+                assert!(recorder.front("nvnSamplerInitialize", guest).unwrap());
+                call(
+                    nvn,
+                    guest,
+                    "nvnSamplerPoolRegisterSampler",
+                    &[pool, 1, sampler],
+                );
+                guest.cpu.regs[0] = sampler;
+                assert!(recorder.front("nvnSamplerFinalize", guest).unwrap());
+            } else {
+                call(
+                    nvn,
+                    guest,
+                    "nvnSamplerPoolRegisterSamplerBuilder",
+                    &[pool, 1, builder],
+                );
+            }
         };
         let cmd = |name, x| Command {
             name,

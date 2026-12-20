@@ -282,6 +282,29 @@ presents 10,400–10,900, throughput was 25.70 and 25.76 FPS, and the
 95th percentile was 43.7 and 43.9 ms. This interval excludes the movie
 and the transition to the forest.
 
+### Registering samplers during recording
+
+A worker can now set up a sampler builder, snapshot its properties and
+retire the sampler without taking the renderer lock. The registry checks
+device lifetime and duplicate handles under its write lock. A later change
+to the builder cannot change a live sampler. Registering the sampler in
+a pool still takes the renderer lock. It can change a descriptor the GPU
+uses, and the registry alone cannot order that update.
+
+On the saved outdoor route one worker called the renderer under its
+lock 23,928 times across 24 presents. Moving sampler setup to the worker
+reduced that count to 168. Time waiting for that lock on the worker fell
+from 8.97 to 0.47 ms per present. Replay was already running alongside
+the worker. Its own time changed from 67.73 to 67.02 ms per present.
+In those traced runs the interval from 4,200 to 4,600 averaged 11.56
+and 11.87 FPS, with 95th percentiles of 101.0 and 99.2 ms.
+
+With tracing off and thumbnails on, presents 3,800–4,600 averaged
+12.17 and 12.32 FPS. The 95th percentile went from 97.3 to 97.7 ms.
+The difference in throughput is small and neither trial held 60 FPS.
+Both runs produced 855 distinct consecutive thumbnails without blank
+frames. Their largest scene change occurred at present 3,941.
+
 ## Looking up shared memory during replay
 
 Many draws read a few bytes from one of thousands of allocations. Replay
