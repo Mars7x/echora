@@ -7709,9 +7709,24 @@ impl Nvn {
     /// two gameplay programs run past 64 KiB; clipped to its memory pool
     /// and to readable memory) and its key: an
     /// FNV-1a hash of the program up to the end `sass::program_length` finds.
-    /// Windows are cached by address. A pool flush or shader registration
-    /// can invalidate them, and the first 512 bytes are checked on lookup.
+    /// Windows are cached by address. Pool flushes and shader registrations
+    /// can invalidate them. Compare all keyed bytes and at least the first
+    /// 512 bytes, or the entire window when a plugin can consume it.
     fn stage_code(&self, core: &Guest, gpu: u64) -> Option<(std::sync::Arc<Vec<u8>>, u64)> {
+        // An external translator can inspect the entire window, even as a
+        // fallback. Its decoder need not stop where the built-in one does.
+        // GPU startup already loads the plugin. Do not load it in CPU-only
+        // runs or when inventorying stages.
+        let whole_window = self.gpu.is_some() && echora_gpu::shader::available();
+        self.stage_code_window(core, gpu, whole_window)
+    }
+
+    fn stage_code_window(
+        &self,
+        core: &Guest,
+        gpu: u64,
+        whole_window: bool,
+    ) -> Option<(std::sync::Arc<Vec<u8>>, u64)> {
         let (guest, remaining) = self.pool_for(gpu)?;
         let length = remaining.min(0x40000);
         // A cached window is reused while guest memory still holds the
@@ -7730,6 +7745,7 @@ impl Nvn {
             self.stage_cache.borrow_mut().entries.get_mut(&gpu)
             && *cached_guest == guest
             && code.len() as u64 == length
+            && (!whole_window || *keyed == code.len())
         {
             if submission != 0 && *compared == submission {
                 return Some((code.clone(), *key));
@@ -7741,7 +7757,11 @@ impl Nvn {
             }
         }
         let code = read_prefix(core, guest, length);
-        let end = crate::sass::program_length(&code).map_or(code.len(), |count| count * 16);
+        let end = if whole_window {
+            code.len()
+        } else {
+            crate::sass::program_length(&code).map_or(code.len(), |count| count * 16)
+        };
         let key = code[..end]
             .iter()
             .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
@@ -14149,6 +14169,49 @@ mod tests {
 
     fn version_of(code: &[u8]) -> u32 {
         u32::from_le_bytes(code[0x100..0x104].try_into().unwrap())
+    }
+
+    #[test]
+    fn called_path_ending_at_exit_keeps_the_whole_program_in_the_key() {
+        use crate::sass::{ALWAYS, opcode::CALL};
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let base = 0x10_000;
+        let nvn = shader_pool_fixture(&mut memory, base);
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: Some(0),
+        };
+        guest.memory.write_u32(base, (ALWAYS << 12) | CALL).unwrap();
+        guest.memory.write_u32(base + 4, 0x270).unwrap();
+        let (first, key) = nvn.stage_code(&guest, GPU_ADDRESS_BASE).unwrap();
+        assert_eq!(crate::sass::program_length(&first), Some(0x31));
+        // Padding and adjacent programs can change independently.
+        guest.memory.write(base + 0x310, &[5]).unwrap();
+        let (kept, same) = nvn.stage_code(&guest, GPU_ADDRESS_BASE).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &kept));
+        assert_eq!(key, same);
+        // Even the final byte of the EXIT word is inside the compared range.
+        guest.memory.write(base + 0x30f, &[6]).unwrap();
+        let (fresh, next) = nvn.stage_code(&guest, GPU_ADDRESS_BASE).unwrap();
+        assert_ne!(next, key);
+        assert_eq!(fresh[0x30f], 6);
+        assert_eq!(fresh[0x310], 5);
+
+        // A plugin can see the full window, including bytes the Rust
+        // translator ignores. Even a warm prefix entry must be replaced.
+        let full = |guest: &Guest| {
+            nvn.stage_code_window(guest, GPU_ADDRESS_BASE, true)
+                .unwrap()
+        };
+        let (plugin, full_key) = full(&guest);
+        assert_ne!(full_key, next);
+        assert!(!std::sync::Arc::ptr_eq(&fresh, &plugin));
+        guest.memory.write(base + 0x310, &[7]).unwrap();
+        let (rewritten, changed) = full(&guest);
+        assert_ne!(changed, full_key);
+        assert_eq!(rewritten[0x310], 7);
     }
 
     #[test]

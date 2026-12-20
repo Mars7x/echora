@@ -305,6 +305,41 @@ The difference in throughput is small and neither trial held 60 FPS.
 Both runs produced 855 distinct consecutive thumbnails without blank
 frames. Their largest scene change occurred at present 3,941.
 
+## Shader boundaries during replay
+
+NVN supplies an address inside a memory pool. A window of up to 256 KiB
+can include neighboring stages. The built-in translator reads the header
+and a sequence of instructions ending at a control-flow boundary. The
+runtime includes the header bytes in the cache key and starts scanning
+after them. As in the [Mesa NAK branch encoder](https://android.googlesource.com/platform/external/mesa3d/%2B/d82a5d0f59c001b7bb52ca8f7155fb6ff36f115a/src/nouveau/compiler/nak/encode_sm70.rs#2257),
+the displacement in BRA starts at bit 34. Counting the two mode bits as
+part of the displacement made valid destinations appear misaligned.
+
+An EXIT must be unconditional and past all outstanding forward targets,
+including calls. If a call extends beyond the main EXIT, a subsequent
+unconditional RET past those targets can finish the scan. Ambiguous
+windows retain the full key. The same applies with an external translator
+installed, since it can inspect the whole window even on fallback.
+The cache checks the keyed bytes and at least the first 512 available
+bytes when comparing a window against memory.
+
+On 6,215 cached windows, including 5,467 graphics stages, every end matched
+the built-in decoder. Removing the final byte of each program prevented
+recognition of a complete program in all 6,215 tests. Of the 1,736 shorter
+windows, 140 duplicated programs under a different old key. Each duplicate
+was checked byte for byte. A single pass over the collection hashed
+75.05 MiB, down from 423.46 MiB. Frame costs depend on the set of programs
+actually looked up and the number of cache hits within a submission.
+
+The same saved route on Radeon improved from 12.73 to 12.85 FPS over
+presents 3,800–4,600. The 95th percentile fell from 95.57 to 89.78 ms.
+Of 32 consecutive groups of 25 intervals, 23 were faster. Neither run had
+a blank or repeated frame in that interval, and the long frame at 3,941
+remained (373.5 and 370.9 ms). Both runs captured thumbnails and used
+the built-in translator. This pair tests the boundary change in isolation.
+A subsequent test of the external translator path checks that a change
+beyond the built-in program still invalidates a plugin's window.
+
 ## Looking up shared memory during replay
 
 Many draws read a few bytes from one of thousands of allocations. Replay

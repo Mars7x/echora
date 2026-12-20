@@ -14,7 +14,7 @@ pub struct Instruction(pub [u32; 4]);
 
 /// Opcodes this module interprets (inferred; see the module notes).
 pub mod opcode {
-    /// BRA with an 18+32-bit signed relative target.
+    /// BRA with a 48-bit signed relative target in 4-byte units.
     pub const BRA: u32 = 0x947;
     /// Branch form with a 32-bit signed relative target in word 1.
     pub const BRA_ABS32: u32 = 0x945;
@@ -61,7 +61,15 @@ impl Instruction {
             opcode::BRA_ABS32 => Some(i64::from(self.0[1] as i32)),
             opcode::BRA | opcode::CALL => {
                 let raw = u64::from(self.0[1]) | (u64::from(self.0[2] & 0x3ffff) << 32);
-                // Sign-extend the 50-bit field.
+                // BRA's two low bits select the convergence mode. As in
+                // echora_shader's decoder (and NAK's relative field at
+                // 34..82), keep the byte displacement, then sign-extend.
+                // CALL does not use BRA's mode bits.
+                let raw = if self.opcode() == opcode::BRA {
+                    raw & !3
+                } else {
+                    raw
+                };
                 Some(((raw << 14) as i64) >> 14)
             }
             _ => None,
@@ -69,19 +77,25 @@ impl Instruction {
     }
 }
 
-/// Number of instructions in the program at the start of `code`: up to the
-/// unconditional EXIT that no earlier forward branch jumps past or, when the
-/// program calls subroutines, the last unconditional RET after that. None
-/// when no end is found or a branch leaves the scanned range.
+/// Number of 16-byte words in the program, including any graphics header.
+/// A known header contributes to identity but is never executed. Stop at the
+/// first unconditional EXIT past all outstanding branch and call targets,
+/// or an unconditional RET after such a branch-safe EXIT when a call target
+/// extended beyond it. Reject malformed targets and unterminated windows.
 pub fn program_length(code: &[u8]) -> Option<usize> {
     let count = (code.len() / 16).min(MAX_INSTRUCTIONS);
+    let start = if echora_gpu::shader::is_graphics(code) {
+        echora_gpu::shader::GRAPHICS_HEADER_SIZE / 16
+    } else {
+        0
+    };
     let (mut last_call, mut last_forward) = (0usize, 0usize);
     let mut main_exited = false;
-    for index in 0..count {
+    for index in start..count {
         let instruction = Instruction::from_bytes(&code[index * 16..index * 16 + 16]);
         if let Some(offset) = instruction.branch_offset() {
             let target = index as i64 * 16 + 16 + offset;
-            if target < 0 || target % 16 != 0 || target >= (MAX_INSTRUCTIONS * 16) as i64 {
+            if target < (start * 16) as i64 || target % 16 != 0 || target >= (count * 16) as i64 {
                 return None;
             }
             let target = (target / 16) as usize;
@@ -96,7 +110,9 @@ pub fn program_length(code: &[u8]) -> Option<usize> {
             opcode::EXIT
                 if always && instruction.bits(87, 4) == ALWAYS && index >= last_forward =>
             {
-                if last_call == 0 {
+                // A call can target code that terminates at EXIT itself.
+                // Only a target beyond this EXIT can extend the scan.
+                if index >= last_call {
                     return Some(index + 1);
                 }
                 main_exited = true;
@@ -142,6 +158,25 @@ mod tests {
     }
 
     #[test]
+    fn branch_mode_is_not_part_of_the_displacement() {
+        let exit = op(opcode::EXIT, ALWAYS, 0, ALWAYS << 23);
+        for mode in 0..4 {
+            let forward = op(opcode::BRA, 3, 16 | mode, 0);
+            let back = op(opcode::BRA, 0, (-48i32) as u32 | mode, 0x3ffff);
+            assert_eq!(Instruction::from_bytes(&forward).branch_offset(), Some(16));
+            assert_eq!(Instruction::from_bytes(&back).branch_offset(), Some(-48));
+            let code = program(&[forward, exit, back, exit, exit]);
+            assert_eq!(program_length(&code), Some(4));
+            assert_eq!(program_length(&code[..48]), None);
+        }
+        // A real misalignment still prevents a short cache key.
+        for (opcode, offset) in [(opcode::BRA, 4), (opcode::BRA, 10), (opcode::CALL, 1)] {
+            let code = program(&[op(opcode, 3, offset, 0), exit, exit]);
+            assert_eq!(program_length(&code), None);
+        }
+    }
+
+    #[test]
     fn program_ends_at_exit_not_jumped_over() {
         let nop = op(0x918, ALWAYS, 0, 0);
         // Both predicates must be PT, and a forward branch can reach past
@@ -158,6 +193,53 @@ mod tests {
         ]);
         assert_eq!(program_length(&code), Some(6));
         assert_eq!(program_length(&code[..80]), None);
+    }
+
+    #[test]
+    fn header_words_are_not_instructions() {
+        let mut code = [0; 128];
+        // Type 1, vertex stage, and a bit pattern that looks like EXIT.
+        code[0..4].copy_from_slice(&(1u32 | (1 << 10)).to_le_bytes());
+        let exit = op(opcode::EXIT, ALWAYS, 0, ALWAYS << 23);
+        code[16..32].copy_from_slice(&exit);
+        assert_eq!(program_length(&code), None);
+        assert_eq!(program_length(&[&code[..], &exit].concat()), Some(9));
+        let into_header = op(opcode::BRA, 2, (-32i32) as u32, 0x3ffff);
+        assert_eq!(
+            program_length(&[&code[..], &into_header, &exit].concat()),
+            None
+        );
+    }
+
+    #[test]
+    fn exit_can_terminate_a_called_path() {
+        let nop = op(0x918, ALWAYS, 0, 0);
+        let exit = op(opcode::EXIT, ALWAYS, 0, ALWAYS << 23);
+        let ret = op(opcode::RET, ALWAYS, 0, 0);
+        // Two entries in the same routine, a guarded exit, and a
+        // separate program with a return beyond the real end.
+        let code = program(&[
+            op(opcode::CALL, 3, 64, 0),
+            op(opcode::CALL, 2, 16, 0),
+            nop,
+            op(opcode::EXIT, 2, 0, ALWAYS << 23),
+            nop,
+            exit,
+            nop,
+            ret,
+        ]);
+        assert_eq!(program_length(&code), Some(6));
+        assert_eq!(program_length(&code[..80]), None);
+        // Both a call and a normal forward branch must be accounted for.
+        let code = program(&[
+            op(opcode::CALL, 0, 16, 0),
+            op(opcode::BRA, 2, 32, 0),
+            exit,
+            ret,
+            exit,
+        ]);
+        assert_eq!(program_length(&code[..64]), None);
+        assert_eq!(program_length(&code), Some(5));
     }
 
     #[test]
