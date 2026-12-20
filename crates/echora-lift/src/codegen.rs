@@ -8667,6 +8667,32 @@ pub fn emit_rust_split_to_regions<E>(
         } else {
             BTreeMap::new()
         };
+        // In a standard split translation only the recurring comparison
+        // loops need a structured function. No global function table or
+        // cross-region call changes are needed.
+        let comparison_loops = if !runs.is_empty()
+            && !options.functions
+            && !options.structured
+            && !options.long_windows
+            && !options.window_calls
+            && !options.arm_charges
+            && !options.threaded_successors
+        {
+            regalloc::comparison_loops(
+                region_windows.iter().flat_map(|(_, blocks)| blocks.iter()),
+                &runs,
+                &spin_heads,
+                &inlined,
+            )
+        } else {
+            None
+        };
+        let with_loops = comparison_loops.is_some();
+        if let Some(loops) = comparison_loops {
+            source.push_str(RUN_ENTRY_HELPER);
+            source.push_str(&loops.code);
+            REGALLOC_ENTRIES.with_borrow_mut(|entries| *entries = loops.entries);
+        }
         // Where each window's text starts in `source` (`regalloc_crates`).
         let mut window_starts: Vec<(u64, usize)> = Vec::new();
         for (window, blocks) in region_windows {
@@ -8861,7 +8887,7 @@ pub fn emit_rust_split_to_regions<E>(
             output.push_str(&locals.store());
             output.push_str("    result\n}\n");
         }
-        if REGALLOC.get() {
+        if REGALLOC.get() || with_loops {
             REGALLOC_ENTRIES.with_borrow_mut(BTreeMap::clear);
             REGALLOC_COVERED.with_borrow_mut(BTreeSet::clear);
             REGALLOC_CAPPED.with_borrow_mut(BTreeSet::clear);

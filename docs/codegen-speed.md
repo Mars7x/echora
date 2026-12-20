@@ -2367,6 +2367,26 @@ Run `cargo test -p echora-aot-tests --test byte_runs` to check both window
 and structured emission against the interpreter, including page edges,
 branch outcomes and instruction budgets.
 
+### Loops around comparisons
+
+A search often compares several keys before it returns. With the default
+split translation, the first mismatch can leave the comparison loop,
+visit another dispatch window to select the next key, then come back.
+The lifter now keeps that outer loop in one Rust function when the
+comparison and its mismatch exit are in the same loop. It keeps registers
+in locals across iterations. This uses the structured emitter without
+requiring a function table for the rest of the translation.
+
+The lifter follows direct branches within one region. It keeps any
+inlined exit blocks with their predecessor. A duplicate body is limited
+to 256 blocks, 512 instructions and the structured function size limit.
+Trace points and spin heads exclude a loop. If the graph cannot be
+structured, or resuming would need an entry the original window omitted,
+the window code handles the loop as before. That code remains available
+for side entrances and for short budgets. The interpreter comparison
+exercises a nested loop, both return and call exits, and stopping and
+resuming at each budget.
+
 ## Profile-guided host builds
 
 After preparing the game, you can optimize the runner on the same

@@ -1109,6 +1109,54 @@ fn byte_run_code(out: &mut String) {
             }
         }
     }
+    // An outer loop starts at the last instruction of a window.
+    // Both the first mismatch and the all-equal case reach its
+    // counter. Its final edge normally inlines the return.
+    let next_window = (words.len() + 3).next_multiple_of(256);
+    words.resize(next_window - 3, 0xd503_201f);
+    let loop_entry = BASE + 4 * words.len() as u64;
+    entries.push(loop_entry);
+    words.extend([0x9400_0002, 0xd400_00e1]); // BL header, SVC #7
+    let header = words.len();
+    words.push(0x9100_04c6); // ADD X6, X6, #1
+    let mut exits = Vec::new();
+    for offset in 0..4 {
+        words.push(0x3940_000b | (offset << 10)); // LDRB W11, [X0, offset]
+        words.push(0x3940_002e | (offset << 10)); // LDRB W14, [X1, offset]
+        words.push(0x6b0e_017f); // CMP W11, W14
+        exits.push(words.len());
+        words.push(0x5400_0001); // B.NE counter
+    }
+    words.push(0x5280_0e2c); // MOV W12, #113
+    for i in exits {
+        let skip = (words.len() - i) as u32;
+        words[i] |= skip << 5;
+    }
+    words.extend([
+        // Make NZCV observable on both paths so the ordinary
+        // fused branch also has to materialize the comparison.
+        0x1a8e_0170, // CSEL W16, W11, W14, EQ
+        0x9100_1000, // ADD X0, X0, #4
+        0x9100_1021, // ADD X1, X1, #4
+        0x5280_0043, // MOV W3, #2
+        0x1a82_0071, // CSEL W17, W3, W2, EQ
+        0x7100_0463, // SUBS W3, W3, #1
+        0x54ff_ffc1, // B.NE inner header
+        0x1a82_0072, // CSEL W18, W3, W2, EQ
+        0xf100_0442, // SUBS X2, X2, #1
+    ]);
+    let distance = (words.len() - header) as u32;
+    words.push(0x5400_0001 | ((distance.wrapping_neg() & 0x7ffff) << 5));
+    words.extend([
+        0x5280_0f6d, // MOV W13, #123
+        0xb400_0069, // CBZ X9, original return
+        0x9400_0003, // BL side call
+        0xd400_00e1, // SVC #7
+        0xd65f_03c0, // RET
+        0x9100_06b5, // ADD X21, X21, #1
+        0xd65f_03c0, // RET
+    ]);
+    writeln!(out, "pub const LOOP: u64 = {loop_entry:#x};").expect("write");
     let region = CodeRegion {
         name: "byte_runs".into(),
         base: BASE,
@@ -1153,6 +1201,16 @@ fn byte_run_code(out: &mut String) {
                 .iter()
                 .any(|(_, text)| text.contains("load_u32(left)"))
         );
+        if !functions {
+            let helpers = regions
+                .iter()
+                .map(|(_, text)| text.matches("fn run_function_").count())
+                .sum::<usize>();
+            assert_eq!(
+                helpers, 1,
+                "only the repeated comparison needs a loop function"
+            );
+        }
         writeln!(out, "pub mod {name} {{\npub const RUNS: usize = {runs};").expect("write");
         for (region, source) in regions {
             writeln!(out, "pub mod gen_r_{region:x} {{\n{source}\n}}").expect("write");

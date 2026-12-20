@@ -26,7 +26,7 @@ use lifted::{BASE, ENTRIES, WORDS, structured, windows};
 fn reference(mut pc: u64, state: &mut State) -> Vec<(u64, [u64; 31], u8)> {
     let mut trace = Vec::new();
     loop {
-        assert!(trace.len() < 128);
+        assert!(trace.len() < 192);
         trace.push((pc, state.x, state.nzcv));
         let word = WORDS[((pc - BASE) / 4) as usize];
         if word == 0xd400_00e1 {
@@ -108,7 +108,7 @@ fn exercise(
 #[test]
 fn matches_each_exit_and_sliced_execution() {
     // Each form must actually be fused, including in the function body.
-    const { assert!(windows::RUNS >= 8) };
+    const { assert!(windows::RUNS >= 10) };
     const { assert!(structured::RUNS >= windows::RUNS + 8) };
     windows::install();
     structured::install();
@@ -124,7 +124,38 @@ fn matches_each_exit_and_sliced_execution() {
         nzcv: 0,
         memory: vec![0; DATA_SIZE as usize],
     };
+    // A mismatch at each lane, and no mismatch. Test every budget
+    // and slice through both loop heads and the normally inlined exit.
+    for mismatch in 0..=16 {
+        for offset in [17, 4093] {
+            state.x = std::array::from_fn(|_| random.next());
+            state.nzcv = random.value() as u8 & 15;
+            state.x[2] = 4;
+            state.x[9] = u64::from(offset == 17); // one inlined exit returns, one calls
+            for side in 0..2 {
+                let start = offset + side * 128;
+                let mut bytes = [73u8; 16];
+                if side == 1 && mismatch < 16 {
+                    bytes[mismatch] ^= 1;
+                }
+                state.x[side] = DATA + start as u64;
+                state.memory[start..start + 16].copy_from_slice(&bytes);
+                m.memory.write(state.x[side], &bytes).unwrap();
+            }
+            let trace = reference(lifted::LOOP, &mut state);
+            for dispatch in [windows::dispatch as Dispatch, structured::dispatch] {
+                exercise(&mut m, dispatch, &trace, u64::MAX, u64::MAX);
+                for limit in 1..=trace.len() as u64 {
+                    exercise(&mut m, dispatch, &trace, limit, u64::MAX);
+                    exercise(&mut m, dispatch, &trace, u64::MAX, limit);
+                }
+            }
+        }
+    }
     for (mode, &entry) in ENTRIES.iter().enumerate() {
+        if entry == lifted::LOOP {
+            continue;
+        }
         let width = if mode < 4 { 4 } else { 8 };
         for position in 0..width {
             for (a, b) in [(0, 0), (0, 1), (1, 0), (255, 1), (2, 254), (129, 129)] {
