@@ -722,6 +722,60 @@ small. The clearest benefit came when the two threads had been taking
 turns on a single logical CPU. All eight runs still had their longest
 interval at present 3,941.
 
+### Archiving smaller inactive targets
+
+Two trials with a lower size cutoff kept all requested VRAM resident
+at every sample. They reduced the longest late stall, with little
+change in sustained frame rate.
+
+We ran the same instrumented build of `d8c343fe` three times on the
+Radeon, with a fresh copy of the same save, the same inputs and five
+scheduled captures. We tested 256 KiB first, then the original 1 MiB,
+then 128 KiB. These sizes refer to a packed copy. Tiling and alignment
+can consume more device memory. All runs used the same delay of 24
+presents and the same limit of 64 MiB for pending archive work.
+
+We sampled memory every half second from about present 3,400 through
+9,472. The gap is requested VRAM minus resident VRAM for the process.
+RSS and available RAM are separate measures. All sizes are in MiB.
+
+| Minimum | Peak requested VRAM | Largest gap | Samples with a gap | Peak RSS | Least available RAM | TTM migration |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 MiB | 15,666 | 1,348 | 95 / 767 | 16,375 | 11,232 | 21 |
+| 256 KiB | 13,630 | 0 | 0 / 779 | 17,325 | 10,581 | 0 |
+| 128 KiB | 13,632 | 0 | 0 / 755 | 16,668 | 11,208 | 0 |
+
+The device eviction counter never advanced. Process swap stayed at zero.
+The cutoff changes how much image data we copy to system memory. At
+256 KiB, 4,507 snapshots smaller than 1 MiB accounted for 3,531 MiB
+before compression and 298 MiB afterwards, summed over the run. The
+renderer restored 967 MiB from 1,298 such snapshots. At 128 KiB, it
+saved 4,563 and restored 1,044 MiB from 1,384. Canceled readbacks can
+also move data.
+
+For each run we measured the 1,872 intervals after present 7,600 and
+excluded those ending within two presents of a capture. This left
+1,852 intervals per run.
+
+| Minimum | FPS | 95th percentile (ms) | 99th percentile (ms) | Worst (ms) | Intervals over 200 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 MiB | 15.38 | 88.52 | 108.94 | 597.96 | 3 |
+| 256 KiB | 15.18 | 88.67 | 109.58 | 230.74 | 1 |
+| 128 KiB | 15.39 | 87.27 | 102.92 | 218.46 | 1 |
+
+The largest improvement came between presents 8,600 and 8,800, with
+no scheduled capture. The worst interval dropped from 598 ms to 113
+and 110 ms. The stall at 8,236 remained in all three runs. Including
+the scheduled captures puts the 128 KiB run's worst late interval at
+287 ms, one present after a capture.
+
+Across the 5,647 measured intervals after present 3,800, throughput
+was 16.31, 15.89 and 16.25 FPS in table order. The total draw count
+varied from 11.31 to 12.63 million over the complete runs. There was
+only one trial per cutoff and the timing differences do not establish
+an optimal size. None of the three trials met the 16.67 ms budget in
+any of the 1,852 late intervals.
+
 ## Counting samples through empty intervals
 
 A reset starts guest counting. A Vulkan query starts only when the next
