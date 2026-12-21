@@ -1687,6 +1687,7 @@ impl Renderer {
         // Reports a condition reads resolve outside the pass; the condition
         // then begins inside it (a pass change ends one begun there).
         self.prepare_condition()?;
+        self.prepare_sample_draw();
         self.begin_rendering(
             draw.colors,
             draw.color_levels,
@@ -1696,8 +1697,9 @@ impl Renderer {
                 .map(|key| (key, draw.depth_level, draw.depth_layer)),
             area,
         )?;
-        self.apply_condition()?;
         let commands = self.recording_commands()?;
+        self.begin_sample_draw(commands)?;
+        self.apply_condition()?;
         // The device's function tables by reference (cloning them copies
         // hundreds of pointers per draw).
         // SAFETY: `self.gpu` stays in place for this call.
@@ -2629,6 +2631,7 @@ pub(crate) mod tests {
         if renderer.gpu.buffer_device_address {
             let scissor = draw.fixed.scissor;
             draw.fixed.scissor = [0, 0, 4, 4];
+            verify_deferred_queries(&mut renderer, &draw);
             verify_completed_counts(&mut renderer, &draw);
             draw.fixed.scissor = scissor;
             verify_pulled_vertex_positions(&mut renderer, draw);
@@ -2638,10 +2641,53 @@ pub(crate) mod tests {
         renderer.destroy_program(program).unwrap();
     }
 
+    fn verify_deferred_queries(renderer: &mut Renderer, draw: &Draw<'_>) {
+        renderer.flush().unwrap();
+        let (buffer, _) = renderer.resident_buffer(98, 96).unwrap();
+        // Enable counting during a pass begun without a query pool.
+        renderer.draw(draw).unwrap();
+        assert!(renderer.pass_open());
+        renderer.samples_reset().unwrap();
+        renderer.samples_report(buffer, 0, 10).unwrap();
+        assert_eq!(renderer.sample_queries_used(), 0);
+        renderer.draw(draw).unwrap();
+        renderer.samples_report(buffer, 16, 11).unwrap();
+        renderer.samples_report(buffer, 32, 12).unwrap();
+        assert_eq!(renderer.sample_queries_used(), 1);
+        renderer.draw(draw).unwrap();
+        assert_eq!(renderer.sample_queries_used(), 2);
+        renderer.flush().unwrap();
+
+        // The first report carries the preceding total. A reset followed
+        // by a report starts at zero even though it has no query either.
+        renderer.samples_report(buffer, 48, 13).unwrap();
+        renderer.samples_reset().unwrap();
+        renderer.samples_report(buffer, 64, 14).unwrap();
+        assert_eq!(renderer.sample_queries_used(), 0);
+        renderer.draw(draw).unwrap();
+        renderer.samples_report(buffer, 80, 15).unwrap();
+        assert_eq!(renderer.sample_queries_used(), 1);
+        let token = renderer.read_resident(98, 0, 96).unwrap();
+        renderer.flush().unwrap();
+        let data = renderer.take_reads(&[token]);
+        for (i, expected) in [0, 8, 8, 16, 0, 8].into_iter().enumerate() {
+            let pair = &data[&token][16 * i..16 * i + 16];
+            let actual = u64::from_le_bytes(pair[..8].try_into().unwrap());
+            if renderer.gpu.occlusion_query_precise {
+                assert_eq!(actual, expected);
+            } else {
+                assert_eq!(actual == 0, expected == 0);
+            }
+            assert_eq!(pair[8..], (10 + i as u64).to_le_bytes());
+        }
+    }
+
     // A strip covering the left half of a 4x4 single-sample target.
     fn verify_completed_counts(renderer: &mut Renderer, draw: &Draw<'_>) {
+        renderer.flush().unwrap();
         let (buffer, _) = renderer.resident_buffer(97, 64).unwrap();
         renderer.samples_reset().unwrap();
+        assert_eq!(renderer.sample_queries_used(), 0);
         renderer.draw(draw).unwrap();
         let first = renderer
             .tracked_sample_report(buffer, 0, 10)
@@ -2658,6 +2704,9 @@ pub(crate) mod tests {
             .tracked_sample_report(buffer, 32, 12)
             .unwrap()
             .unwrap();
+        // Only the two draws required queries. A pass change, reporting,
+        // and resetting without any more draws need no additional ones.
+        assert_eq!(renderer.sample_queries_used(), 2);
         assert_eq!(renderer.completed_sample_count(first), None);
         let token = renderer.read_resident(97, 0, 48).unwrap();
         renderer.flush().unwrap();

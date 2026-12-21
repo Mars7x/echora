@@ -722,6 +722,41 @@ small. The clearest benefit came when the two threads had been taking
 turns on a single logical CPU. All eight runs still had their longest
 interval at present 3,941.
 
+## Counting samples through empty intervals
+
+A reset starts guest counting. A Vulkan query starts only when the next
+draw can add samples. Echora [resets query slots outside rendering](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdResetQueryPool.html)
+and [ends each query](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdEndQuery.html)
+inside the pass that began it. A report ends the current segment. With
+no intervening draw, the next report gets the same total and its own
+timestamp. Internal clear draws do not contribute. Counting continues
+across passes and submissions.
+
+One local Radeon check issued 13,700 reports with 4,800 draws, repeated
+reports without a draw, and a reset. Readback matched all the expected
+counts and timestamps through query and submission rollover.
+
+The following runs used the same saved forest route and `d8c343fe`
+translation on the RX 9070 XT. Only the query scheduling changed. With
+`ECHORA_GPU_TIME=items` from present 4,000 through 4,655, the sum of
+non-overlapping GPU intervals fell from 23.58 to 21.68 ms per present.
+The intervals attributed to draws fell from 11.81 to 10.62 ms, with
+2,427 and 2,431 timed draw items per present. These timestamps cover
+submission work, including waits for prior commands. They add overhead
+and do not measure the full frame.
+
+| Forest presents 3,800–4,600 | Intervals | FPS before → after | p95 ms before → after | p99 ms before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Excluding a trace and its write | 775 | 15.18 → 15.71 | 81.64 → 81.20 | 99.18 → 95.17 |
+| With thumbnails | 800 | 15.72 → 15.71 | 80.01 → 81.65 | 94.68 → 92.70 |
+
+Movie playback ended at different present numbers in the opening.
+Aligning each run to the longest interval between presents 9,000 and
+10,400 put the same hitch at offset 318 in a repeat pair. It lasted
+181.2 and 178.1 ms. The 500 intervals from offset 150 to 650 averaged
+24.04 and 24.05 FPS. None of the intervals in the table or this opening
+window met 16.67 ms.
+
 ## Skipping draws after an occlusion report
 
 An occlusion report writes a sample count followed by a timestamp. The

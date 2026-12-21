@@ -4,18 +4,19 @@
 //! NVN counts samples that pass the depth and stencil tests from
 //! ResetCounter(SAMPLES_PASSED) on, and ReportCounter(SAMPLES_PASSED,
 //! address) writes the count so far (NVNcounterData: the counter, then a
-//! timestamp). Here one occlusion query is active from a reset until the
-//! next report or the end of the command buffer (queries cannot span
-//! command buffers): each report ends a segment and begins the next. A
-//! segment begun inside a rendering pass ends in it, and one begun outside
-//! ends before a pass begins, so a report inside a pass stays inside it
-//! (queries begun in a pass were reset before it). Reading a query's result waits for the work before it,
-//! so reports are not resolved one by one: a batch of them is resolved at
-//! once, before a condition is begun and before a submission (when the
-//! counts can next be read), by one copy of the batch's query results and
-//! one dispatch that sums each report's segments, then a copy of each sum
-//! to the guest's memory. Nothing waits for the GPU on the host: a
-//! condition on a report reads it with VK_EXT_conditional_rendering.
+//! timestamp). Counting stays enabled after the first reset. A Vulkan
+//! occlusion query begins at the first draw of a segment. It ends at a
+//! report, reset, internal raster clear or the end of that rendering pass.
+//! There is no query between passes or between consecutive reports with
+//! no draw. An empty segment adds zero samples, and each report still has
+//! its own destination, timestamp and place in the accumulation plan.
+//!
+//! Pending reports resolve together before a condition needs their
+//! results or the batch is submitted. One GPU dispatch adds up the
+//! segments and carries the running total across batches. It can write
+//! disjoint reports directly. Other destinations receive ordered copies.
+//! Conditional rendering can use these reports on the device. A guest CPU
+//! read still waits for the relevant submission to finish.
 
 use ash::vk;
 use echora_shader::spirv::{self, Function, Module, Type};
@@ -96,16 +97,13 @@ pub(crate) struct Occlusion {
     /// `i * QUERIES`; the next free one of each.
     fences: [vk::Fence; crate::renderer::SLOTS],
     next: [u32; crate::renderer::SLOTS],
-    /// The query counting now, in the command buffer being recorded, and
-    /// whether it began inside the open rendering pass.
+    /// Query begun at a draw inside the current rendering pass.
     active: Option<u32>,
-    active_inside: bool,
     /// Each slot's queries below this are reset (and those from `next`
     /// on unused), so one can begin inside a rendering pass.
     reset_upto: [u32; crate::renderer::SLOTS],
-    /// Counting resumes in the next command buffer (a segment ended at a
-    /// submission).
-    resume: bool,
+    /// The guest counter stays enabled across passes and submissions.
+    counting: bool,
     /// The batch: its first query, the first query since a reset in it (if
     /// one was), its reports, and the end of its ended segments.
     batch_from: u32,
@@ -153,9 +151,8 @@ impl Occlusion {
             fences,
             next: [0; crate::renderer::SLOTS],
             active: None,
-            active_inside: false,
             reset_upto: [0; crate::renderer::SLOTS],
-            resume: false,
+            counting: false,
             batch_from: 0,
             reset_from: None,
             pending: Vec::new(),
@@ -282,30 +279,15 @@ impl Occlusion {
         self.next[slot] < QUERIES && self.plan_next[slot] + self.pending.len() as u32 + 2 < PLANS
     }
 
-    /// Start a segment with the slot's next query (the slot has room):
-    /// reset first outside a rendering pass; `inside` one, it was reset
-    /// ahead (`can_begin_inside`).
-    fn begin(
-        &mut self,
-        device: &ash::Device,
-        commands: vk::CommandBuffer,
-        fence: vk::Fence,
-        inside: bool,
-    ) {
+    /// Start a segment with the next query reserved before rendering.
+    fn begin(&mut self, device: &ash::Device, commands: vk::CommandBuffer, fence: vk::Fence) {
         let slot = self.slot(fence);
         let query = slot as u32 * QUERIES + self.next[slot];
         self.next[slot] += 1;
-        // SAFETY: recording; the query is this slot's and unused since the
-        // slot's queries were last freed (reset here outside a pass, or
-        // ahead by `reset_ahead` for one inside).
-        unsafe {
-            if !inside {
-                device.cmd_reset_query_pool(commands, self.pool, query, 1);
-            }
-            device.cmd_begin_query(commands, self.pool, query, self.control);
-        }
+        // SAFETY: recording inside a rendering pass. reset_ahead reset
+        // this query before the pass and can_begin_inside checked it.
+        unsafe { device.cmd_begin_query(commands, self.pool, query, self.control) };
         self.active = Some(query);
-        self.active_inside = inside;
     }
 
     /// Whether a report waiting to be written (`resolve`) goes to the
@@ -346,8 +328,8 @@ impl Occlusion {
         self.reset_upto[slot] = to;
     }
 
-    /// End the active segment (in the pass it began in, or outside one if
-    /// it began outside); it joins the batch.
+    /// End an active segment in the pass where it began and add it
+    /// to the batch.
     fn end(&mut self, device: &ash::Device, commands: vk::CommandBuffer) {
         if let Some(query) = self.active.take() {
             // SAFETY: recording where the query began; it is active.
@@ -598,8 +580,8 @@ impl Renderer {
     /// Rotate submissions before an operation that can open or close passes
     /// or add a report. Resolved plans stay mapped until their fence signals.
     pub(crate) fn reserve_occlusion_space(&mut self) -> Result<(), String> {
-        // A draw can end a pass, resolve reports for its condition, then
-        // open another pass. Each of those can start a new segment.
+        // Leave room for the next draw's query, a report, a condition
+        // resolving pending reports, and the total at submission.
         const HEADROOM: usize = 8;
         if let Some(occlusion) = &self.occlusion {
             let slot = occlusion.slot(self.current_fence());
@@ -624,107 +606,73 @@ impl Renderer {
         Ok(self.occlusion.as_mut().expect("made above"))
     }
 
-    /// End the active segment and begin the next within the reserved slot.
-    fn next_segment(&mut self, begin: bool) -> Result<(), String> {
-        // Inside a rendering pass when the active segment began in it and
-        // the next can (no resolve, its query reset ahead).
-        if self.pass_open() {
-            let fence = self.current_fence();
-            // SAFETY: `self.gpu` stays in place for this call.
-            let gpu = unsafe { self.detached_gpu() };
-            let device = &gpu.device;
-            let commands = self.recording_commands()?;
-            let occlusion = self.occlusion()?;
-            if (occlusion.active.is_none() || occlusion.active_inside)
-                && (!begin || occlusion.can_begin_inside(fence))
-            {
-                occlusion.end(&device, commands);
-                if begin {
-                    occlusion.resume = false;
-                    occlusion.begin(&device, commands, fence, true);
-                }
-                return Ok(());
-            }
-        }
-        let commands = self.commands()?;
+    /// A report or reset needs a place in submission order even if there
+    /// have been no draws. End only the segment that has actually started.
+    fn finish_sample_segment(&mut self) -> Result<(), String> {
+        let commands = self.recording_commands()?;
         self.occlusion()?;
-        self.next_segment_outside(commands, begin)
+        self.end_sample_segment(commands);
+        Ok(())
     }
 
-    /// `next_segment` outside a rendering pass (the occlusion state made).
-    fn next_segment_outside(
-        &mut self,
-        commands: vk::CommandBuffer,
-        begin: bool,
-    ) -> Result<(), String> {
-        let fence = self.current_fence();
-        // SAFETY: `self.gpu` stays in place for this call.
+    pub(crate) fn end_sample_segment(&mut self, commands: vk::CommandBuffer) {
+        // SAFETY: self.gpu stays in place for this call.
         let gpu = unsafe { self.detached_gpu() };
-        let device = &gpu.device;
-        let occlusion = self.occlusion.as_mut().expect("made by the caller");
-        occlusion.end(&device, commands);
-        if begin {
-            if !occlusion.has_room(fence) {
-                return Err("occlusion slot exhausted while recording".into());
+        if let Some(queries) = self.occlusion.as_mut() {
+            queries.end(&gpu.device, commands);
+        }
+    }
+
+    /// A counter can be enabled partway through a pass, and an unusually
+    /// long pass can use up its pre-reset queries. Close the pass in either
+    /// case so that we can reset more before the next draw.
+    pub(crate) fn prepare_sample_draw(&mut self) {
+        if self.pass_open()
+            && self.occlusion.as_ref().is_some_and(|queries| {
+                queries.counting
+                    && queries.active.is_none()
+                    && !queries.can_begin_inside(self.current_fence())
+            })
+        {
+            self.end_pass();
+        }
+    }
+
+    /// Queries must be reset outside rendering, before a draw starts one.
+    pub(crate) fn prepare_sample_queries(&mut self, commands: vk::CommandBuffer) {
+        let fence = self.current_fence();
+        // SAFETY: self.gpu stays in place for this call.
+        let gpu = unsafe { self.detached_gpu() };
+        if let Some(queries) = self.occlusion.as_mut()
+            && queries.counting
+        {
+            queries.reset_ahead(&gpu.device, commands, fence);
+        }
+    }
+
+    /// Only a guest draw can add passing samples. Keep counting enabled
+    /// over empty intervals without issuing a query for any of them.
+    pub(crate) fn begin_sample_draw(&mut self, commands: vk::CommandBuffer) -> Result<(), String> {
+        let fence = self.current_fence();
+        // SAFETY: self.gpu stays in place for this call.
+        let gpu = unsafe { self.detached_gpu() };
+        if let Some(queries) = self.occlusion.as_mut()
+            && queries.counting
+            && queries.active.is_none()
+        {
+            if !queries.can_begin_inside(fence) {
+                return Err("occlusion query was not reserved before rendering".into());
             }
-            occlusion.resume = false;
-            occlusion.begin(&device, commands, fence, false);
+            queries.begin(&gpu.device, commands, fence);
         }
         Ok(())
     }
 
-    /// Before a rendering pass begins (outside it): queries are reset
-    /// ahead for segments inside it, and a segment counting ends, for the
-    /// next to begin inside (`occlusion_pass_begun`). True when one did.
-    pub(crate) fn occlusion_pass_begins(&mut self, commands: vk::CommandBuffer) -> bool {
-        let fence = self.current_fence();
-        // SAFETY: `self.gpu` stays in place for this call.
-        let gpu = unsafe { self.detached_gpu() };
-        let device = &gpu.device;
-        let Some(occlusion) = self.occlusion.as_mut() else {
-            return false;
-        };
-        occlusion.reset_ahead(&device, commands, fence);
-        if occlusion.active.is_some() && occlusion.can_begin_inside(fence) {
-            occlusion.end(&device, commands);
-            return true;
-        }
-        // Otherwise (no room) the segment spans the pass; a report in it
-        // ends the pass first.
-        false
-    }
-
-    /// After a rendering pass began: counting goes on inside it.
-    pub(crate) fn occlusion_pass_begun(&mut self, commands: vk::CommandBuffer) {
-        let fence = self.current_fence();
-        // SAFETY: `self.gpu` stays in place for this call.
-        let gpu = unsafe { self.detached_gpu() };
-        let device = &gpu.device;
-        if let Some(occlusion) = self.occlusion.as_mut() {
-            occlusion.begin(&device, commands, fence, true);
-        }
-    }
-
-    /// Before a rendering pass ends: a segment begun inside it ends there.
-    /// True when one did (`occlusion_pass_ended` begins the next).
-    pub(crate) fn occlusion_pass_ends(&mut self, commands: vk::CommandBuffer) -> bool {
-        // SAFETY: `self.gpu` stays in place for this call.
-        let gpu = unsafe { self.detached_gpu() };
-        let device = &gpu.device;
-        match self.occlusion.as_mut() {
-            Some(occlusion) if occlusion.active.is_some() && occlusion.active_inside => {
-                occlusion.end(&device, commands);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// After a rendering pass ended a segment, counting goes on outside.
-    pub(crate) fn occlusion_pass_ended(&mut self, commands: vk::CommandBuffer) {
-        if let Err(error) = self.next_segment_outside(commands, true) {
-            self.fatal.get_or_insert(error);
-        }
+    #[cfg(test)]
+    pub(crate) fn sample_queries_used(&self) -> u32 {
+        self.occlusion.as_ref().map_or(0, |queries| {
+            queries.next[queries.slot(self.current_fence())]
+        })
     }
 
     /// Internal raster operations implementing attachment clears are
@@ -733,30 +681,27 @@ impl Renderer {
         &mut self,
         record: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
-        let counting = self
+        if !self
             .occlusion
             .as_ref()
-            .is_some_and(|queries| queries.active.is_some() || queries.resume);
-        if !counting {
+            .is_some_and(|queries| queries.counting)
+        {
             return record(self);
         }
-        self.reserve_occlusion_space()?;
-        self.next_segment(false)?;
-        self.occlusion.as_mut().expect("counting").resume = false;
+        self.finish_sample_segment()?;
+        self.occlusion.as_mut().expect("counting").counting = false;
         let result = record(self);
-        let resumed = self.next_segment(true);
-        result.and(resumed)
+        self.occlusion.as_mut().expect("counting").counting = true;
+        result
     }
 
     /// ResetCounter(SAMPLES_PASSED): the count restarts from 0 here.
     pub fn samples_reset(&mut self) -> Result<(), String> {
         self.reserve_occlusion_space()?;
-        self.next_segment(false)?;
-        let occlusion = self.occlusion.as_mut().expect("made by next_segment");
-        occlusion.reset_from = Some(occlusion.ended);
-        self.next_segment(true)?;
-        let occlusion = self.occlusion.as_mut().expect("made by next_segment");
-        occlusion.reset_from = occlusion.active;
+        self.finish_sample_segment()?;
+        let queries = self.occlusion.as_mut().expect("counter initialized");
+        queries.reset_from = Some(queries.ended);
+        queries.counting = true;
         Ok(())
     }
 
@@ -802,11 +747,9 @@ impl Renderer {
             return Err("a samples-passed report must be four-byte aligned".into());
         }
         self.reserve_occlusion_space()?;
-        let counting = self.occlusion()?.active.is_some();
-        let resume = self.occlusion()?.resume;
-        self.next_segment(false)?;
+        self.finish_sample_segment()?;
         let destination = self.report_destination(buffer, offset);
-        let occlusion = self.occlusion.as_mut().expect("made by next_segment");
+        let occlusion = self.occlusion.as_mut().expect("counter initialized");
         let id = if track {
             occlusion.history.issue()
         } else {
@@ -822,14 +765,10 @@ impl Renderer {
             offset,
             timestamp,
         });
-        if counting || resume {
-            self.next_segment(true)?;
-        }
         Ok(id)
     }
 
-    /// Write the batch's reports (outside a rendering pass, before a
-    /// condition begins): counting goes on in a new segment.
+    /// Write pending reports outside rendering before a condition begins.
     pub(crate) fn occlusion_resolve(&mut self, commands: vk::CommandBuffer) {
         let fence = self.current_fence();
         // SAFETY: `self.gpu` stays in place for this call.
@@ -838,49 +777,31 @@ impl Renderer {
         if let Some(occlusion) = self.occlusion.as_mut()
             && !occlusion.pending.is_empty()
         {
-            let counting = occlusion.active.is_some();
-            occlusion.end(&device, commands);
+            debug_assert!(occlusion.active.is_none());
             let direct = occlusion.resolve(&device, commands, fence);
-            if counting && occlusion.has_room(fence) {
-                occlusion.begin(&device, commands, fence, false);
-            } else if counting {
-                occlusion.resume = true;
-            }
             self.stat("stat: reports stored by resolve shader", direct as u64);
         }
     }
 
-    /// Before a command buffer ends (outside rendering and conditions): a
-    /// segment counting in it ends there, to resume in the next, and the
-    /// batch is resolved.
+    /// Resolve the batch after the last pass and any condition have
+    /// ended. Counting resumes at the next guest draw.
     pub(crate) fn occlusion_before_submit(&mut self, commands: vk::CommandBuffer) {
         let fence = self.current_fence();
         // SAFETY: `self.gpu` stays in place for this call.
         let gpu = unsafe { self.detached_gpu() };
         let device = &gpu.device;
         if let Some(occlusion) = self.occlusion.as_mut() {
-            if occlusion.active.is_some() {
-                occlusion.end(&device, commands);
-                occlusion.resume = true;
-            }
+            debug_assert!(occlusion.active.is_none());
             let direct = occlusion.resolve(&device, commands, fence);
             self.stat("stat: reports stored by resolve shader", direct as u64);
         }
     }
 
-    /// When a slot begins recording (its fence signalled): its queries
-    /// are free, and a segment interrupted by the last submission resumes.
-    pub(crate) fn occlusion_after_begin(&mut self, commands: vk::CommandBuffer) {
+    /// The fence signalled before we began recording this slot again.
+    pub(crate) fn occlusion_after_begin(&mut self) {
         let fence = self.current_fence();
-        // SAFETY: `self.gpu` stays in place for this call.
-        let gpu = unsafe { self.detached_gpu() };
-        let device = &gpu.device;
         if let Some(occlusion) = self.occlusion.as_mut() {
             occlusion.slot_reused(fence);
-            if occlusion.resume {
-                occlusion.resume = false;
-                occlusion.begin(&device, commands, fence, false);
-            }
         }
     }
 }
