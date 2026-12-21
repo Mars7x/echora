@@ -193,6 +193,29 @@ On a Radeon RX 9070 XT with RADV 26.2.7, two runs in each mode averaged
 The number of shared buffers per submission fell from 846–849 to 97–99.
 Draw counts varied from 201,301 to 208,081 across the four runs.
 
+**Memory traffic**
+
+Use `ECHORA_PROFILE_FROM=N` with `ECHORA_STOP_PRESENT=M` on the same
+route. Divide each total in `nvn.gpu_notes` by the actual number of
+presents after N. Start with captures off. The counters describe logical
+work requested by replay. Neither the staging buffer's memory type nor
+the number of bytes reaching a physical bus can be inferred from them.
+
+| Counter | Meaning |
+|---|---|
+| `stat: ring uploads` | Successful writes into the staging ring. A large upload may need several writes. |
+| `stat: ring upload bytes` | Bytes supplied by the CPU, including initialized padding inside descriptors. Gaps between allocations are excluded. |
+| `stat: resident upload bytes` | Portion of ring uploads destined for resident pool buffers. |
+| `stat: ring readback bytes` | Bytes queued for the CPU through the ring. Includes captures and archive requests that may later be canceled. |
+| `stat: resident readback bytes` | Portion of ring readbacks from resident buffers. Packed batches count the requested ranges, including repeated ranges. |
+| `stat: target archive readback bytes` | Portion of ring readbacks requested for inactive targets, before compression. |
+| `stat: dma-buf bytes imported` | Size of successful Linux imports. Mapping the same pages twice counts twice. Sharing pages does not itself copy their contents. |
+
+The rows for resident data and archives are subsets of the ring totals.
+A pool flush only notifies the runtime about a range. A wait for
+copy-back can include previously queued GPU work. Check resident memory
+and paging separately when investigating a slowdown.
+
 **Capturing**
 
 | Variable | Effect |

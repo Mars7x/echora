@@ -673,6 +673,10 @@ pub struct Renderer {
     /// per draw: hashing and comparing the names' bytes showed in the
     /// replay thread's profile). Folded into `stats` by `take_stats`.
     pub(crate) counts: FastMap<crate::pool::StatName, u64>,
+    // Thousands of small uniform uploads per present. Count these
+    // directly and fold them into the named statistics once per report.
+    pub(crate) staged_uploads: u64,
+    pub(crate) staged_upload_bytes: u64,
     /// Rendering passes ended, by the source line that ended them (for
     /// the statistics: a pass that ends between draws costs a store and
     /// load of every attachment).
@@ -1367,6 +1371,8 @@ impl Renderer {
             },
             stats: FastMap::default(),
             counts: FastMap::default(),
+            staged_uploads: 0,
+            staged_upload_bytes: 0,
             pass_ends: FastMap::default(),
             debug_buffers: Vec::new(),
             loop_trace_buffers: Vec::new(),
@@ -2335,6 +2341,8 @@ impl Renderer {
                 self.slot.ring.slice_mut(offset as usize, piece as usize),
             );
             self.copy_to_resident(key, at + done, source, offset, piece)?;
+            self.note_upload(piece);
+            self.stat("stat: resident upload bytes", piece);
             done += piece;
         }
         Ok(())
@@ -2583,6 +2591,7 @@ impl Renderer {
                 }
             }
             read(self, base, total, first, &ranges[first..last]);
+            self.stat("stat: resident readback bytes", total);
             first = last;
         }
         Ok(())
@@ -2609,6 +2618,11 @@ impl Renderer {
             .ok_or_else(|| format!("{size} bytes do not fit an empty ring"))
     }
 
+    fn note_upload(&mut self, bytes: u64) {
+        self.staged_uploads += 1;
+        self.staged_upload_bytes += bytes;
+    }
+
     pub(crate) fn ring_upload(
         &mut self,
         bytes: &[u8],
@@ -2618,13 +2632,16 @@ impl Renderer {
         if size > RING_SIZE {
             return Err(format!("{size}-byte upload exceeds the ring"));
         }
-        if let Some(placed) = self.slot.upload(bytes, alignment) {
-            return Ok(placed);
-        }
-        self.flush()?;
-        self.slot
-            .upload(bytes, alignment)
-            .ok_or_else(|| format!("{size} bytes do not fit an empty ring"))
+        let placed = if let Some(placed) = self.slot.upload(bytes, alignment) {
+            placed
+        } else {
+            self.flush()?;
+            self.slot
+                .upload(bytes, alignment)
+                .ok_or_else(|| format!("{size} bytes do not fit an empty ring"))?
+        };
+        self.note_upload(size);
+        Ok(placed)
     }
 
     /// `ring_upload` of `size` bytes that `fill` writes in place in the
@@ -2642,9 +2659,12 @@ impl Renderer {
         if !self.slot.ring_fits(size, alignment) {
             self.flush()?;
         }
-        self.slot
+        let placed = self
+            .slot
             .upload_with(size, alignment, fill)?
-            .ok_or_else(|| format!("{size} bytes do not fit an empty ring"))
+            .ok_or_else(|| format!("{size} bytes do not fit an empty ring"))?;
+        self.note_upload(size);
+        Ok(placed)
     }
 
     /// Upload a descriptor's bytes and initialize the rest of its range.
@@ -2709,6 +2729,7 @@ impl Renderer {
         let token = self.next_read_token;
         self.next_read_token += 1;
         self.slot.defer_read(token, offset, length);
+        self.stat("stat: ring readback bytes", length as u64);
         token
     }
 
@@ -5365,6 +5386,9 @@ impl Renderer {
             }
             return Ok(None);
         }
+        // Imports expose existing pages. They can overlap or replace an
+        // earlier import and contribute no bytes to the staging counters.
+        self.stat("stat: dma-buf bytes imported", span);
         Ok(Some((buffer, memory)))
     }
 
@@ -5919,6 +5943,7 @@ impl Renderer {
         }
         let image = target.image;
         let token = self.queue_target_archive_read(key)?;
+        self.stat("stat: target archive readback bytes", size);
         self.pending_archives.insert(
             key,
             PendingArchive {
@@ -10521,6 +10546,37 @@ mod tests {
     }
 
     #[test]
+    fn upload_statistics_count_successful_payloads_once_without_alignment_gaps() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        renderer.take_stats();
+        renderer.ring_upload(&[7; 3], 16).unwrap();
+        let (_, offset) = renderer
+            .ring_upload_with(5, 256, |bytes| {
+                bytes.fill(1);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(offset % 256, 0);
+        assert!(
+            renderer
+                .ring_upload_with(8, 16, |_| Err("no data".into()))
+                .is_err()
+        );
+        let stats = renderer.take_stats();
+        assert_eq!(stats["stat: ring uploads"], 2);
+        assert_eq!(stats["stat: ring upload bytes"], 8);
+        let empty = renderer.take_stats();
+        assert!(!empty.contains_key("stat: ring uploads"));
+        assert!(!empty.contains_key("stat: ring upload bytes"));
+        let (_, _, padded) = renderer.ring_upload_padded(&[1; 3]).unwrap();
+        let stats = renderer.take_stats();
+        assert_eq!(stats["stat: ring uploads"], 1);
+        assert_eq!(stats["stat: ring upload bytes"], padded);
+    }
+
+    #[test]
     fn resident_readback_batches_keep_ranges_in_order() {
         let Some(mut renderer) = renderer() else {
             return;
@@ -10573,6 +10629,12 @@ mod tests {
             [&bytes[7..10], &bytes[2..7], &bytes[7..10]].concat()
         );
         assert_eq!(renderer.take_reads(&[other])[&other], bytes[16..20]);
+        let stats = renderer.take_stats();
+        assert_eq!(stats["stat: ring uploads"], 1);
+        assert_eq!(stats["stat: ring upload bytes"], 32);
+        assert_eq!(stats["stat: resident upload bytes"], 32);
+        assert_eq!(stats["stat: resident readback bytes"], 4 + 3 + 5 + 3);
+        assert_eq!(stats["stat: ring readback bytes"], 4 + 3 + 5 + 3);
     }
 
     #[test]
@@ -10726,6 +10788,9 @@ mod tests {
             .share_packed_spans(backing.as_raw_fd(), &ranges, page * 4)
             .unwrap()
             .unwrap();
+        let stats = renderer.take_stats();
+        assert_eq!(stats["stat: dma-buf bytes imported"], page * 5);
+        assert!(!stats.contains_key("stat: ring upload bytes"));
         let output = renderer
             .host_buffer(page * 4, vk::BufferUsageFlags::TRANSFER_DST)
             .unwrap();
@@ -12711,6 +12776,10 @@ mod tests {
         renderer.flush().unwrap();
         renderer.finish_target_archives().unwrap();
         assert!(renderer.archived_targets.is_empty());
+        let stats = renderer.take_stats();
+        assert_eq!(stats["stat: target archive readback bytes"], 512 * 512 * 4);
+        assert_eq!(stats["stat: ring readback bytes"], 512 * 512 * 4);
+        assert!(!stats.contains_key("stat: inactive target image bytes archived"));
         assert_eq!(renderer.pending_archive_bytes, 0);
         assert_eq!(
             renderer.read_target_bytes(key, 4).unwrap(),
