@@ -557,6 +557,37 @@ on the same route. Divide totals by 855. Check the route before
 comparing timings. Loading duration varied across these runs, but each
 had its longest measured frame at present 3,941.
 
+### Copying inactive images once on the host
+
+An experiment changed where the GPU wrote an inactive image. In the
+usual path the GPU writes into a readback ring, then the CPU copies the
+bytes to a vector for the compression worker. The alternative gave that
+worker a cached, mapped transfer buffer once the GPU completed the copy.
+It recycled the buffer after compression or cancellation. This saves
+one host copy. Both paths still transfer the image from the GPU.
+
+One diagnostic executable based on `d8c343fe` ran the same inputs four
+times, starting the counters at present 3,800. The first pair stopped
+at 6,032. The second stopped at 4,655 and reversed the order. The
+readback column counts bytes queued for image archives per present,
+including copies subsequently cancelled. Flush is the time per present
+inside `Renderer::flush` to obtain resident buffer results. The flush
+can also wait for earlier image work. Its duration is already included
+in the frame timings.
+
+| Intervals | Path | Readback MiB | Flush ms | FPS | p95 ms | Maximum ms |
+|---:|---|---:|---:|---:|---:|---:|
+| 2,232 | Ring | 7.94 | 2.16 | 18.31 | 80.61 | 244.47 |
+| 2,232 | Direct | 7.80 | 1.23 | 18.19 | 79.50 | 1,151.40 |
+| 855 | Direct | 11.45 | 1.77 | 16.05 | 80.69 | 188.11 |
+| 855 | Ring | 11.75 | 2.55 | 15.69 | 81.40 | 209.09 |
+
+The direct path spent less time in the flush in both pairs, with mixed
+results for throughput. The 1,151 ms interval ended at present 3,866
+and did not recur on the shorter run. Its cause is unresolved. Across
+all four runs, none of the 800 village intervals from 3,800 to 4,600
+met the 16.67 ms budget. These measurements support keeping the ring.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
