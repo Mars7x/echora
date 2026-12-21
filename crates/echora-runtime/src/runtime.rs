@@ -2886,6 +2886,14 @@ impl Machine {
         let zstd_streams = self
             .zstd_offlock
             .then(|| std::sync::Mutex::new(std::mem::take(&mut self.zstd_streams)));
+        // Each thread sets its own affinity on entry. Leave the machine
+        // thread's inherited mask intact, even when a spawn fails.
+        let placement = replay_core
+            .as_ref()
+            .and_then(|_| crate::host_cores::reserved());
+        let worker_cpus = placement.as_ref().map(|p| p.others.as_slice());
+        let replay_cpus = placement.as_ref().map(|p| p.kept.as_slice());
+        self.nvn.archive_cpus = worker_cpus.map(<[usize]>::to_vec);
         let nvn = parking_lot::Mutex::new(std::mem::replace(&mut self.nvn, placeholder));
         let shared = Shared {
             machine: std::sync::Mutex::new(&mut *self),
@@ -2913,13 +2921,6 @@ impl Machine {
             replay_idle: parking_lot::Condvar::new(),
             replay_failed: std::sync::Mutex::new(None),
         };
-        // Each thread sets its own affinity on entry. Leave the machine
-        // thread's inherited mask intact, even when a spawn fails.
-        let placement = replay_core
-            .as_ref()
-            .and_then(|_| crate::host_cores::reserved());
-        let worker_cpus = placement.as_ref().map(|p| p.others.as_slice());
-        let replay_cpus = placement.as_ref().map(|p| p.kept.as_slice());
         let finished: Vec<(Core, Option<Trap>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = cores
                 .into_iter()
@@ -2987,6 +2988,8 @@ impl Machine {
             finished
         });
         let mut renderer = shared.nvn.into_inner();
+        // An unused startup mask belongs to this run alone.
+        renderer.archive_cpus = None;
         if let Some(streams) = shared.zstd_streams {
             self.zstd_streams = streams
                 .into_inner()
