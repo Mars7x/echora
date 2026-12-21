@@ -35,7 +35,8 @@ pub struct Program {
     /// A stage reads the texture pool: set 1 is the renderer's pool set
     /// (`Renderer::bind_pool`).
     pub(crate) pool: bool,
-    dynamic_uniforms: Vec<u32>,
+    /// Dynamic offset positions in the order uniforms occur in stages.
+    dynamic_uniforms: Vec<usize>,
     /// Each texture binding's (in descriptor order) last guest texture
     /// upload and its resolved descriptor (`TextureMemo`).
     texture_memo: std::sync::Mutex<Vec<Option<TextureMemo>>>,
@@ -55,6 +56,22 @@ struct TextureMemo {
     upload: TextureRevision,
     sampler: Sampler,
     info: vk::DescriptorImageInfo,
+}
+
+/// Vulkan consumes the offsets of a set in increasing binding order.
+/// The descriptor walk follows stage order instead. Keep the destination
+/// of each uniform in that walk, regardless of the gaps between bindings.
+fn uniform_slots(bindings: &[u32]) -> Vec<usize> {
+    let mut sorted = bindings.to_vec();
+    sorted.sort_unstable();
+    bindings
+        .iter()
+        .map(|binding| {
+            sorted
+                .binary_search(binding)
+                .expect("binding belongs to this set")
+        })
+        .collect()
 }
 
 /// Bytes of the recompiler's rescaling push constants (RescalingLayout:
@@ -816,13 +833,15 @@ impl Renderer {
             .all(|stage| stage.stage != echora_shader_abi::Stage::Compute)
             && !std::env::var_os("ECHORA_DYNAMIC_UNIFORMS").is_some_and(|value| value == "0")
         {
-            dynamic_uniforms.extend(descriptors.iter().filter_map(|(descriptor, _)| {
-                (descriptor.kind() == DescriptorKind::UniformBuffer).then_some(descriptor.binding)
-            }));
-            if dynamic_uniforms.len() <= self.gpu.dynamic_uniform_limit as usize {
-                dynamic_uniforms.sort_unstable();
-            } else {
-                dynamic_uniforms.clear();
+            let bindings: Vec<_> = descriptors
+                .iter()
+                .filter_map(|(descriptor, _)| {
+                    (descriptor.kind() == DescriptorKind::UniformBuffer)
+                        .then_some(descriptor.binding)
+                })
+                .collect();
+            if bindings.len() <= self.gpu.dynamic_uniform_limit as usize {
+                dynamic_uniforms = uniform_slots(&bindings);
             }
         }
         let layout = self
@@ -1463,6 +1482,7 @@ impl Renderer {
         let mut dynamic_offsets = std::mem::take(&mut scratch.dynamic_offsets);
         dynamic_offsets.clear();
         dynamic_offsets.resize(program.dynamic_uniforms.len(), 0);
+        let mut slots = program.dynamic_uniforms.iter();
         let mut textures = scratch.textures.drain(..);
         let mut buffer_plans = plans.drain(..);
         for (stage_index, stage) in program.stages.iter().enumerate() {
@@ -1499,10 +1519,8 @@ impl Renderer {
                         if dynamic_offsets.is_empty() {
                             DescriptorSource::Buffer(vk::DescriptorType::UNIFORM_BUFFER, info)
                         } else {
-                            // Vulkan consumes dynamic offsets in binding order.
-                            let slot = program
-                                .dynamic_uniforms
-                                .binary_search(&descriptor.binding)
+                            let &slot = slots
+                                .next()
                                 .expect("program layout includes this uniform binding");
                             dynamic_offsets[slot] = offset as u32;
                             info.offset = 0;
@@ -2233,6 +2251,18 @@ pub(crate) mod tests {
             push_fields: 0,
             texture_pool_bindings: 0,
         })
+    }
+
+    #[test]
+    fn dynamic_offsets_follow_binding_order_across_stages() {
+        assert!(super::uniform_slots(&[]).is_empty());
+        // Different stages can interleave and leave gaps.
+        let slots = super::uniform_slots(&[19, 2, 0, u32::MAX, 5]);
+        let mut offsets = [0; 5];
+        for (slot, offset) in slots.into_iter().zip([256, 512, 768, 1024, 1280]) {
+            offsets[slot] = offset;
+        }
+        assert_eq!(offsets, [768, 512, 1280, 256, 1024]);
     }
 
     #[test]
