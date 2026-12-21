@@ -1529,13 +1529,10 @@ impl Renderer {
             if self.slot.condition_active && self.slot.condition_inside {
                 self.end_condition();
             }
-            let counting = self.occlusion_pass_ends(self.slot.commands);
+            self.end_sample_segment(self.slot.commands);
             self.slot.open_pass = None;
             // SAFETY: recording, inside the pass begun by `begin_rendering`.
             unsafe { self.gpu.device.cmd_end_rendering(self.slot.commands) };
-            if counting {
-                self.occlusion_pass_ended(self.slot.commands);
-            }
         }
     }
 
@@ -1585,7 +1582,7 @@ impl Renderer {
                     )
                 };
             }
-            self.occlusion_after_begin(self.slot.commands);
+            self.occlusion_after_begin();
         }
         Ok(self.slot.commands)
     }
@@ -8499,14 +8496,10 @@ impl Renderer {
                 info = info.stencil_attachment(depth_attachment);
             }
         }
-        // SAFETY: recording; attachments are live and in GENERAL layout.
         *self.stats.entry("stat: render passes begun").or_default() += 1;
-        let counting = self.occlusion_pass_begins(commands);
+        self.prepare_sample_queries(commands);
         // SAFETY: recording; attachments are live and in GENERAL layout.
         unsafe { self.gpu.device.cmd_begin_rendering(commands, &info) };
-        if counting {
-            self.occlusion_pass_begun(commands);
-        }
         self.slot.open_pass = Some(OpenPass {
             target_changes: self.target_changes,
             colors: color_bindings.collect(),
