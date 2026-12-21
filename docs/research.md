@@ -625,6 +625,67 @@ with the [Vulkan memory budget](https://docs.vulkan.org/refpages/latest/refpages
 over the same interval. The driver can change the budget as other
 applications use memory.
 
+### Distinguishing VRAM placement from migration
+
+A repeat with the same trained runner and checkpoint reached 9,472
+presents. We raised the test harness's RSS ceiling to 18 GiB while
+requiring at least 8 GiB available system memory. The game advanced
+through the conversation and wrote an autosave to the disposable
+copy. Later button presses started another conversation. This route
+does not establish performance in the next area.
+
+Over the final 1,872 intervals, the mean was 15.93 FPS and the 95th
+percentile was 87.01 ms. None met 16.67 ms. The slowest took 845.6 ms
+at present 8,733. The earlier dip at 8,000–8,100 did not recur
+there. That interval reached 15.33 FPS this time.
+
+We sampled the runner's GPU client and host memory every half second.
+Separately, from about present 5,850 to exit, we sampled two
+[AMDGPU device counters](https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/amdgpu/amdgpu_kms.c.html#757)
+and Linux memory statistics every 200 ms. We aligned the monotonic
+clock to the game's present times using progress messages every 100
+presents. Counter differences include the samples just outside each
+interval. They can include work by other processes. The two slowest
+windows below contained no scheduled captures.
+
+| Presents | FPS | Worst interval (ms) | TTM migration (MiB) | Compaction stalls | Memory pressure (ms) |
+|---|---:|---:|---:|---:|---:|
+| 7,600–8,200 | 17.54 | 112.5 | 0 | 0 | 0.0 |
+| 8,200–8,300 | 11.19 | 374.2 | 0 | 207 | 337.4 |
+| 8,300–8,600 | 16.52 | 127.1 | 0 | 0 | 0.2 |
+| 8,600–8,700 | 16.96 | 94.1 | 0 | 0 | 0.0 |
+| 8,700–8,800 | 9.63 | 845.6 | 21 | 254 | 1,187.7 |
+| 8,800–9,400 | 16.68 | 121.0 | 0 | 0 | 0.2 |
+
+The largest gap between requested and resident VRAM was 1,563.9 MiB
+near present 8,748. At that sample the runner requested 15,597.4 MiB
+and had 14,033.5 MiB resident. Resident GTT exceeded requested GTT by
+1,584.9 MiB. The gap was positive in 118 of 712 readings and the
+client's AMD evicted VRAM field stayed at zero. Process swap peaked at
+2.54 MiB, RSS at 15.87 GiB. Available system memory stayed above
+11 GiB.
+
+The [driver's TTM counters](https://codebrowser.dev/linux/linux/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.c.html#587)
+recorded 21 MiB of migration and zero new eviction events across
+the entire 210-second observation. These counters exclude ordinary
+uploads, readbacks and GPU access to system memory. A residency gap
+alone cannot quantify PCIe traffic.
+
+Both slow windows coincided with a rise in
+[Linux compaction stalls](https://docs.kernel.org/admin-guide/mm/transhuge.html)
+and [memory pressure](https://docs.kernel.org/accounting/psi.html).
+The latter is the increase in the system-wide memory `some` total,
+converted to milliseconds. It measures time with at least one task
+stalled on memory. We cannot assign that time to the game's main
+thread or add it to frame time.
+
+A separate instrumented run with the same guest code saw upload
+allocations near 5.4 GiB while render targets grew from 3.55 GiB at
+present 7,800 to 8.73 GiB at 8,710. Its worst interval took 3.97 s
+at 8,236. All eight client samples inside that interval showed full
+VRAM residency. Reducing peak live images is worth testing, but a
+second source of long stalls remains possible.
+
 ### CPU placement during image compression
 
 On Linux a [new thread inherits its creator’s CPU mask](https://man7.org/linux/man-pages/man3/pthread_setaffinity_np.3.html).
