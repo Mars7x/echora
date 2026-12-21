@@ -21,7 +21,6 @@ these separately; preserve their notices when redistributing builds.
 | `clap` | 4.6.7 | MIT OR Apache-2.0 |
 | `cpal` | 0.15.3 | Apache-2.0 |
 | `gilrs` | 0.11.2 | Apache-2.0 OR MIT |
-| `gpui` | 0.2.2 | Apache-2.0 |
 | `hex` | 0.4.3 | MIT OR Apache-2.0 |
 | `jiff` | 0.2.39 | Unlicense OR MIT |
 | `libc` | 0.2.189 | MIT OR Apache-2.0 |
@@ -87,12 +86,6 @@ The Linux launcher uses Skaera's Inter Variable (SIL Open Font License
 under `crates/skaera-widgets/assets` in the pinned Skaera source.
 `scripts/check-nothing-custom.sh` adapts Skiff's widget check and carries
 its MIT notice.
-
-`crates/echora-launcher/assets/fonts` holds Inter 4.1 (Regular, SemiBold,
-Bold) by The Inter Project Authors and Cinzel (Regular, Bold) by The Cinzel
-Project Authors, both under the SIL Open Font License 1.1 (`Inter-OFL.txt`
-and `Cinzel-OFL.txt` alongside). The GPUI frontend embeds these fonts on
-platforms without Skaera.
 
 System Options embeds [Belleza Regular](https://github.com/googlefonts/belleza/tree/af3974fe84e2cfd236455a14d2c708264b692167),
 Copyright 2012 The Belleza Project Authors, under the

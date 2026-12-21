@@ -17,20 +17,15 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Where installed games live: `ECHORA_DATA_DIR`, else the platform's
-/// per-user data folder.
+/// Use `ECHORA_DATA_DIR` if set or the user's XDG data directory.
 pub fn data_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("ECHORA_DATA_DIR") {
         return Some(PathBuf::from(dir));
     }
     let env = |key| std::env::var_os(key).map(PathBuf::from);
-    if cfg!(target_os = "windows") {
-        env("LOCALAPPDATA").map(|dir| dir.join("Echora"))
-    } else {
-        env("XDG_DATA_HOME")
-            .or_else(|| env("HOME").map(|home| home.join(".local/share")))
-            .map(|dir| dir.join("echora"))
-    }
+    env("XDG_DATA_HOME")
+        .or_else(|| env("HOME").map(|home| home.join(".local/share")))
+        .map(|dir| dir.join("echora"))
 }
 
 /// Progress of an install running on another thread.
@@ -162,7 +157,6 @@ fn place(
 }
 
 /// A copy-on-write clone of `source` at `target` (Linux `FICLONE`).
-#[cfg(target_os = "linux")]
 fn clone(source: &Path, target: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     const FICLONE: libc::c_ulong = 0x4004_9409;
@@ -177,11 +171,6 @@ fn clone(source: &Path, target: &Path) -> io::Result<()> {
     drop(output);
     let _ = fs::remove_file(target);
     Err(error)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn clone(_source: &Path, _target: &Path) -> io::Result<()> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 /// Free space kept on top of the game when copying it.
@@ -204,7 +193,6 @@ fn check_space(target: &Path, needed: u64) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn free_space(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
@@ -215,11 +203,6 @@ fn free_space(dir: &Path) -> Option<u64> {
         return None;
     }
     Some(stats.f_bavail as u64 * stats.f_frsize as u64)
-}
-
-#[cfg(not(unix))]
-fn free_space(_dir: &Path) -> Option<u64> {
-    None
 }
 
 fn copy(source: &Path, target: &Path, progress: &Progress) -> io::Result<()> {
@@ -287,7 +270,6 @@ mod tests {
         remove(&dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn dump_install_ignores_links_to_other_paths() {
         let dir = scratch("dump-links");
@@ -324,12 +306,8 @@ mod tests {
     #[test]
     fn a_copy_that_cannot_fit_says_so() {
         let dir = scratch("space");
-        // Without a free-space query (not Unix) the copy just starts.
-        let result = check_space(&dir.join("game.nup"), u64::MAX / 2);
-        if cfg!(unix) {
-            let error = result.unwrap_err();
-            assert!(error.to_string().contains("free space"), "{error}");
-        }
+        let error = check_space(&dir.join("game.nup"), u64::MAX / 2).unwrap_err();
+        assert!(error.to_string().contains("free space"), "{error}");
         // A small copy fits whenever the disk has the headroom free.
         if free_space(&dir).is_none_or(|free| free > SPACE_HEADROOM + 1) {
             assert!(check_space(&dir.join("game.nup"), 1).is_ok());
@@ -350,7 +328,6 @@ mod tests {
         let start = std::time::Instant::now();
         let installed = install(&nup, &games, &progress).unwrap();
         let elapsed = start.elapsed();
-        #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let links = fs::metadata(&nup).unwrap().nlink();

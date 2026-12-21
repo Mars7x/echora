@@ -1,7 +1,6 @@
 #!/bin/sh
-# Skaera controls own input, fills, shadows and motion in the Linux launcher.
-# Only the artwork and save preview are app content. Neither needs a custom
-# fill or painter. The non-Skaera frontend for other platforms is separate.
+# Skaera controls own input, fills, shadows and motion in the launcher.
+# The selected game's artwork needs no custom fill or painter.
 # Adapted from Skiff's scripts/check-nothing-custom.sh.
 # MIT License
 #

@@ -1,9 +1,8 @@
 # Launcher design
 
-The Linux launcher follows the [Skaera human interface guidelines](https://github.com/Mars7x/skaera/blob/08c5b0c64c3e422d4fbed48b7b63aed3348107a7/docs/hig.md).
-Skaera targets Wayland. Other platforms keep the GPUI frontend. Both
-frontends use one implementation of installation, settings storage,
-controller input and process management in `echora-launcher`.
+The launcher uses Skaera on Wayland and follows the [Skaera human interface guidelines](https://github.com/Mars7x/skaera/blob/08c5b0c64c3e422d4fbed48b7b63aed3348107a7/docs/hig.md).
+`echora-launcher` handles installation, settings storage, controller input
+and starting the game.
 
 ## Startup
 

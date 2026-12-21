@@ -73,14 +73,9 @@ If the game is ready, the launcher starts it and waits for it to exit.
 Use `echora-launcher --show` to open setup explicitly. Setup also handles
 a missing or outdated installation and can explain a failed start.
 
-Linux setup uses Skaera on Wayland. Other platforms use GPUI. Both share
-installation, game selection, configuration and process management. The
-game handles save selection. The runtime handles [System Options](design.md#system-options-during-play)
+Setup uses Skaera on Wayland. The game handles save selection. The
+runtime draws [System Options](design.md#system-options-during-play)
 inside the game window. Both menus use the same settings file.
-
-GPUI 0.2.2 reaches `xattr` 0.2.3 through its HTTP client, and that `xattr`
-needs `libc::ENOATTR`, which `libc` 0.2.190 removed on Linux. `Cargo.lock`
-therefore pins `libc` 0.2.189 until GPUI moves to a fixed `xattr`.
 
 ## Boundaries
 
