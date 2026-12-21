@@ -557,6 +557,74 @@ on the same route. Divide totals by 855. Check the route before
 comparing timings. Loading duration varied across these runs, but each
 had its longest measured frame at present 3,941.
 
+### Where the image memory went
+
+A diagnostic build of `d8c343fe` sampled the two saved routes every ten
+presents from 3,700 onward. The table shows the largest sampled total of
+uploads, targets and images awaiting retirement on each route. The
+Vulkan columns refer to the largest device-local heap at that instant.
+All sizes are MiB.
+
+| Route | Samples | Present | Images | Uploads | Targets | Retired | Heap usage | Budget | Budget remaining |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Forest | 234 | 5,860 | 11,148.8 | 5,324.2 | 5,817.2 | 7.5 | 12,298.1 | 15,161.8 | 2,863.8 |
+| Village and trail | 247 | 5,700 | 11,910.8 | 5,527.7 | 6,383.1 | 0.0 | 13,061.6 | 15,177.1 | 2,115.4 |
+
+The heap includes other allocations. Adding its usage to the images
+would count the same memory twice. These are driver estimates and
+occasional snapshots. A shorter spike between samples could be missed.
+
+On this GPU, storing ASTC textures accounted for most of the upload
+allocations. At the two peaks, 454.4 and 477.2 MiB of source layouts
+corresponded to 4,657.7 and 4,857.8 MiB of GPU allocations respectively.
+These figures describe the size of stored images. They do not measure
+traffic over PCIe or the amount decoded each frame.
+
+The probe also grouped uploads by generation, dimensions, shape, mip
+count, format, source length and allocation size. Counting the second
+and subsequent images in each group, the candidates at the peaks
+totalled 17.0 and 24.4 MiB. Matching metadata alone cannot prove the
+images contain the same pixels. This test can miss reuse across
+different formats or generations and does not compare uploads against
+render targets. It gives little reason to expect large savings from
+merging uploads on metadata alone.
+
+Another forest run timed creation and destruction on the host between
+presents 3,800 and 6,000. Across 2,200 intervals the image paths took
+0.284 and 0.131 ms per present respectively. Of that time, allocating
+and freeing device memory accounted for 0.267 and 0.106 ms. A simulation
+kept up to eight recently freed blocks, with a 128 MiB cap. Matching by
+allocation size and memory type mask covered just 0.106 ms per present
+of the recorded allocation and free calls combined. Even that assumes
+an eligible block can be safely reused at no extra cost. The renderer
+does not reserve this memory.
+
+### Continuing past the trail
+
+The earlier observation of full VRAM residency ends at present 6,160.
+We continued the second route with the trained `d8c343fe` host at
+scale 1, advancing the dialogue through ordinary button presses. The
+interval from present 8,000 to 8,100 took about 11.9 seconds. No frame
+capture was scheduled in that interval. The preceding 100 presents took
+about 6.1 seconds and included a capture.
+
+Five of eleven process samples around the transition showed less
+resident VRAM than requested. The largest difference was 413.4 MiB.
+At that instant, resident GTT exceeded requested GTT by the same
+amount, consistent with GPU allocations moving to system memory.
+The process had zero swap in all eleven samples. The test harness
+stopped the run after present 8,200 when RSS exceeded its 14 GiB limit.
+The machine still had 13.5 GiB available. These are partial-run results
+from the game's progress log and independent samples. They establish
+a residency change during a slowdown, without identifying how much of
+the frame time it cost.
+
+For another GPU, compare the process's requested and resident bytes
+in [Linux DRM client statistics](https://docs.kernel.org/gpu/drm-usage-stats.html)
+with the [Vulkan memory budget](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceMemoryBudgetPropertiesEXT.html)
+over the same interval. The driver can change the budget as other
+applications use memory.
+
 ### CPU placement during image compression
 
 On Linux a [new thread inherits its creator’s CPU mask](https://man7.org/linux/man-pages/man3/pthread_setaffinity_np.3.html).
