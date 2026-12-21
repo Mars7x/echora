@@ -421,6 +421,99 @@ frame duration was 0.10 for the current frame and 0.76 for the next.
 This suggests measuring work across present boundaries. It does not
 establish which operation caused the delay.
 
+## Memory pressure and replay cost
+
+The Linux test system had 32 GiB of RAM, a Ryzen 7 5800X3D and
+a Radeon RX 9070 XT with 15.92 GiB of usable VRAM. A controller sequence
+from a second copied save ran from a ladder through a village and onto
+a trail. Each build used the same inputs at resolution scale 1 with
+captures off. The table covers all 2,464 intervals between presents
+3,696 and 6,160. FPS is the number of intervals divided by elapsed time.
+Percentiles use inclusive linear interpolation. Each row is a single run
+of a whole build. No interval in these runs met the 60 Hz budget.
+
+| Build | FPS | p95 ms | p99 ms | Worst ms | Village FPS | Trail FPS |
+|---|---:|---:|---:|---:|---:|---:|
+| Earlier prepared build at `c07d0383` | 13.03 | 104.78 | 111.56 | 265.8 | 10.50 | 12.93 |
+| `d8c343fe` | 15.06 | 93.41 | 111.15 | 140.1 | 12.04 | 14.08 |
+| `d8c343fe` with host profile feedback | 16.34 | 84.07 | 100.62 | 132.2 | 13.33 | 15.45 |
+
+The first and last runs included six groups of process and GPU client
+samples at two-second intervals. Device memory and system headroom were
+also sampled every half second over the full run. Device peaks include
+both sources. Sizes are in GiB.
+
+| Measurement | Earlier build | Host profile feedback |
+|---|---:|---:|
+| Process samples | 59 | 60 |
+| Maximum process RSS | 13.23 | 12.81 |
+| Maximum client resident VRAM | 13.40 | 13.16 |
+| Peak VRAM use across the device | 14.46 | 14.27 |
+| Least system memory available | 14.41 | 14.68 |
+
+All 119 client samples showed equal total and resident VRAM. The
+village section (4,296–4,600) ran slower than the trail (5,624–6,048)
+in both runs. Device VRAM in the village readings stayed below 11.7 GiB.
+Trail readings reached 14.46 and 14.21 GiB respectively.
+
+Process `VmSwap` stayed at zero. System-wide swap writes over the
+sampling windows were about 10 MiB and zero respectively. Time with
+[at least one task stalled on memory](https://docs.kernel.org/accounting/psi.html)
+was around 0.04% in both.
+
+Another experimental build with changes to occlusion reports reached
+14.68 GiB on the device and 84 KiB of private process swap. System
+swap writes reached 125 MiB over its measurement window, with 0.12%
+memory stall time and no new major faults in the runner. The village
+again ran slower than the trail (12.21 and 14.73 FPS respectively).
+
+Sustained paging appears unlikely to explain these slow sections. The
+samples cannot rule out short evictions. These results cover one machine
+and one route, with little margin on the GPU at the busiest points.
+
+To repeat the check, keep these accounting boundaries separate.
+
+- [Linux process statistics](https://docs.kernel.org/filesystems/proc.html)
+  distinguish address space (`VmSize`) from resident pages (`VmRSS`).
+  The guest address map and its backing view account for about a TiB of
+  virtual space on this run. `VmSwap` excludes shared memory.
+- Compare [DRM client totals and residency](https://docs.kernel.org/gpu/drm-usage-stats.html)
+  in the runner's GPU file descriptor information. Roughly 4.4 GiB of
+  the 4.8 GiB of resident GTT was shared. Adding that to RSS can count
+  the same backing pages twice. [AMDGPU memory use](https://docs.kernel.org/gpu/amdgpu/driver-misc.html)
+  in `mem_info_vram_used` covers the whole device.
+- Windows [reserves virtual addresses](https://learn.microsoft.com/en-us/windows/win32/memory/page-state)
+  separately from committing storage. The Windows guest memory backend
+  uses placeholders and creates [committed mappings](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createfilemappinga)
+  for 2 MiB backing chunks on demand. This test did not measure Windows
+  memory pressure.
+
+### What the transfer numbers count
+
+The forest route at `d8c343fe` was profiled separately for 855 present
+intervals (3,800–4,655). These averages describe requested work or
+completed operations. They overlap and should be read separately.
+
+| Operation | Amount per interval |
+|---|---:|
+| Guest-backed uniform bytes requested by draws | 18.39 MiB |
+| Uncompressed image bytes in successful archives | 11.86 MiB |
+| Restored image data | 0.98 MiB |
+| Resident buffer ranges copied to the guest | 2,003 ranges |
+| Waits for the resident readbacks | 2.76 ms |
+
+The 6,689 resident batches averaged 256 ranges apiece. A range has no
+fixed size. Readback waits include previously queued GPU work. Archive
+reads run asynchronously, and a cancelled archive can still incur a
+transfer without adding to the successful archive total.
+
+The guest also notified the runtime of 47.4 MiB of flushed ranges per
+interval. The GPU can access some of these bytes in place. Hardware
+caching, repeated shader reads and driver work all affect actual bus
+traffic. This device exposed
+[AMDGPU metrics version 1.3](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/include/kgd_pp_interface.h),
+with PCIe link width and speed but no byte counter in that structure.
+
 ## Skipping draws after an occlusion report
 
 An occlusion report writes a sample count followed by a timestamp. The
