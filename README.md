@@ -77,12 +77,12 @@ What doesn't work yet:
   final partial row. A Radeon run through present 10,600 confirmed that the
   192 MiB forest texture used this path. Memory growth later in the opening
   still needs measurement.
-- Sustained 60 FPS. On the same saved route in a
-  [Wayland test](docs/limitations.md#direct-launch-on-wayland), the tuned
-  build averaged 13.67 FPS in the forest and the earlier build averaged
-  10.86 FPS. Both took over 400 ms to present a frame at the same point.
-  The [performance notes](docs/limitations.md#performance)
-  also cover longer runs and other scenes.
+- Sustained 60 FPS. In a [Wayland test](docs/limitations.md#direct-launch-on-wayland)
+  on a Ryzen 7 5800X3D and Radeon RX 9070 XT, the forest route averaged
+  14.96 FPS with the standard host and 17.14 FPS with profile feedback.
+  The slowest frame still took 203 ms with the trained build.
+  [Memory and timing measurements](docs/research.md#memory-pressure-and-replay-cost)
+  cover a second save in the village and on the trail.
 - Echora supports Linux x86-64. The [platform notes](docs/limitations.md#platforms)
   cover host memory requirements and what CI checks.
 

@@ -462,6 +462,27 @@ With private copies of the save and settings, the test paused with **Esc**,
 changed the volume from 100% to 95%, applied and resumed. Reopening the
 menu and cancelling a second edit preserved the applied value.
 
+A later pair used `d8c343fe` for both launches. The six translation
+bundles and the shared guest library had identical hashes. Only the
+host executable changed, using profile feedback from the opening and
+the first saved route. The test ran the game on a 1600 × 900 virtual
+Wayland output with audio enabled and VSync off.
+
+| Host | Presents | FPS | Median | p95 | p99 | Worst |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Standard | 3800–4060 | 16.20 | 59.41 ms | 82.42 ms | 92.27 ms | 179.53 ms |
+| Trained | 3800–4060 | 17.89 | 51.56 ms | 79.18 ms | 98.26 ms | 203.49 ms |
+| Standard | 3800–4600 | 14.96 | 65.68 ms | 87.69 ms | 107.15 ms | 179.53 ms |
+| Trained | 3800–4600 | 17.14 | 57.54 ms | 75.82 ms | 91.50 ms | 203.49 ms |
+
+The first 260 intervals are a subset of the 800 in each longer row.
+Profile feedback improved the mean in both windows. The slowest frame
+again fell at present 3,941 and took longer with training. Even the
+fastest interval in the trained run took 34.35 ms. Each launch passed
+the same volume, resume and cancel checks. These are two launches on
+one machine. [Results from the second save](research.md#memory-pressure-and-replay-cost)
+cover the village and trail without a window.
+
 ### Block-linear texture copies
 
 The CPU now copies complete groups of eight 64-byte rows together. At
