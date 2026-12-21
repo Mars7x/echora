@@ -693,6 +693,16 @@ impl Renderer {
             };
             *self.stats.entry(name).or_default() += amount;
         }
+        if self.staged_uploads != 0 {
+            self.stats.insert(
+                "stat: ring uploads",
+                std::mem::take(&mut self.staged_uploads),
+            );
+            self.stats.insert(
+                "stat: ring upload bytes",
+                std::mem::take(&mut self.staged_upload_bytes),
+            );
+        }
         for (name, amount) in self.counts.drain() {
             *self.stats.entry(name.0).or_default() += amount;
         }
