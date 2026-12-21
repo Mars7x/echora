@@ -6729,7 +6729,17 @@ impl Nvn {
             .collect();
         candidates.sort_unstable();
         for (_, key) in candidates.into_iter().take(ARCHIVES_PER_SUBMIT) {
-            match backend.renderer.queue_target_archive(key)? {
+            let request = backend.renderer.queue_target_archive(key)?;
+            if matches!(request, ArchiveRequest::Queued)
+                && let Some(cpus) = self.archive_cpus.take()
+            {
+                // A child started on the replay thread would inherit its
+                // reserved CPU even when it spends the whole frame compressing.
+                backend
+                    .renderer
+                    .start_archive_worker(move || crate::host_cores::run_on(Some(&cpus)));
+            }
+            match request {
                 ArchiveRequest::Queued | ArchiveRequest::Ineligible => {
                     backend.retired_since.remove(&key);
                 }

@@ -1005,6 +1005,9 @@ pub struct Nvn {
     last_frame_hash: Option<u64>,
     /// Work commands skipped under ECHORA_NVN_SKIP_WORK, by name.
     pub skipped_work: BTreeMap<String, u64>,
+    /// Host workers may use these CPUs when replay has its own core.
+    #[serde(skip)]
+    pub(crate) archive_cpus: Option<Vec<usize>>,
     /// Host GPU execution (ECHORA_GPU), created on first use.
     #[serde(skip)]
     gpu: Option<gpu::Backend>,

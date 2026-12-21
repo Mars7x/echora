@@ -90,12 +90,13 @@ struct ArchiveCompressor {
 }
 
 impl ArchiveCompressor {
-    fn start() -> Option<Self> {
+    fn start(setup: impl FnOnce() + Send + 'static) -> Option<Self> {
         let (jobs, pending) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
         let (finished, results) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("echora-target-archive".into())
             .spawn(move || {
+                setup();
                 let mut compressor = zstd::bulk::Compressor::new(1).ok();
                 for (key, raw) in pending {
                     let compressed = compressor.as_mut().and_then(|c| c.compress(&raw).ok());
@@ -5962,6 +5963,13 @@ impl Renderer {
         }
     }
 
+    /// Start the archive worker with the caller's setup on its own thread.
+    /// The first caller chooses the setup. Failure uses inline compression.
+    pub fn start_archive_worker(&self, setup: impl FnOnce() + Send + 'static) {
+        self.archive_compressor
+            .get_or_init(|| ArchiveCompressor::start(setup));
+    }
+
     /// Move completed copies to the compression worker and collect its
     /// results. A target remains live, and can cancel its archive, until
     /// the result is collected. The readback limit covers both stages.
@@ -6004,7 +6012,7 @@ impl Renderer {
             }
             let worker = self
                 .archive_compressor
-                .get_or_init(ArchiveCompressor::start);
+                .get_or_init(|| ArchiveCompressor::start(|| {}));
             let raw = match worker {
                 Some(worker) => match worker.jobs.send((key, raw)) {
                     Ok(()) => continue,
@@ -12743,6 +12751,26 @@ mod tests {
             );
             assert!(!renderer.texel_buffers.contains_key(&17));
         }
+    }
+
+    #[test]
+    fn the_archive_worker_runs_setup_once_on_its_own_thread() {
+        let Some(renderer) = renderer() else { return };
+        let (sender, observed) = std::sync::mpsc::channel();
+        for i in 0..2 {
+            let sender = sender.clone();
+            renderer.start_archive_worker(move || {
+                sender.send((i, std::thread::current().id())).unwrap();
+            });
+        }
+        drop(sender);
+        let (which, id) = observed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(which, 0);
+        assert_ne!(id, std::thread::current().id());
+        drop(renderer);
+        assert!(observed.recv().is_err());
     }
 
     #[test]

@@ -557,6 +557,42 @@ on the same route. Divide totals by 855. Check the route before
 comparing timings. Loading duration varied across these runs, but each
 had its longest measured frame at present 3,941.
 
+### CPU placement during image compression
+
+On Linux a [new thread inherits its creator’s CPU mask](https://man7.org/linux/man-pages/man3/pthread_setaffinity_np.3.html).
+When the replay thread started the image compressor, both could run
+only on the core set aside for replay. The compressor now starts on
+the other CPUs already allowed for guest workers. Hosts without a
+reserved core keep the scheduler’s placement. `ECHORA_REPLAY_CORE=0`
+still disables reservation.
+
+We ran the saved forest route eight times on the Ryzen 7 5800X3D.
+Each pair used the same executable with the compressor either inheriting
+the creator’s mask or using the worker mask. A and B reverse the order
+of the two runs within each CPU configuration. Results cover the 800
+intervals from present 3,800 to 4,600. The restricted configuration
+allowed one logical CPU on each of the eight physical cores.
+
+| Allowed CPUs | Pair | FPS inherited → worker | 95th percentile (ms) | 99th percentile (ms) | Replay ready but waiting (ms per present) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| All 16 | A | 15.82 → 15.95 | 81.23 → 78.16 | 91.95 → 93.93 | 0.023 → 0.023 |
+| All 16 | B | 15.39 → 15.56 | 84.18 → 83.58 | 99.52 → 97.45 | 0.030 → 0.017 |
+| One per core | A | 14.68 → 15.68 | 96.80 → 80.96 | 127.43 → 94.45 | 7.317 → 0.024 |
+| One per core | B | 15.13 → 15.87 | 93.72 → 82.74 | 116.26 → 97.44 | 6.996 → 0.015 |
+
+The last column estimates time on the run queue. We sampled the replay
+thread’s [scheduler counters](https://docs.kernel.org/scheduler/sched-stats.html)
+about once a second inside the interval and multiplied the fraction
+spent runnable by the mean frame time. Sleeping on locks and waiting
+for the GPU are separate from this measure.
+
+Across the four controls, both threads last ran on the same physical
+core in 208 of 208 paired samples. With the worker mask they shared a
+core in 0 of 202. With all 16 CPUs available the timing changes were
+small. The clearest benefit came when the two threads had been taking
+turns on a single logical CPU. All eight runs still had their longest
+interval at present 3,941.
+
 ## Skipping draws after an occlusion report
 
 An occlusion report writes a sample count followed by a timestamp. The
