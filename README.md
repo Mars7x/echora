@@ -83,8 +83,8 @@ What doesn't work yet:
   10.86 FPS. Both took over 400 ms to present a frame at the same point.
   The [performance notes](docs/limitations.md#performance)
   also cover longer runs and other scenes.
-- Platforms. The game only runs on Linux at the moment. The rest of the
-  project builds and passes its tests on Windows too.
+- Echora supports Linux x86-64. The [platform notes](docs/limitations.md#platforms)
+  cover host memory requirements and what CI checks.
 
 These figures come from update 1.1.1 (`0400486024DEC000` v131072) on an AMD
 RX 9070 XT. The [roadmap](docs/roadmap.md) and
@@ -232,7 +232,7 @@ Speed work continues after that.
 
 ### Requirements
 
-- Linux with PipeWire for host audio and a Wayland session for the launcher
+- Linux x86-64 with 4 KiB pages, PipeWire for host audio and a Wayland session for the launcher
 - Your own dump of the game (update 1.1.1), as a NUP file or a folder
 - A Vulkan GPU, about 16 GB of RAM and about 30 GB of free disk space
 - On AMD GPUs, the Mesa RADV driver 26.1.4 or newer (older versions hang the

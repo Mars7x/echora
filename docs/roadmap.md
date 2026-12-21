@@ -6,7 +6,7 @@ when the code for it does.
 | Phase | Done when | State |
 |---|---|---|
 | 0. Reuse audit | The reuse matrix and architecture decision are written ([research](research.md)). | Done 2026-11-06. |
-| 1. Portable foundation | The workspace builds and its tests pass in CI on Linux and Windows. | Done 2026-11-06. |
+| 1. Workspace | CI builds and tests the workspace on Linux x86-64. | Done 2026-11-06. |
 | 2. Content processing | The NUP is validated and inventoried, and its ExeFS cached, without manual extraction; NUP and folder input give the same result. | Done for the supported input. Overlaying update RomFS on a base is not needed yet. |
 | 3. Compiler foundation | Synthetic programs are translated and run natively with verified results, and missing blocks are reported. | Done 2026-11-06. The whole game (17.6 million discovered instructions) is translated and runs on Linux. |
 | 4. Guest runtime | Translated startup reaches a recorded milestone. | Done 2026-11-06. Startup runs through boot, the system services and GPU setup to presented frames. |
@@ -18,7 +18,6 @@ when the code for it does.
 | 10. Full-game compatibility | The game can be completed without known major failures. | Not started. |
 | 11. High frame rates | Frame rates above 60 with no timing, physics or animation problems. | Not started. |
 | 12. Performance | Reproducible measurements show gains without regressions. | In progress. The opening movie reaches 60 pictures per second (`ECHORA_MOVIE_RATE`). Sustained 60 FPS in gameplay remains open. See the [forest and village measurements](limitations.md#performance) and [replay comparisons](research.md#command-replay-on-the-saved-route). |
-| 13. Other platforms | Real game code runs on another OS or CPU without rewriting the core. | Not started. |
 | 14. Release quality | A clean build, setup and launch with user-supplied data. | Not started. |
 
 ## Next steps

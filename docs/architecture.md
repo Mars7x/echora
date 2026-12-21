@@ -19,8 +19,8 @@ crates chosen for each host.
 | `echora-shader` | Echora's shader translator: NVN2 (Ampere) programs to SPIR-V, with a CPU simulator for checking translations ([shader-translator](shader-translator.md)). |
 | `echora-shader-abi` | The types the translator and the runtime share: translation results, descriptors, the push-constant block and `ABI_VERSION`. |
 | `echora-av1` | AV1 header parsing and reference tracking for decoding the movies on the GPU ([av1-decode](av1-decode.md)). |
-| `echora-input` | Gamepads as a Switch controller: evdev on Linux, gilrs on Windows. |
-| `echora-audio` | Plays the game's audio on the default output device through PipeWire on Linux and CPAL on Windows. |
+| `echora-input` | Reads gamepads through evdev and presents a Switch controller to the guest. |
+| `echora-audio` | Plays the game's audio on the default output device through PipeWire. |
 | `echora-resolution` | Plans render and output sizes. Not yet connected to the renderer. |
 | `echora-config` | Versioned settings with validation and migration, shared by the launcher and the runtime. |
 | `echora-launcher` | Sets up games, edits settings and starts a prepared game directly. |
@@ -143,14 +143,9 @@ process with the guest address reported. It needs 4 KiB host pages. Both
 views are excluded from core dumps: dumping a shared mapping of the
 address-space-sized file would fault in every page.
 
-The Windows backend (Windows 10 1803 or later) splits the memory file into
-2 MiB pagefile-backed sections, created on first write or guest mapping, so
-commit charge follows memory in use. Both views are placeholder reservations;
-replacing a placeholder with `MapViewOfFile3` maps views at page rather than
-64 KiB granularity. Changing part of a view unmaps it whole and remaps the
-untouched remainders. Section pages cannot be decommitted, so releasing a
-whole chunk drops its section while partial releases are zeroed in place. A
-vectored exception handler reports forbidden guest accesses as on Linux.
+The source tree retains an unmaintained Windows backend that uses
+pagefile-backed sections. See the [memory study](research.md#memory-pressure-and-replay-cost)
+for the difference between address reservations and committed memory.
 
 ## Resolution model
 
