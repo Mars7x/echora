@@ -9,6 +9,32 @@ use std::ffi::CStr;
 
 use crate::shader::{Descriptor, DescriptorKind, Stage, Translated};
 
+/// A single observation of a Vulkan memory heap, in bytes. The budget and
+/// process usage are driver estimates. They can change independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapBudget {
+    pub device_local: bool,
+    pub size: u64,
+    pub budget: u64,
+    pub usage: u64,
+}
+
+fn heap_budgets(
+    properties: &vk::PhysicalDeviceMemoryProperties,
+    estimates: &vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>,
+) -> Vec<HeapBudget> {
+    properties.memory_heaps[..properties.memory_heap_count as usize]
+        .iter()
+        .enumerate()
+        .map(|(index, heap)| HeapBudget {
+            device_local: heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL),
+            size: heap.size,
+            budget: estimates.heap_budget[index],
+            usage: estimates.heap_usage[index],
+        })
+        .collect()
+}
+
 pub struct Gpu {
     pub(crate) entry: ash::Entry,
     pub(crate) instance: ash::Instance,
@@ -16,6 +42,7 @@ pub struct Gpu {
     pub device: ash::Device,
     pub queue: vk::Queue,
     pub queue_family: u32,
+    memory_budget: bool,
     pub(crate) timeline_semaphore: bool,
     shader_object: Option<ash::ext::shader_object::Device>,
     /// VK_KHR_swapchain is enabled (windowed presentation is possible).
@@ -318,6 +345,10 @@ impl Gpu {
         };
         let use_objects = objects != 0 && has(ash::ext::shader_object::NAME);
         let mut enabled_extensions = Vec::new();
+        let memory_budget = has(ash::ext::memory_budget::NAME);
+        if memory_budget {
+            enabled_extensions.push(ash::ext::memory_budget::NAME.as_ptr());
+        }
         if use_objects {
             enabled_extensions.push(ash::ext::shader_object::NAME.as_ptr());
         }
@@ -682,6 +713,7 @@ impl Gpu {
             device,
             queue,
             queue_family,
+            memory_budget,
             timeline_semaphore: s12.timeline_semaphore != 0,
             shader_object,
             swapchain,
@@ -730,6 +762,27 @@ impl Gpu {
             shader_binary_version,
             name,
         })
+    }
+
+    /// Query the process budget and usage for each heap in Vulkan heap
+    /// index order. A driver without VK_EXT_memory_budget returns None.
+    /// This is a snapshot for diagnostics, so only query it on demand.
+    pub fn memory_budget(&self) -> Option<Vec<HeapBudget>> {
+        if !self.memory_budget {
+            return None;
+        }
+        let mut estimates = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let properties = {
+            let mut out = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut estimates);
+            // SAFETY: live physical device and a writable output chain for
+            // an extension advertised by the device.
+            unsafe {
+                self.instance
+                    .get_physical_device_memory_properties2(self.physical, &mut out)
+            };
+            out.memory_properties
+        };
+        Some(heap_budgets(&properties, &estimates))
     }
 
     pub fn memory_properties(&self) -> vk::PhysicalDeviceMemoryProperties {
@@ -1061,6 +1114,58 @@ fn radv_too_old(driver_info: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn budget_entries_preserve_heap_order_and_overcommit() {
+        let mut properties = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 2,
+            ..Default::default()
+        };
+        properties.memory_heaps[0].size = 4096;
+        properties.memory_heaps[1].size = 8192;
+        properties.memory_heaps[1].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        let mut estimates = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        estimates.heap_budget[..2].copy_from_slice(&[2048, 6000]);
+        estimates.heap_usage[..2].copy_from_slice(&[512, 7000]);
+        assert_eq!(
+            heap_budgets(&properties, &estimates),
+            [
+                HeapBudget {
+                    device_local: false,
+                    size: 4096,
+                    budget: 2048,
+                    usage: 512
+                },
+                HeapBudget {
+                    device_local: true,
+                    size: 8192,
+                    budget: 6000,
+                    usage: 7000
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn memory_budget_covers_the_physical_device_heaps() {
+        if std::env::var_os("ECHORA_GPU").is_none() {
+            return;
+        }
+        let gpu = Gpu::new().unwrap();
+        let Some(heaps) = gpu.memory_budget() else {
+            return;
+        };
+        let properties = gpu.memory_properties();
+        assert_eq!(heaps.len(), properties.memory_heap_count as usize);
+        for (heap, mem) in heaps.iter().zip(&properties.memory_heaps) {
+            assert_eq!(heap.size, mem.size);
+            assert!(heap.budget > 0 && heap.budget <= heap.size);
+            assert_eq!(
+                heap.device_local,
+                mem.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            );
+        }
+    }
+
     #[test]
     fn hmma_needs_the_requested_accumulator_without_saturation() {
         use vk::ComponentTypeKHR as T;

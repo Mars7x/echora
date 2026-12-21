@@ -3161,6 +3161,17 @@ impl Nvn {
             for (name, bytes) in backend.renderer.image_allocation_bytes() {
                 line += &format!(" {name} {bytes}");
             }
+            if let Some(heaps) = backend.renderer.gpu.memory_budget() {
+                for (index, heap) in heaps.iter().enumerate() {
+                    line += &format!(
+                        " heap {index} local {} size {} budget {} usage {}",
+                        u8::from(heap.device_local),
+                        heap.size,
+                        heap.budget,
+                        heap.usage
+                    );
+                }
+            }
         }
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new()

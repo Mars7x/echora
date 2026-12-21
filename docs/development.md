@@ -216,6 +216,23 @@ A pool flush only notifies the runtime about a range. A wait for
 copy-back can include previously queued GPU work. Check resident memory
 and paging separately when investigating a slowdown.
 
+**GPU heap budgets**
+
+For a snapshot every 60 presents, set `ECHORA_CACHE_SIZES` to a new log
+file and `ECHORA_CACHE_SIZES_EVERY=60`. The log includes the image
+allocations still owned by the renderer. On devices supporting
+[`VK_EXT_memory_budget`](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceMemoryBudgetPropertiesEXT.html)
+it also includes a group for each Vulkan heap. The heap index comes first.
+`local 1` denotes device-local memory. A unified device may also let the
+host access that memory. `size` is heap capacity, `budget` is the driver's
+current allowance for this process and `usage` is its estimate of process
+allocations. All three sizes are in bytes.
+
+Compare usage with the budget on the same heap, over time. A budget can
+shrink when another application allocates memory. It can be lower than
+current usage. These values do not measure page residency or transfer
+volume. A missing heap group means the driver did not report a budget.
+
 **Capturing**
 
 | Variable | Effect |
