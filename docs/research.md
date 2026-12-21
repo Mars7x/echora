@@ -514,6 +514,49 @@ traffic. This device exposed
 [AMDGPU metrics version 1.3](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/include/kgd_pp_interface.h),
 with PCIe link width and speed but no byte counter in that structure.
 
+### Waiting for small reads and moving large images
+
+In four more runs of the same forest interval, **over 99.7% of staged
+readback bytes were images queued for archiving**. The remainder
+was about 31 KiB per present from resident GPU buffers. Waiting for
+those small reads took 2.57–2.92 ms per present. The wait can include
+earlier work on the queue. Image transfers had no such immediate wait.
+
+For example, in the first run the GPU queued 10,618,703,540 bytes of
+readbacks. Of those, 10,591,383,684 were for images. The remaining
+27,319,856 bytes, in 5,794 batches, exactly matched the bytes returned
+to the guest. Across 1,707,491 ranges, the mean was 16 bytes per range.
+The process also imported 10.50 MiB of dma-buf ranges per present. Those
+imports let the GPU access host pages directly.
+
+The table follows run order. Age is the number of inactive presents
+before a retired target becomes eligible for archiving. Upload, archive
+readback and restore are in MiB per present. Restore counts decoded image
+bytes and can overlap uploads. The wait column covers resident reads.
+Peak VRAM covers the whole device, sampled every half second over the run.
+
+| Age | FPS | p95 ms | Upload | Archive readback | Restore | Wait ms | Peak VRAM MiB |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 24 | 15.85 | 80.82 | 23.63 | 11.81 | 0.83 | 2.57 | 12,111 |
+| 8 | 15.69 | 82.69 | 23.74 | 11.57 | 1.38 | 2.72 | 11,971 |
+| 36 | 15.64 | 80.39 | 23.13 | 11.55 | 0.55 | 2.88 | 12,516 |
+| 24 | 15.65 | 81.89 | 24.06 | 11.54 | 1.14 | 2.92 | 12,695 |
+
+At eight presents, restore volume was higher than in either control.
+At 36, it was lower than in either control. Neither change consistently
+improved frame times. Peak VRAM varied by 584 MiB between controls alone. In
+all 80 process samples, resident VRAM equaled total client VRAM and
+`VmSwap` was zero. These runs support keeping the default of 24 on
+this machine. They do not establish an ideal delay for smaller GPUs.
+
+The test used a diagnostic build from `d8c343fe`, varying only
+`ARCHIVE_AFTER_PRESENTS` at runtime. The normal build has a constant
+delay. To compare the [transfer counters](development.md) on another
+build, use `ECHORA_PROFILE_FROM=3800` and `ECHORA_STOP_PRESENT=4655`
+on the same route. Divide totals by 855. Check the route before
+comparing timings. Loading duration varied across these runs, but each
+had its longest measured frame at present 3,941.
+
 ## Skipping draws after an occlusion report
 
 An occlusion report writes a sample count followed by a timestamp. The
