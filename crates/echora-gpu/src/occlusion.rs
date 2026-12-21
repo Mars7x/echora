@@ -28,7 +28,7 @@ use crate::renderer::{HostBuffer, Renderer, vk_error};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SampleReport(u64);
 
-/// Copy out completed counts just before a fence slot is reused.
+/// Copy out completed counts when a submission retires.
 /// Late lookups must miss rather than see a newer report in the ring.
 struct SampleHistory {
     last: u64,
@@ -225,16 +225,23 @@ impl Occlusion {
             .unwrap_or(0)
     }
 
-    /// A slot's queries are free again once its fence has signalled
-    /// (before it records anew; the last batch was resolved before its
-    /// submission).
-    pub(crate) fn slot_reused(&mut self, fence: vk::Fence) {
+    /// The renderer has waited for this submission. Publish its results
+    /// now, even if recording will not reuse this slot for some time.
+    pub(crate) fn slot_finished(&mut self, fence: vk::Fence) {
         let slot = self.slot(fence);
         // The submission signalled this slot's fence. Its resolve
         // dispatches also made the sums visible to host reads.
         self.history.complete(slot, |at| {
             u64::from_le_bytes(self.sums.slice_mut(at, 8).try_into().unwrap())
         });
+    }
+
+    /// A slot's queries are free again once its fence has signalled
+    /// (before it records anew; the last batch was resolved before its
+    /// submission).
+    pub(crate) fn slot_reused(&mut self, fence: vk::Fence) {
+        let slot = self.slot(fence);
+        debug_assert!(self.history.pending[slot].is_empty());
         // ECHORA_OCCLUSION_LOG (debugging): the slot's finished work, its
         // segments' sample counts and its reports' sums (zero and not).
         if std::env::var_os("ECHORA_OCCLUSION_LOG").is_some() && self.next[slot] > 0 {

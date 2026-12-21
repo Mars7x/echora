@@ -725,8 +725,8 @@ interval at present 3,941.
 ## Skipping draws after an occlusion report
 
 An occlusion report writes a sample count followed by a timestamp. The
-renderer keeps a bounded history of the counts it can read when reusing
-a fence slot. Each entry identifies one report, even when a later report
+renderer keeps a bounded history of the counts available when a
+submission finishes. Each entry identifies one report, even when a later report
 uses the same address. Reading an entry never waits for the GPU.
 
 The queue still sets the [Vulkan rendering condition](https://docs.vulkan.org/refpages/latest/refpages/source/VkConditionalRenderingBeginInfoEXT.html).
@@ -753,6 +753,41 @@ at 3,941 fell from 373.54 to 214.15 ms. Of 32 groups of 25 intervals,
 29 were faster. None of the 800 intervals met 16.67 ms in either run.
 The route was visible throughout that window. Motion, lighting and
 the timing of later scene changes varied across runs.
+
+## Returning completed counters to guest memory
+
+The saved forest route issues many small CPU reads after graphics work.
+A diagnostic build kept the original Vulkan copies and compared each
+result with the completed sample count and the timestamp supplied to
+the resolve shader. Across 6,032 presents, **all 2,993,997 ranges matched
+byte for byte**, including the high halves of both words. Each range
+covered one 16-byte report. Only 2,797,069 results were available before
+the existing waits. The renderer still waits for those submissions.
+
+When a submission finishes, the renderer publishes its counts to a
+bounded history. Each resident mirror keeps the matching report ID and
+timestamp until a conflicting write invalidates it. If every requested
+range is a complete report, the runtime waits for completion and gathers
+all the results before writing guest memory. A partial read, overlapping
+write, missing record or expired count sends the batch through the usual
+packed transfers. Both paths update the same guest bytes and invalidate
+the same texture bindings.
+
+The candidate served 3,022,112 ranges this way in a separate 6,032-present
+run. The renderer queued zero resident-buffer readback batches. CPU writes
+to guest RAM, GPU writes to the original report destinations and transfers
+of large images all remain.
+
+| Forest presents 3,800–4,600 | FPS | p95 ms | p99 ms | Longest ms |
+| --- | ---: | ---: | ---: | ---: |
+| Original readback | 15.29 | 83.24 | 97.29 | 187.84 |
+| Completed reports | 15.61 | 83.73 | 98.61 | 205.18 |
+
+Both runs used the same checkpoint at 1× render scale without timeline tracing
+or frame captures. The candidate was faster in 19 of 32 groups of 25
+intervals. Both longest intervals ended at present 3,941, and neither
+run met 16.67 ms once in this window. The candidate removed these extra copies
+while the frame-time results were mixed.
 
 ## Writing occlusion reports in the resolve shader
 
