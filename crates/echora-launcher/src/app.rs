@@ -1,5 +1,4 @@
-//! Installation, preparation and launch. Both frontends share the same
-//! game, settings, controller and child process lifecycle.
+//! Game installation, settings, controller input and process management.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -14,14 +13,13 @@ use echora_config::{
 };
 use echora_content::ContentSource;
 use echora_input::button;
-
-use crate::toolkit::{
+use skaera::{
     Context, FocusHandle, Image, ImageFormat, PathPromptOptions, SharedString, Window, actions,
 };
+
 use crate::{install, prepare};
 
-#[cfg_attr(target_os = "linux", path = "desktop/mod.rs")]
-#[cfg_attr(not(target_os = "linux"), path = "legacy/mod.rs")]
+#[path = "desktop/mod.rs"]
 mod view;
 
 const APP_ID: &str = "io.github.mars7x.Echora";
@@ -50,7 +48,6 @@ actions!(
 enum Sheet {
     Settings,
     About,
-    #[cfg(target_os = "linux")]
     Shortcuts,
 }
 
@@ -103,8 +100,6 @@ struct Launcher {
     settings: Settings,
     settings_path: Option<PathBuf>,
     sheet: Option<Sheet>,
-    #[cfg(not(target_os = "linux"))]
-    sheet_focus: FocusHandle,
     /// The remembered game is still being read.
     loading: bool,
     settings_tab: SettingsTab,
@@ -300,8 +295,6 @@ impl Launcher {
             settings,
             settings_path,
             sheet: None,
-            #[cfg(not(target_os = "linux"))]
-            sheet_focus: cx.focus_handle(),
             loading: false,
             settings_tab: SettingsTab::Game,
             startup: Startup::default(),
@@ -363,11 +356,6 @@ impl Launcher {
         }
         self.refocus = self.sheet.is_none();
         cx.notify();
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn choose_game(&mut self, _: &ChooseGame, _: &mut Window, cx: &mut Context<Self>) {
-        self.choose_source(false, cx);
     }
 
     fn choose_source(&mut self, directory: bool, cx: &mut Context<Self>) {
