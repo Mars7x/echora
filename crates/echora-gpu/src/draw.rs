@@ -2662,6 +2662,16 @@ pub(crate) mod tests {
         let token = renderer.read_resident(97, 0, 48).unwrap();
         renderer.flush().unwrap();
         let data = renderer.take_reads(&[token]);
+        // The fence is complete, but the slot has yet to be reused.
+        for (report, pair) in [first, second, empty]
+            .into_iter()
+            .zip(data[&token].chunks_exact(16))
+        {
+            assert_eq!(
+                renderer.completed_sample_count(report),
+                Some(u64::from_le_bytes(pair[..8].try_into().unwrap()))
+            );
+        }
         for _ in 0..=crate::renderer::SLOTS {
             renderer.recording_commands().unwrap();
             renderer.flush().unwrap();

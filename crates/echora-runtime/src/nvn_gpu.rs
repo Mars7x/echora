@@ -1337,6 +1337,20 @@ impl Backend {
         Ok(())
     }
 
+    /// Finish writes and any queued transfers before publishing the
+    /// results. Account for fence waits separately from the CPU gather.
+    fn flush_resident_reads(&mut self) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        self.renderer.flush()?;
+        let finished = std::time::Instant::now();
+        self.stat(
+            "stat: resident copy-back wait us",
+            finished.duration_since(started).as_micros() as u64,
+        );
+        crate::timeline::span(u64::MAX - 3, "resident-copy-back-flush", started, finished);
+        Ok(())
+    }
+
     /// Whether a resident GPU copy holds bytes newer than guest memory
     /// anywhere in this range.
     fn resident_writes_pending(&self, range: &std::ops::Range<u64>) -> bool {
@@ -9274,29 +9288,53 @@ impl Nvn {
             return Ok(());
         }
 
-        let mut range_count = 0;
+        // If every requested range is an intact counter, the same fence
+        // we wait for below publishes its sum to host-visible memory.
+        // Otherwise queue the regular packed copies before waiting.
+        let counters = batches.iter().all(|(base, ranges)| {
+            let pool = &backend.resident[base];
+            ranges.len() <= pool.reports.len()
+                && ranges.iter().all(|&(offset, length)| {
+                    length == 16 && pool.reports.contains_key(&(base + offset))
+                })
+        });
+        let reports = if counters {
+            backend.flush_resident_reads()?;
+            // A late read can miss an expired result. Gather the whole
+            // set before touching guest memory so a miss falls back to
+            // the original transfers with no partial writes.
+            batches
+                .iter()
+                .map(|(base, ranges)| {
+                    let pool = &backend.resident[base];
+                    ranges
+                        .iter()
+                        .map(|(off, _)| pool.finished_report(&backend.renderer, base + off))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .collect::<Option<Vec<_>>>()
+        } else {
+            None
+        };
+
         let mut tokens = Vec::new();
-        let mut reads = Vec::with_capacity(batches.len());
-        for (base, ranges) in batches {
-            let reads_for_pool = backend
-                .renderer
-                .read_packed_resident_ranges(base, &ranges)?;
-            tokens.extend(reads_for_pool.iter().map(|&(token, _)| token));
-            range_count += ranges.len() as u64;
-            reads.push((base, ranges, reads_for_pool));
+        let mut transfers = Vec::new();
+        let range_count = batches.iter().map(|(_, ranges)| ranges.len() as u64).sum();
+        if reports.is_some() {
+            backend.stat(
+                "stat: resident ranges from completed sample reports",
+                range_count,
+            );
+        } else {
+            for (base, ranges) in &batches {
+                let reads = backend
+                    .renderer
+                    .read_packed_resident_ranges(*base, ranges)?;
+                tokens.extend(reads.iter().map(|&(token, _)| token));
+                transfers.push(reads);
+            }
+            backend.flush_resident_reads()?;
         }
-        let started = std::time::Instant::now();
-        backend.renderer.flush()?;
-        backend.stat(
-            "stat: resident copy-back wait us",
-            started.elapsed().as_micros() as u64,
-        );
-        crate::timeline::span(
-            u64::MAX - 3,
-            "resident-copy-back-flush",
-            started,
-            std::time::Instant::now(),
-        );
         // Only these: pending dispatch and draw results stay for
         // `resolve_copies`.
         let mut completed = backend.renderer.take_reads(&tokens);
@@ -9306,24 +9344,35 @@ impl Nvn {
         backend.stat(caller_stat(std::panic::Location::caller()), 1);
         let mut changed = Vec::new();
         let result = (|| {
-            for (base, ranges, reads) in reads {
-                for (token, indices) in reads {
-                    let bytes = completed
-                        .remove(&token)
-                        .ok_or_else(|| format!("resident read {token} never completed"))?;
-                    let mut remaining = bytes.as_slice();
-                    for &(offset, length) in &ranges[indices] {
-                        let (data, rest) = remaining
-                            .split_at_checked(length as usize)
-                            .ok_or("resident readback is shorter than its ranges")?;
-                        remaining = rest;
-                        let start = base + offset;
-                        core.memory
-                            .write(start, data)
-                            .map_err(|trap| format!("resident write-back: {trap:?}"))?;
-                        let written = start..start + length;
-                        if backend.mark_texture_bytes_changed(&written) {
-                            changed.push(written);
+            for (index, (base, ranges)) in batches.iter().enumerate() {
+                let base = *base;
+                let mut store = |offset: u64, data: &[u8]| -> Result<(), String> {
+                    let start = base + offset;
+                    core.memory
+                        .write(start, data)
+                        .map_err(|trap| format!("resident write-back: {trap:?}"))?;
+                    let written = start..start + data.len() as u64;
+                    if backend.mark_texture_bytes_changed(&written) {
+                        changed.push(written);
+                    }
+                    Ok(())
+                };
+                if let Some(reports) = &reports {
+                    for (&(offset, _), data) in ranges.iter().zip(&reports[index]) {
+                        store(offset, data)?;
+                    }
+                } else {
+                    for (token, indices) in &transfers[index] {
+                        let bytes = completed
+                            .remove(token)
+                            .ok_or_else(|| format!("resident read {token} never completed"))?;
+                        let mut remaining = bytes.as_slice();
+                        for &(offset, length) in &ranges[indices.clone()] {
+                            let (data, rest) = remaining
+                                .split_at_checked(length as usize)
+                                .ok_or("resident readback is shorter than its ranges")?;
+                            remaining = rest;
+                            store(offset, data)?;
                         }
                     }
                 }
@@ -11430,7 +11479,7 @@ impl Nvn {
                 if pool.reports.len() >= 65536 {
                     pool.reports.clear();
                 }
-                pool.reports.insert(guest, id);
+                pool.reports.insert(guest, (id, timestamp));
             }
         } else {
             backend.renderer.samples_report(buffer, offset, timestamp)?;
@@ -11527,7 +11576,10 @@ impl Nvn {
                 if let Some((buffer, offset)) = self.resident_pool_binding(core, guest, 8)? {
                     let backend = self.gpu.as_mut().unwrap();
                     let base = guest - offset;
-                    let report = backend.resident[&base].reports.get(&guest).copied();
+                    let report = backend.resident[&base]
+                        .reports
+                        .get(&guest)
+                        .map(|&(id, _)| id);
                     if backend
                         .renderer
                         .set_sample_condition(buffer, offset, mode == 0, report)
@@ -11769,7 +11821,7 @@ impl Nvn {
             .resident
             .get(&base)
             .and_then(|p| p.reports.get(&guest))
-            == Some(&id)
+            .is_some_and(|&(current, _)| current == id)
     }
 
     /// Rendering is no longer gated on the GPU.
@@ -14330,13 +14382,26 @@ struct ResidentPool {
     /// The CPU can reach it (CPU_UNCACHED or CPU_CACHED): the page table
     /// maps its guest memory, not this copy.
     host_visible: bool,
-    /// Aligned reports known to be the last writes to this mirror.
-    reports: super::FastMap<u64, echora_gpu::SampleReport>,
+    /// Aligned reports known to be the last writes to this mirror,
+    /// with the exact timestamp passed to the GPU for each one.
+    reports: super::FastMap<u64, (echora_gpu::SampleReport, u64)>,
     guest_dirty: Vec<std::ops::Range<u64>>,
     gpu_dirty: Vec<std::ops::Range<u64>>,
 }
 
 impl ResidentPool {
+    /// A finished `NVNcounterData` can be recovered from the same 64-bit
+    /// sum the resolve pass wrote to the destination. Never synthesize
+    /// partial reports or read expired entries from the history ring.
+    fn finished_report(&self, renderer: &Renderer, at: u64) -> Option<[u8; 16]> {
+        let &(id, timestamp) = self.reports.get(&at)?;
+        let count = renderer.completed_sample_count(id)?;
+        let mut data = [0; 16];
+        data[..8].copy_from_slice(&count.to_le_bytes());
+        data[8..].copy_from_slice(&timestamp.to_le_bytes());
+        Some(data)
+    }
+
     /// Any overlapping write breaks the proof, even an unaligned one.
     /// No cost proportional to pool size on a large flush.
     fn forget_reports(&mut self, bytes: std::ops::Range<u64>) {
@@ -21881,28 +21946,16 @@ mod replay_input_wait_tests {
         assert_replay_input_wait(nvn, draw, serial, "replay-uniform-wait-bounded");
     }
 
-    #[test]
-    fn a_completed_condition_only_culls_draws_while_the_report_is_intact() {
+    fn counter_fixture(flags: u64) -> Option<(Nvn, Memory, u64, u64)> {
         use echora_guest::memory::{READ, STATE_NORMAL, WRITE};
 
-        let Some(backend) = Backend::create(None).ok().flatten() else {
-            return;
-        };
-        if !backend.renderer.supports_conditions() || !backend.renderer.gpu.buffer_device_address {
-            return;
-        }
+        let backend = Backend::create(None).ok()??;
         let base = 0x10_0000;
         let address = 0x20_0000;
         let mut memory = Memory::new(1 << 39);
         memory
             .map(base, 16384, READ | WRITE, STATE_NORMAL, "counters")
             .unwrap();
-        let mut cpu = Cpu::default();
-        let mut core = Guest {
-            cpu: &mut cpu,
-            memory: GuestMemory::Checked(&mut memory),
-            counter: None,
-        };
         let args = |x| Args {
             x,
             ..Default::default()
@@ -21917,7 +21970,7 @@ mod replay_input_wait_tests {
             "MemoryPool",
             BTreeMap::from([
                 ("Storage".into(), args([base, 16384, 0, 0])),
-                ("Flags".into(), args([0x24, 0, 0, 0])),
+                ("Flags".into(), args([flags, 0, 0, 0])),
             ]),
         )
         .unwrap();
@@ -21926,6 +21979,100 @@ mod replay_input_wait_tests {
             .unwrap()
             .state
             .insert("GpuAddress".into(), args([address, 0, 0, 0]));
+        Some((nvn, memory, base, address))
+    }
+
+    #[test]
+    fn intact_reports_write_back_both_words_and_partial_reads_use_the_mirror() {
+        let Some((mut nvn, mut memory, base, address)) = counter_fixture(0x22) else {
+            return;
+        };
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let timestamp = 0x9988_7766_5544_3322;
+        let transferred = |nvn: &Nvn| {
+            nvn.gpu
+                .as_ref()
+                .unwrap()
+                .stat_value("stat: resident readback batches")
+        };
+        let recovered = |nvn: &Nvn| {
+            nvn.gpu
+                .as_ref()
+                .unwrap()
+                .stat_value("stat: resident ranges from completed sample reports")
+        };
+        core.memory.write(base, &[0xba; 64]).unwrap();
+        for offset in [0, 32] {
+            nvn.gpu_samples_reset().unwrap();
+            assert!(
+                nvn.gpu_samples_report(&mut core, address + offset, timestamp + offset)
+                    .unwrap()
+            );
+        }
+        nvn.resolve_resident(&mut core, None).unwrap();
+        assert_eq!(recovered(&nvn), 2);
+        assert_eq!(transferred(&nvn), 0);
+        for offset in [0, 32] {
+            assert_eq!(core.memory.read_u64(base + offset).unwrap(), 0);
+            assert_eq!(
+                core.memory.read_u64(base + offset + 8).unwrap(),
+                timestamp + offset
+            );
+            assert_eq!(
+                core.memory.read_u64(base + offset + 16).unwrap(),
+                0xbaba_baba_baba_baba
+            );
+        }
+        nvn.gpu_samples_reset().unwrap();
+        assert!(nvn.gpu_samples_report(&mut core, address, 54).unwrap());
+        nvn.resolve_resident(&mut core, Some(base..base + 8))
+            .unwrap();
+        assert_eq!(core.memory.read_u64(base + 8).unwrap(), timestamp);
+        assert_eq!(transferred(&nvn), 1);
+        nvn.resolve_resident(&mut core, None).unwrap();
+        assert_eq!(core.memory.read_u64(base + 8).unwrap(), 54);
+        assert_eq!(transferred(&nvn), 2);
+        assert_eq!(recovered(&nvn), 2);
+
+        // A CPU flush between the report and the wait must keep its
+        // bytes. A second, intact report in the same pool still arrives.
+        for offset in [0, 32] {
+            nvn.gpu_samples_reset().unwrap();
+            assert!(
+                nvn.gpu_samples_report(&mut core, address + offset, 100 + offset)
+                    .unwrap()
+            );
+        }
+        core.memory.write_u32(base + 4, 0x12345678).unwrap();
+        nvn.gpu_invalidate(base + 4..base + 8, None);
+        nvn.resolve_resident(&mut core, None).unwrap();
+        assert_eq!(core.memory.read_u64(base).unwrap(), 0x12345678_00000000);
+        assert_eq!(core.memory.read_u64(base + 8).unwrap(), 100);
+        assert_eq!(core.memory.read_u64(base + 40).unwrap(), 132);
+        assert!(transferred(&nvn) > 2);
+        assert_eq!(recovered(&nvn), 2);
+    }
+
+    #[test]
+    fn a_completed_condition_only_culls_draws_while_the_report_is_intact() {
+        let Some((mut nvn, mut memory, base, address)) = counter_fixture(0x24) else {
+            return;
+        };
+        let backend = nvn.gpu.as_ref().unwrap();
+        if !backend.renderer.supports_conditions() || !backend.renderer.gpu.buffer_device_address {
+            return;
+        }
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
         let condition = |mode| {
             command(
                 "nvnCommandBufferSetRenderEnableConditional",

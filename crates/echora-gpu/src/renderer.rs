@@ -4566,6 +4566,9 @@ impl Renderer {
                 .map_err(vk_error("vkResetFences"))?;
         }
         self.slot.in_flight = false;
+        if let Some(occlusion) = self.occlusion.as_mut() {
+            occlusion.slot_finished(self.slot.fence);
+        }
         // Its markers are passed: their events are reset for reuse.
         for id in std::mem::take(&mut self.slot.markers) {
             if let Some((event, _)) = self.markers.remove(&id) {
