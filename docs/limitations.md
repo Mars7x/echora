@@ -414,10 +414,8 @@ synthetic fixtures and runs without the game files.
   is opt-in from the command line (`ECHORA_AUDIO=1`); the launcher turns it
   on. Depop, the performance counters, and the delay, biquad filter,
   limiter, capture and compressor effects are not implemented yet.
-- On Linux, PipeWire handles sample-rate conversion and mixes six channels
-  down to stereo for stereo outputs. Windows playback requires a device
-  that supports the game's sample rate and mixes six channels down to
-  stereo where the device cannot play six.
+- PipeWire handles sample-rate conversion and mixes six channels down to
+  stereo for stereo outputs.
 - The guest sometimes sets voice gains to zero during the opening. In an
   isolated 2160p Wayland run, the mixer and host recording stayed aligned
   across sampled movie and forest audio. Display-to-speaker synchronization
@@ -596,17 +594,12 @@ section went from 25.68 to 25.97 FPS over presents 10400–10900. Its
 
 ## Platforms
 
-- The game's translation has only been built and run on Linux. CI builds and
-  tests everything else on Linux x86-64 and Windows x86-64.
-- On Windows a Rust dylib may export at most 65,535 symbols, which the
-  translation's shared-library bundles (192 regions, about 500 MB of code
-  each) will exceed. Building the translation there will need smaller bundles
-  or fewer exports.
-- Guest memory maps directly into host memory on Linux and Windows (10 1803
-  or later), which needs 4 KiB host pages. On Windows, releasing part of a
-  2 MiB memory chunk zeroes it but keeps its storage committed until the whole
-  chunk is released.
-- Gamepads on Windows (gilrs) have not been tested on hardware.
+- Echora supports Linux x86-64 with 4 KiB host pages. The guest memory
+  backend maps guest pages directly into the host address space.
+- CI builds and tests the workspace on that platform. Playing a translated
+  game and checking hardware drivers require separate runs.
+- Windows is unsupported. Platform-specific code left in the tree can
+  break as the Linux runtime evolves.
 
 ## Content input
 

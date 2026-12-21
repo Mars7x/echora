@@ -51,9 +51,8 @@ supplied without its base or NSO flags beyond the classic ones.
 `<cache>/exefs/<key>/`, where `key` is SHA-256 over the sorted module names
 and their SHA-256 values. An existing entry is reused when its manifest and
 file sizes match; otherwise it is rebuilt in a staging directory and renamed
-into place. The cache root is `ECHORA_CACHE_DIR`, else
-`$XDG_CACHE_HOME/echora` (Linux) or
-`%LOCALAPPDATA%\Echora\cache` (Windows). It is never inside the repository.
+into place. Set `ECHORA_CACHE_DIR` to choose the cache root. The default is
+`$XDG_CACHE_HOME/echora`, falling back to `$HOME/.cache/echora`.
 
 ## Updates and DLC
 
