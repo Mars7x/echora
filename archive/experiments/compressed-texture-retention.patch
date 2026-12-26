@@ -1,0 +1,641 @@
+--- a/crates/echora-gpu/src/compute.rs
++++ b/crates/echora-gpu/src/compute.rs
+@@ -512,7 +512,7 @@
+ }
+
+ #[cfg(test)]
+-mod tests {
++pub(super) mod tests {
+     use super::*;
+     use crate::draw::tests::{spirv, translated};
+     use crate::shader::{Descriptor, Stage};
+@@ -1769,7 +1769,11 @@
+         assert_eq!(values[..2], [0.25, 0.75]);
+     }
+
+-    fn sample_array(renderer: &mut Renderer, source: TextureSource, shader: &str) -> [f32; 4] {
++    pub(crate) fn sample_array(
++        renderer: &mut Renderer,
++        source: TextureSource,
++        shader: &str,
++    ) -> [f32; 4] {
+         let code = spirv(shader, naga::ShaderStage::Compute);
+         let mut stage = translated(
+             Stage::Compute,
+--- a/crates/echora-gpu/src/renderer.rs
++++ b/crates/echora-gpu/src/renderer.rs
+@@ -630,6 +630,113 @@
+     }
+ }
+
++// A backup owns the exact compressed source. A guest allocation or pointer
++// cannot stand in for these bytes after a later CPU write or remap.
++struct ExpandedUpload {
++    source: crate::draw::TextureSource,
++    host_bytes: u64,
++    device_bytes: u64,
++    last_used: u64,
++}
++
++#[derive(Default)]
++struct ExpandedUploads {
++    saved: FastMap<u64, ExpandedUpload>,
++    host_bytes: u64,
++    cap: u64,
++    frame: u64,
++    min_age: u64,
++    previous_pool: Option<std::sync::Weak<[crate::pool::PoolEntry]>>,
++}
++
++impl ExpandedUploads {
++    fn configured(gpu: &Gpu) -> Self {
++        // Share at most 1/32 of the local heap size in original ASTC
++        // buffers, with a hard limit of 512 MiB of texel capacity. Without
++        // budget observations there is no reason to extend their lifetime.
++        let cap = gpu
++            .memory_budget()
++            .and_then(|heaps| {
++                heaps
++                    .into_iter()
++                    .filter(|h| h.device_local)
++                    .map(|h| h.size)
++                    .max()
++            })
++            .map_or(0, |bytes| (bytes / 32).min(512 << 20));
++        Self {
++            cap,
++            min_age: 240,
++            ..Self::default()
++        }
++    }
++
++    fn forget(&mut self, key: u64) {
++        if let Some(backup) = self.saved.remove(&key) {
++            self.host_bytes -= backup.host_bytes;
++        }
++    }
++
++    fn remember(&mut self, key: u64, source: &crate::draw::TextureSource, device_bytes: u64) {
++        self.forget(key);
++        if self.cap == 0 || device_bytes < 512 << 10 {
++            return;
++        }
++        let crate::draw::TextureSource::Upload { format, texels, .. } = source else {
++            return;
++        };
++        // Skip native ASTC and sources generated directly in a staging ring.
++        let host_bytes = texels.capacity() as u64;
++        if astc_ldr_format_index(*format).is_none()
++            || texels.is_empty()
++            || host_bytes > device_bytes / 3
++            || host_bytes > self.cap.saturating_sub(self.host_bytes)
++        {
++            return;
++        }
++        self.host_bytes += host_bytes;
++        self.saved.insert(
++            key,
++            ExpandedUpload {
++                source: source.clone(),
++                host_bytes,
++                device_bytes,
++                last_used: self.frame,
++            },
++        );
++    }
++
++    fn lookup(&self, source: &crate::draw::TextureSource) -> Option<&crate::draw::TextureSource> {
++        let crate::draw::TextureSource::Upload { key, .. } = source else {
++            return None;
++        };
++        // The revision includes generation, format, dimensions, layers
++        // and the byte layout of all levels, even after texel release.
++        self.saved
++            .get(key)
++            .map(|s| &s.source)
++            .filter(|old| old.same_as(source))
++    }
++
++    fn touch(&mut self, source: &crate::draw::TextureSource) {
++        if let crate::draw::TextureSource::Upload { key, format, .. } = source
++            && astc_ldr_format_index(*format).is_some()
++            && let Some(entry) = self.saved.get_mut(key)
++        {
++            entry.last_used = self.frame;
++        }
++    }
++
++    fn reclaim(&self, budget: u64, usage: u64) -> u64 {
++        if self.cap == 0 || budget == 0 {
++            return 0;
++        }
++        // Leave room for a burst of new allocations. Avoid retiring a
++        // whole scene at once when the driver's estimate changes abruptly.
++        let reserve = (budget / 5).min(3 << 30);
++        usage.saturating_sub(budget - reserve).min(256 << 20)
++    }
++}
+ struct GeneratedTextureUpload<'a> {
+     size: usize,
+     row_alignment: Option<u32>,
+@@ -701,6 +808,7 @@
+     archive_compressor: std::cell::OnceCell<Option<ArchiveCompressor>>,
+     guest_target_keys: Vec<u64>,
+     /// Guest textures uploaded for sampling, with the generation uploaded.
++    expanded: ExpandedUploads,
+     uploads: FastMap<u64, (u64, Target)>,
+     /// Byte length and subresource layout for reconstructing CPU uploads.
+     upload_layouts: FastMap<u64, (u64, std::sync::Arc<[crate::draw::UploadRegion]>)>,
+@@ -1359,6 +1467,7 @@
+             (limits.timestamp_period, bits)
+         };
+         let timer = crate::timing::GpuTimer::from_env(device, period, valid_bits, fences);
++        let expanded = ExpandedUploads::configured(&gpu);
+         let mut renderer = Self {
+             texture_pool: None,
+             spare_texture_pool: None,
+@@ -1396,6 +1505,7 @@
+             pending_archive_bytes: 0,
+             archive_compressor: std::cell::OnceCell::new(),
+             guest_target_keys: Vec::new(),
++            expanded,
+             uploads: FastMap::default(),
+             upload_layouts: FastMap::default(),
+             alias_sources: FastMap::default(),
+@@ -3325,6 +3435,109 @@
+         Ok(view)
+     }
+
++    pub(crate) fn touch_expanded(&mut self, source: &crate::draw::TextureSource) {
++        if self.expanded.cap != 0 {
++            self.expanded.touch(source);
++        }
++    }
++
++    // A pool can be rebound across many draws without revisiting its
++    // textures. One touch per pool change and present is sufficient.
++    pub(crate) fn touch_expanded_pool(
++        &mut self,
++        entries: &std::sync::Arc<[crate::pool::PoolEntry]>,
++    ) {
++        if self.expanded.cap != 0
++            && self
++                .expanded
++                .previous_pool
++                .as_ref()
++                .is_none_or(|last| !std::ptr::eq(last.as_ptr(), std::sync::Arc::as_ptr(entries)))
++        {
++            for entry in entries.iter() {
++                self.expanded.touch(&entry.source);
++            }
++            self.expanded.previous_pool = Some(std::sync::Arc::downgrade(entries));
++        }
++    }
++
++    /// Retire idle expanded images, preserving their compressed source and
++    /// keeping the image alive until the last referencing submission finishes.
++    pub fn trim_expanded_uploads(&mut self, frame: u64) {
++        self.expanded.previous_pool = None;
++        self.expanded.frame = frame;
++        if self.expanded.saved.is_empty() || !frame.is_multiple_of(8) {
++            return;
++        }
++        let Some(heap) = self.gpu.memory_budget().and_then(|heaps| {
++            heaps
++                .into_iter()
++                .filter(|h| h.device_local)
++                .max_by_key(|h| h.size)
++        }) else {
++            return;
++        };
++        let bytes = self.expanded.reclaim(heap.budget, heap.usage);
++        if bytes > 0 {
++            let freed = self.trim_expanded_bytes(bytes);
++            if freed != 0 {
++                self.stat("stat: retired expanded upload bytes", freed);
++            }
++        }
++    }
++
++    fn trim_expanded_bytes(&mut self, requested: u64) -> u64 {
++        let mut candidates: Vec<_> = self
++            .expanded
++            .saved
++            .iter()
++            .filter_map(|(&key, saved)| {
++                if self.expanded.frame.saturating_sub(saved.last_used) < self.expanded.min_age
++                    || !self.uploads.contains_key(&key)
++                {
++                    return None;
++                }
++                Some((saved.last_used, key))
++            })
++            .collect();
++        candidates.sort_unstable();
++        let mut retired = 0;
++        for (_, key) in candidates {
++            if retired >= requested {
++                break;
++            }
++            let Some(saved) = self.expanded.saved.get(&key) else {
++                continue;
++            };
++            if self.resident_upload_length(&saved.source).is_none() {
++                continue;
++            }
++            if let Some((_, image)) = self.uploads.remove(&key) {
++                retired += image.allocation_bytes;
++                // Invalidate descriptor and view lookups now. The slot owns
++                // the allocation until previously recorded commands finish.
++                self.texture_epoch += 1;
++                self.upload_layouts.remove(&key);
++                self.alias_sources.remove(&key);
++                self.slot.retired_uploads.push(image);
++            }
++        }
++        retired
++    }
++
++    /// Capacity of the retained ASTC payloads, bytes of expanded images
++    /// they cover, and the subset currently absent from the upload map.
++    pub fn expanded_upload_bytes(&self) -> (u64, u64, u64) {
++        let mut cold = 0;
++        let mut backed = 0;
++        for (key, entry) in &self.expanded.saved {
++            backed += entry.device_bytes;
++            if !self.uploads.contains_key(key) {
++                cold += entry.device_bytes;
++            }
++        }
++        (self.expanded.host_bytes, backed, cold)
++    }
+     /// Upload a guest texture when it is new or its generation changed.
+     fn upload(&mut self, source: &crate::draw::TextureSource) -> Result<(), String> {
+         self.upload_contents(source, None)
+@@ -3399,6 +3612,17 @@
+         source: &crate::draw::TextureSource,
+         mut generated: Option<GeneratedTextureUpload<'_>>,
+     ) -> Result<(), String> {
++        // Metadata-only sources can be in either tier. An exact backup
++        // replaces a callback that would generate texels from guest memory.
++        self.touch_expanded(source);
++        if self.resident_upload_length(source).is_some() {
++            return Ok(());
++        }
++        let restored = self.expanded.lookup(source).cloned();
++        if restored.is_some() {
++            generated = None;
++        }
++        let source = restored.as_ref().unwrap_or(source);
+         let crate::draw::TextureSource::Upload {
+             key,
+             generation,
+@@ -3412,9 +3636,6 @@
+         else {
+             return Ok(());
+         };
+-        if self.has_upload_source(source) {
+-            return Ok(());
+-        }
+         if generated.is_some() && (self.uploads.contains_key(key) || levels.is_empty()) {
+             return Err("a generated upload needs an unused key and subresource layout".into());
+         }
+@@ -3693,6 +3914,17 @@
+         if !reusing {
+             self.register_views(&target);
+         }
++
++        if restored.is_some() {
++            self.stat("stat: restored expanded uploads", 1);
++            self.stat(
++                "stat: restored expanded upload bytes",
++                target.allocation_bytes,
++            );
++            self.stat("stat: restored compressed source bytes", size as u64);
++        }
++        self.expanded
++            .remember(*key, source, target.allocation_bytes);
+         if let Some((_, previous)) = self.uploads.insert(*key, (*generation, target)) {
+             self.texture_epoch += 1;
+             self.alias_sources.remove(key);
+@@ -3711,9 +3943,10 @@
+             .is_some_and(|(uploaded, _)| *uploaded == generation)
+     }
+
+-    /// A resident image can supply this upload's contents without CPU texels.
++    /// A current image or an exact compressed backup can supply this
++    /// upload after a caller releases its image data.
+     pub fn has_upload_source(&self, source: &crate::draw::TextureSource) -> bool {
+-        self.resident_upload_length(source).is_some()
++        self.resident_upload_length(source).is_some() || self.expanded.lookup(source).is_some()
+     }
+
+     fn resident_upload_length(&self, source: &crate::draw::TextureSource) -> Option<u64> {
+@@ -3759,6 +3992,10 @@
+         if !texels.is_empty() {
+             return Ok(source.clone());
+         }
++
++        if let Some(backup) = self.expanded.lookup(source) {
++            return Ok(backup.clone());
++        }
+         let length = self
+             .resident_upload_length(source)
+             .ok_or_else(|| format!("upload {key:#x}: texels released and no current image"))?;
+@@ -8751,6 +8988,7 @@
+                 self.texture_epoch += 1;
+                 self.slot.retired_uploads.push(target);
+             }
++            self.expanded.forget(key);
+             self.upload_layouts.remove(&key);
+             self.alias_sources.remove(&key);
+         }
+@@ -11870,6 +12108,246 @@
+         assert_eq!(renderer.take_stats()["stat: direct depth target copies"], 1);
+     }
+
++    fn small_upload(
++        key: u64,
++        generation: u64,
++        format: vk::Format,
++        red: u8,
++    ) -> crate::draw::TextureSource {
++        crate::draw::TextureSource::Upload {
++            key,
++            generation,
++            width: 2,
++            height: 2,
++            shape: crate::draw::ImageShape::D2 { layers: 1 },
++            format,
++            texels: std::sync::Arc::new([red, 0, 1, 255].repeat(4)),
++            levels: vec![crate::draw::UploadRegion {
++                level: 0,
++                layer: 0,
++                width: 2,
++                height: 2,
++                depth: 1,
++                offset: 0,
++            }]
++            .into(),
++        }
++    }
++    #[test]
++    fn expanded_backups_are_bounded_and_require_real_savings() {
++        let mut cache = super::ExpandedUploads {
++            cap: 16,
++            frame: 34,
++            ..Default::default()
++        };
++        let mut source = small_upload(1, 1, vk::Format::ASTC_5X5_UNORM_BLOCK, 0);
++        cache.remember(1, &source, 32);
++        assert_eq!(cache.host_bytes, 0);
++        cache.remember(1, &source, 1 << 20);
++        assert_eq!(cache.host_bytes, 16);
++        let other = small_upload(2, 1, vk::Format::ASTC_5X5_UNORM_BLOCK, 1);
++        cache.remember(2, &other, 1 << 20);
++        assert!(cache.lookup(&other).is_none());
++        assert!(cache.lookup(&source).is_some());
++        cache.frame = 43;
++        cache.touch(&source);
++        assert_eq!(cache.saved[&1].last_used, 43);
++        if let crate::draw::TextureSource::Upload { generation, .. } = &mut source {
++            *generation = 2;
++        }
++        assert!(cache.lookup(&source).is_none());
++        cache.remember(
++            1,
++            &small_upload(1, 2, vk::Format::R8G8B8A8_UNORM, 1),
++            1 << 20,
++        );
++        assert_eq!(cache.host_bytes, 0);
++        cache.forget(1);
++        assert!(cache.saved.is_empty());
++        assert_eq!(cache.reclaim(0, 15), 0);
++        assert_eq!(cache.reclaim(1000, 799), 0);
++        assert_eq!(cache.reclaim(1000, 900), 100);
++        assert_eq!(cache.reclaim(1000, u64::MAX), 256 << 20);
++    }
++
++    #[test]
++    fn a_cold_backup_validates_the_source_and_stays_alive_through_reuse() {
++        use crate::draw::TextureSource;
++        let Some(mut r) = renderer() else {
++            return;
++        };
++        let full = small_upload(467, 5, vk::Format::R8G8B8A8_UNORM, 130);
++        r.texture_view(&full, 2).unwrap();
++        let mut released = full.clone();
++        let TextureSource::Upload { texels, .. } = &mut released else {
++            unreachable!()
++        };
++        *texels = Default::default();
++        // Simulate an expanded allocation on a driver without ASTC support.
++        r.expanded = super::ExpandedUploads {
++            cap: 64,
++            host_bytes: 16,
++            frame: 5,
++            min_age: 5,
++            ..Default::default()
++        };
++        let bytes = r.uploads[&467].1.allocation_bytes;
++        r.expanded.saved.insert(
++            467,
++            super::ExpandedUpload {
++                source: full.clone(),
++                device_bytes: bytes,
++                host_bytes: 16,
++                last_used: 5,
++            },
++        );
++        let epoch = r.texture_epoch;
++        assert_eq!(r.trim_expanded_bytes(1), 0);
++        r.expanded.frame = 9;
++        assert_eq!(r.trim_expanded_bytes(1), 0);
++        r.expanded.frame = 10;
++        assert_eq!(r.trim_expanded_bytes(1), bytes);
++        assert_eq!(r.texture_epoch, epoch + 1);
++        assert_eq!(
++            r.slot.retired_uploads.last().unwrap().allocation_bytes,
++            bytes
++        );
++        assert!(!r.has_upload(467, 5));
++        assert!(r.has_upload_source(&released));
++        assert_eq!(r.trim_expanded_bytes(1), 0);
++        let mut invalid = released.clone();
++        if let TextureSource::Upload { levels, .. } = &mut invalid {
++            std::sync::Arc::make_mut(levels)[0].offset += 4;
++        }
++        assert!(!r.has_upload_source(&invalid));
++        assert!(r.upload(&invalid).is_err());
++        assert!(r.with_texels(&invalid).is_err());
++        let TextureSource::Upload { texels, .. } = r.with_texels(&released).unwrap() else {
++            unreachable!()
++        };
++        assert_eq!(texels[0], 130);
++        r.texture_view(&released, 2).unwrap();
++        assert!(r.has_upload(467, 5));
++        assert_eq!(r.expanded.host_bytes, 0);
++        let red = r.read_upload_slice(467, 0, 0).unwrap()[0][0];
++        assert_eq!((red * 255.).round() as u8, 130);
++        let changed = small_upload(467, 6, vk::Format::R8G8B8A8_UNORM, 42);
++        r.texture_view(&changed, 2).unwrap();
++        assert!(!r.has_upload_source(&released));
++        let red = r.read_upload_slice(467, 0, 0).unwrap()[0][0];
++        assert_eq!((red * 255.).round() as u8, 42);
++        r.forget_upload(467);
++        assert!(!r.has_upload_source(&changed));
++    }
++
++    #[test]
++    fn expanded_astc_restore_preserves_layers_mips_and_pool_bindings() {
++        use crate::draw::{ImageShape, TextureSource, UploadRegion};
++        let Some(mut r) = renderer() else {
++            return;
++        };
++        if r.gpu.texture_pool_layout.is_none() || r.gpu.shader_objects().is_err() {
++            return;
++        }
++        let shape = ImageShape::D2 { layers: 2 };
++        r.expanded = super::ExpandedUploads {
++            cap: 8 << 20,
++            min_age: 12,
++            ..Default::default()
++        };
++        for (key, format, expected) in [
++            (61, vk::Format::ASTC_5X5_UNORM_BLOCK, 128. / 255.),
++            (62, vk::Format::ASTC_5X5_SRGB_BLOCK, 0.21586),
++        ] {
++            if !r.supports_astc_upload(format, shape, 519, 512, 2) {
++                continue;
++            }
++            let mut data = Vec::with_capacity(480000);
++            let mut levels = Vec::new();
++            for level in 0..2 {
++                let width = 519u32 >> level;
++                let height = 512u32 >> level;
++                for layer in 0..2 {
++                    levels.push(UploadRegion {
++                        level,
++                        layer,
++                        width,
++                        height,
++                        depth: 1,
++                        offset: data.len() as u64,
++                    });
++                    let count = width.div_ceil(5) * height.div_ceil(5);
++                    for index in 0..count {
++                        let red = match (level, layer, index) {
++                            (0, 0, last) if last + 1 == count => 128,
++                            (0, 1, _) => 255,
++                            (1, 1, _) => 128,
++                            _ => 0,
++                        };
++                        let mut block = [255; 16];
++                        block[..2].copy_from_slice(&[0xfc, 0xfd]);
++                        block[8..10].fill(red);
++                        data.extend_from_slice(&block);
++                    }
++                }
++            }
++            let mut source = TextureSource::Upload {
++                key,
++                generation: 7,
++                width: 519,
++                height: 512,
++                shape,
++                format,
++                texels: std::sync::Arc::new(data),
++                levels: levels.into(),
++            };
++            let shader = "enable wgpu_binding_array;
++                 @group(0) @binding(0) var<storage, read_write> output: array<f32>;
++                 @group(1) @binding(4) var textures: binding_array<texture_2d_array<f32>,8>;
++                 @compute @workgroup_size(1) fn main() {
++                    output[0] = textureLoad(textures[1], vec2<i32>(0, 0), 0, 0).r;
++                    output[1] = textureLoad(textures[1], vec2<i32>(518, 511), 0, 0).r;
++                    output[2] = textureLoad(textures[1], vec2<i32>(518, 511), 1, 0).r;
++                    output[3] = textureLoad(textures[1], vec2<i32>(3, 3), 1, 1).r;
++                 }";
++            let sample = crate::compute::tests::sample_array;
++            let first = sample(&mut r, source.clone(), shader);
++            for (actual, want) in first.into_iter().zip([0., expected, 1., expected]) {
++                assert!(
++                    (actual - want).abs() < 0.004,
++                    "{format:?} samples {first:?}"
++                );
++            }
++            // Native compressed allocations are deliberately excluded.
++            if r.expanded.host_bytes == 0 {
++                r.forget_upload(key);
++                continue;
++            }
++            let TextureSource::Upload { texels, .. } = &mut source else {
++                unreachable!()
++            };
++            *texels = Default::default();
++            let backed = r.expanded_upload_bytes();
++            r.expanded.frame += 12;
++            let bytes = r.trim_expanded_bytes(u64::MAX);
++            assert!(bytes > 0);
++            assert_eq!(bytes, backed.1);
++            assert!(!r.has_upload(key, 7));
++            assert!(r.has_upload_source(&source));
++            let second = sample(&mut r, source.clone(), shader);
++            assert_eq!(first, second);
++            assert_eq!(backed, r.expanded_upload_bytes());
++            assert_eq!(r.trim_expanded_bytes(1), 0);
++            r.expanded.frame += 12;
++            assert_eq!(r.trim_expanded_bytes(1), bytes);
++            r.forget_upload(key);
++            assert_eq!(r.expanded_upload_bytes(), (0, 0, 0));
++            assert!(!r.has_upload_source(&source));
++            assert!(r.upload(&source).is_err());
++            eprintln!("verified expanded {format:?} {bytes} {second:?}");
++        }
++    }
++
+     #[test]
+     fn upload_views_select_layers_and_mips_together() {
+         use crate::draw::{ImageShape, Sampler, TextureSource, UploadRegion};
+--- a/crates/echora-gpu/src/draw.rs
++++ b/crates/echora-gpu/src/draw.rs
+@@ -1352,6 +1352,7 @@
+                             ));
+                         };
+                         let slot = scratch.textures.len();
++                        self.touch_expanded(source);
+                         let upload = source.upload_revision();
+                         let memoized = upload.and_then(|upload| {
+                             let memo = program.texture_memo.lock().unwrap();
+--- a/crates/echora-gpu/src/pool.rs
++++ b/crates/echora-gpu/src/pool.rs
+@@ -372,6 +372,7 @@
+         &mut self,
+         entries: &std::sync::Arc<[PoolEntry]>,
+     ) -> Result<vk::DescriptorSet, String> {
++        self.touch_expanded_pool(entries);
+         if self.texture_pool.is_none() {
+             self.texture_pool = Some(self.create_texture_pool()?);
+         }
+--- a/crates/echora-runtime/src/nvn_gpu.rs
++++ b/crates/echora-runtime/src/nvn_gpu.rs
+@@ -3172,6 +3172,9 @@
+             for (name, size) in backend.renderer.cache_sizes() {
+                 line += &format!(" {name} {size}");
+             }
++
++            let (retained, backed, cold) = backend.renderer.expanded_upload_bytes();
++            line += &format!(" retained_astc {retained} backed_astc {backed} cold_astc {cold}");
+             for (name, bytes) in backend.renderer.image_allocation_bytes() {
+                 line += &format!(" {name} {bytes}");
+             }
+@@ -5689,6 +5692,9 @@
+         let Some(backend) = self.gpu.as_mut() else {
+             return;
+         };
++        backend
++            .renderer
++            .trim_expanded_uploads(self.presented_frames);
+         if backend.pending_texel_releases.is_empty() {
+             return;
+         }

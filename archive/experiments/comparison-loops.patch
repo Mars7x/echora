@@ -1,0 +1,273 @@
+--- a/crates/echora-lift/src/codegen.rs
++++ b/crates/echora-lift/src/codegen.rs
+@@ -8678,12 +8678,50 @@
+             && !options.arm_charges
+             && !options.threaded_successors
+         {
+-            regalloc::comparison_loops(
+-                region_windows.iter().flat_map(|(_, blocks)| blocks.iter()),
++            // A comparison may return to a loop through a switch in
++            // another window. Include nearby code with identical emit
++            // settings. Only this region's comparisons can own an entry.
++            let local = || region_windows.iter().flat_map(|(_, blocks)| blocks.iter());
++            let regular = regalloc::comparison_loops(
++                local(),
+                 &runs,
+                 &spin_heads,
+                 &inlined,
+-            )
++                &BTreeMap::new(),
++                None,
++            );
++            const WINDOW: u64 = 1 << SPLIT_WINDOW_BITS;
++            // Bound discovery to eight neighboring windows on either
++            // side. The same caps apply to the emitted function.
++            let lo = (region_windows[0].0 << SPLIT_WINDOW_BITS).saturating_sub(8 * WINDOW);
++            let hi = (region_windows.last().unwrap().0 << SPLIT_WINDOW_BITS)
++                .saturating_add(9 * WINDOW - 1);
++            let expanded = if translation.jump_table_cases.range(lo..=hi).next().is_none() {
++                None
++            } else {
++                let blocks = &translation.blocks;
++                let first = blocks.partition_point(|b| b.start < lo);
++                let last = blocks.partition_point(|b| b.start <= hi);
++                regalloc::comparison_loops(
++                    blocks[first..last]
++                        .iter()
++                        .filter(|block| options_of(block.start >> region_bits) == options),
++                    &runs,
++                    &spin_heads,
++                    &inlined,
++                    &translation.jump_table_cases,
++                    Some((region, region_bits)),
++                )
++            };
++            // A large or irreducible group can keep the original
++            // structured loop. Never discard an existing entry.
++            expanded
++                .filter(|new| {
++                    regular
++                        .as_ref()
++                        .is_none_or(|old| old.entries.keys().all(|pc| new.entries.contains_key(pc)))
++                })
++                .or(regular)
+         } else {
+             None
+         };
+--- a/crates/echora-lift/src/regalloc.rs
++++ b/crates/echora-lift/src/regalloc.rs
+@@ -921,23 +921,21 @@
+     runs: &BTreeMap<u64, byte_runs::Run>,
+     spin_heads: &BTreeSet<u64>,
+     inlined: &BTreeSet<u64>,
++    tables: &BTreeMap<u64, Vec<u64>>,
++    home: Option<(u64, u32)>,
+ ) -> Option<ComparisonLoops> {
+     // Limit a duplicate body to two 1 KiB windows' worth of code.
+     const MAX_INSTRUCTIONS: usize = 2 * (1 << SPLIT_WINDOW_BITS) / 4;
+-    let no_tables = BTreeMap::new();
+     let blocks: BTreeMap<_, _> = blocks.map(|b| (b.start, b)).collect();
+     let direct: BTreeMap<_, Vec<_>> = blocks
+         .iter()
+         .map(|(&start, block)| {
+-            // Only direct edges can join the loop. A call on an
++            // Direct edges and recovered cases can join a loop. A call on an
+             // inlined exit still returns through its original window.
+             let next = if is_call(block) {
+                 Vec::new()
+             } else {
+-                successors(block, &no_tables)
+-                    .into_iter()
+-                    .flatten()
+-                    .collect()
++                successors(block, tables).into_iter().flatten().collect()
+             };
+             (start, next)
+         })
+@@ -947,6 +945,8 @@
+         code: String::new(),
+         entries: BTreeMap::new(),
+     };
++    // Skip an expanded pass that could only change entry choice.
++    let mut used_table = false;
+     'loops: for mut group in components(&keys, &direct) {
+         // Only an outer loop that repeats the comparison after its
+         // early exit. The inner word-at-a-time path already stays in
+@@ -961,13 +961,17 @@
+         else {
+             continue;
+         };
++        let local = |pc: u64| home.is_none_or(|(region, bits)| pc >> bits == region);
+         let entry = direct
+             .iter()
+             .filter(|(pc, _)| !group.contains(pc))
+             .flat_map(|(_, to)| to)
+-            .find(|target| group.contains(target) && !inlined.contains(target))
++            .find(|target| group.contains(target) && !inlined.contains(target) && local(**target))
+             .copied()
+             .unwrap_or(run.exit);
++        if !local(entry) {
++            continue;
++        }
+         // A window may inline its only path to a successor. Keep
+         // such tails with their predecessor here too. Handing off
+         // there would leave no arm at which to resume.
+@@ -993,7 +997,7 @@
+             &mut text,
+             entry,
+             &own,
+-            &no_tables,
++            tables,
+             &BTreeMap::new(),
+             &blocks,
+             &BTreeSet::new(),
+@@ -1008,12 +1012,20 @@
+         if entries.iter().chain(&inner).any(|pc| inlined.contains(pc)) {
+             continue;
+         }
+-        result
+-            .entries
+-            .extend(entries.into_iter().map(|head| (head, entry)));
++        result.entries.extend(
++            entries
++                .into_iter()
++                .filter(|&head| local(head))
++                .map(|head| (head, entry)),
++        );
++        used_table |= own.iter().any(|b| {
++            tables
++                .get(&b.instructions.last().unwrap().pc)
++                .is_some_and(|cases| cases.iter().any(|target| group.contains(target)))
++        });
+         result.code.push_str(&text);
+     }
+-    (!result.entries.is_empty()).then_some(result)
++    (!result.entries.is_empty() && (home.is_none() || used_table)).then_some(result)
+ }
+
+ /// The strongly connected components of the graph `next` restricted to
+--- a/crates/echora-aot-tests/build.rs
++++ b/crates/echora-aot-tests/build.rs
+@@ -1157,6 +1157,42 @@
+         0xd65f_03c0, // RET
+     ]);
+     writeln!(out, "pub const LOOP: u64 = {loop_entry:#x};").expect("write");
++    // An indirect branch through a recovered table. The loop returns
++    // through two cases in the next region. A third address, absent
++    // from the table, must leave the function at the computed PC.
++    let boundary = 0x2000 / 4;
++    words.resize(boundary - 20, 0xd503_201f);
++    let switch = BASE + 4 * words.len() as u64;
++    let mut roots = entries.clone();
++    roots.push(switch);
++    words.push(0x1400_0001); // B first comparison
++    let head = words.len();
++    for offset in 0..4 {
++        words.push(0x3940_000b | (offset << 10)); // LDRB W11, [X0, offset]
++        words.push(0x3940_002e | (offset << 10)); // LDRB W14, [X1, offset]
++        words.push(0x6b0e_017f); // CMP W11, W14
++        let delta = (head + 17 - words.len()) as u32;
++        words.push(0x5400_0001 | delta << 5); // B.NE select
++    }
++    words.push(0x5280_0e2c); // MOV W12, #113
++    words.push(0x1a8e_0170); // CSEL W16, W11, W14, EQ
++    let indirect = BASE + 4 * words.len() as u64;
++    words.push(0xd61f_0260); // BR X19
++    assert_eq!(words.len(), boundary);
++    let mut cases = Vec::new();
++    for i in 0..3 {
++        let pc = BASE + 4 * words.len() as u64;
++        roots.push(pc);
++        cases.push(pc);
++        words.push(0x9100_00e7 | ((i + 1) << 10)); // ADD X7, X7, #i+1
++        words.push(0x1400_0000 | (5 - 2 * i)); // B counter
++    }
++    words.push(0xf100_0442); // SUBS X2, X2, #1
++    let delta = (head as u32).wrapping_sub(words.len() as u32);
++    words.push(0x5400_0001 | (delta & 0x7ffff) << 5); // B.NE first comparison
++    words.push(0xd400_00e1); // SVC #7
++    writeln!(out, "pub const SWITCH: u64 = {switch:#x};").expect("write");
++    writeln!(out, "pub const CASES: &[u64] = &{cases:#x?};").expect("write");
+     let region = CodeRegion {
+         name: "byte_runs".into(),
+         base: BASE,
+@@ -1165,14 +1201,21 @@
+             .flat_map(|word: &u32| word.to_le_bytes())
+             .collect(),
+     };
+-    let translation = discover(&[region], &entries, words.len()).expect("byte runs");
++    let mut translation = discover(&[region], &roots, words.len()).expect("byte runs");
++    translation.jump_tables.insert(indirect, 2);
++    translation
++        .indirect_targets
++        .extend(cases.iter().copied().take(2));
++    translation
++        .jump_table_cases
++        .insert(indirect, cases[..2].to_vec());
+     writeln!(out, "pub const BASE: u64 = {BASE:#x};").expect("write");
+     writeln!(out, "pub const ENTRIES: &[u64] = &{entries:#x?};").expect("write");
+     writeln!(out, "pub const WORDS: &[u32] = &{words:#x?};").expect("write");
+     for (name, functions) in [("windows", false), ("structured", true)] {
+         let (root, regions) = emit_rust_split_with(
+             &translation,
+-            16,
++            13,
+             EmitOptions {
+                 functions,
+                 function_table: functions,
+@@ -1206,10 +1249,7 @@
+                 .iter()
+                 .map(|(_, text)| text.matches("fn run_function_").count())
+                 .sum::<usize>();
+-            assert_eq!(
+-                helpers, 1,
+-                "only the repeated comparison needs a loop function"
+-            );
++            assert_eq!(helpers, 2, "both repeated comparisons need a loop function");
+         }
+         writeln!(out, "pub mod {name} {{\npub const RUNS: usize = {runs};").expect("write");
+         for (region, source) in regions {
+--- a/crates/echora-aot-tests/tests/byte_runs.rs
++++ b/crates/echora-aot-tests/tests/byte_runs.rs
+@@ -116,7 +116,7 @@
+         .iter()
+         .flat_map(|word| word.to_le_bytes())
+         .collect::<Vec<_>>();
+-    let mut m = Machine::with_layout(BASE, &code, 0x2000, DATA, DATA_SIZE);
++    let mut m = Machine::with_layout(BASE, &code, 0x3000, DATA, DATA_SIZE);
+     let mut random = Random(0x77f0_abec_45af_49ab);
+     let mut state = State {
+         x: [0; 31],
+@@ -124,6 +124,32 @@
+         nzcv: 0,
+         memory: vec![0; DATA_SIZE as usize],
+     };
++    for &target in lifted::CASES {
++        for mismatch in 0..=4 {
++            state.x = std::array::from_fn(|_| random.next());
++            state.nzcv = random.value() as u8 & 15;
++            state.x[2] = 3;
++            state.x[19] = target;
++            for side in 0..2 {
++                let start = 4094 + 127 * side;
++                let mut bytes = [5, 7, 0xff, 1];
++                if side == 1 && mismatch < bytes.len() {
++                    bytes[mismatch] ^= 0x80;
++                }
++                state.x[side] = DATA + start as u64;
++                state.memory[start..start + 4].copy_from_slice(&bytes);
++                m.memory.write(state.x[side], &bytes).unwrap();
++            }
++            let trace = reference(lifted::SWITCH, &mut state);
++            for dispatch in [windows::dispatch as Dispatch, structured::dispatch] {
++                exercise(&mut m, dispatch, &trace, u64::MAX, u64::MAX);
++                for limit in 1..=trace.len() as u64 {
++                    exercise(&mut m, dispatch, &trace, limit, u64::MAX);
++                    exercise(&mut m, dispatch, &trace, u64::MAX, limit);
++                }
++            }
++        }
++    }
+     // A mismatch at each lane, and no mismatch. Test every budget
+     // and slice through both loop heads and the normally inlined exit.
+     for mismatch in 0..=16 {

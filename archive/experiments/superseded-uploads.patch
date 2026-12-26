@@ -1,0 +1,318 @@
+--- a/crates/echora-gpu/src/renderer.rs
++++ b/crates/echora-gpu/src/renderer.rs
+@@ -795,6 +795,8 @@
+     /// The keys of the targets made, remade or moved since the last
+     /// `take_changed_targets` (what `target_changes` counted).
+     changed_targets: Vec<u64>,
++    /// Large sampled images whose matching target first acquired contents.
++    superseded_uploads: FastMap<u64, (vk::Image, vk::Image, u64)>,
+     pub targets_recreated: u64,
+     /// Scaled targets replaced by guest-resolution ones (`keep_unscaled`).
+     pub descaled: u64,
+@@ -1419,6 +1421,7 @@
+             targets_created: 0,
+             target_changes: 0,
+             changed_targets: Vec::new(),
++            superseded_uploads: FastMap::default(),
+             targets_recreated: 0,
+             descaled: 0,
+             scale: Scale::from_env(),
+@@ -7414,6 +7417,19 @@
+             });
+         target.layout = layout;
+         if was_undefined && key < STAGING_KEYS {
++            // The same guest object can be sampled before its first draw as
++            // a target. From now on sampling that object resolves to the
++            // target. Leave uploads available to the draw already in progress.
++            if let Some((generation,old))=self.uploads.get(&key)
++                // Keep small uploads available for recurring target initialization.
++                && old.allocation_bytes >= 64 << 10
++                && (old.width,old.height,old.format,old.shape,old.levels)
++                    ==(target.width,target.height,target.format,target.shape,target.levels)
++            {
++                self.superseded_uploads
++                    .insert(key, (target.image, old.image, *generation));
++            }
++
+             // An allocated target that had no contents was not eligible
+             // for sampled storage aliases. Its first recorded use can
+             // change a binding that was resolved to a guest upload.
+@@ -8649,11 +8665,43 @@
+         self.read_target_level(key, 0)
+     }
+
++    /// Retire upload images superseded by a matching render target. Call
++    /// between frames and invalidate any saved bindings for the returned
++    /// keys. Pending GPU reads keep the images alive through their fence.
++    pub fn retire_superseded_uploads(&mut self) -> Vec<u64> {
++        let mut removed = Vec::new();
++        for (key, (target, upload, generation)) in std::mem::take(&mut self.superseded_uploads) {
++            // Either object may have been moved, discarded or replaced since
++            // the target first became usable. An upload can change in place.
++            if self
++                .targets
++                .get(&key)
++                .is_some_and(|t| t.image == target && t.layout != vk::ImageLayout::UNDEFINED)
++                && let Some((current, old)) = self.uploads.get(&key)
++                && old.image == upload
++                && generation == *current
++            {
++                self.stat(
++                    "stat: superseded upload bytes retired",
++                    old.allocation_bytes,
++                );
++                self.forget_uploaded_images(key);
++                removed.push(key);
++            }
++        }
++        removed
++    }
++
+     /// Retire a finalized texture’s images and texel buffer after pending GPU use.
+     pub fn forget_upload(&mut self, key: u64) {
+         if let Some((_, buffer, view)) = self.texel_buffers.remove(&key) {
+             self.slot.retired_texel_buffers.push((buffer, view));
+         }
++        self.forget_uploaded_images(key);
++    }
++
++    fn forget_uploaded_images(&mut self, key: u64) {
++        self.superseded_uploads.remove(&key);
+         for key in [
+             key,
+             key ^ ROW_UPLOAD_BIT,
+--- a/crates/echora-runtime/src/nvn_gpu.rs
++++ b/crates/echora-runtime/src/nvn_gpu.rs
+@@ -5679,9 +5679,35 @@
+         Ok(())
+     }
+
++    fn retire_superseded_uploads(&mut self) {
++        let Some(backend) = self.gpu.as_mut() else {
++            return;
++        };
++        let mut keys = backend.renderer.retire_superseded_uploads();
++        if keys.is_empty() {
++            return;
++        }
++        keys.sort_unstable();
++        // A memo or pool list, including one from an idle queue, can hold
++        // an upload with already released CPU bytes. A fresh guest_texture
++        // lookup will recover those bytes if the target disappears.
++        let retired = |source: &TextureSource| match source {
++            TextureSource::Upload { key, .. } => keys.binary_search(key).is_ok(),
++            _ => false,
++        };
++        self.evict_memoized_bindings(|binding| retired(&binding.source));
++        self.pool_entry_cache
++            .retain(|_, list| !list.entries.iter().any(|entry| retired(&entry.source)));
++    }
++
+     /// Some sampled textures materialize only after their source was looked
+     /// up for the last time. The next present can release that CPU copy too.
+     pub(super) fn release_present_upload_texels(&mut self) {
++        self.release_present_cpu_texels();
++        self.retire_superseded_uploads();
++    }
++
++    fn release_present_cpu_texels(&mut self) {
+         let Some(backend) = self.gpu.as_mut() else {
+             return;
+         };
+@@ -15500,6 +15526,196 @@
+     }
+
+     #[test]
++    fn presentation_retires_a_superseded_upload_and_rebuilds_it_after_target_loss() {
++        use super::{Sampler, TextureSource, has_large_texels};
++        let Some((mut nvn, mut memory, base, texture)) =
++            texture_cache_fixture_of_size(0x24, 256, 256)
++        else {
++            return;
++        };
++        let mut cpu = Cpu::default();
++        let mut guest = Guest {
++            cpu: &mut cpu,
++            memory: GuestMemory::Checked(&mut memory),
++            counter: None,
++        };
++        let bytes = vec![0x33; 256 * 256 * 4];
++        guest.memory.write(base, &bytes).unwrap();
++        let source = nvn.guest_texture(&guest, texture).unwrap();
++        assert!(has_large_texels(&source));
++        nvn.gpu
++            .as_mut()
++            .unwrap()
++            .renderer
++            .texture_view_for(&source)
++            .unwrap();
++        nvn.ensure_render_target(texture).unwrap();
++        assert!(
++            nvn.gpu
++                .as_ref()
++                .unwrap()
++                .renderer
++                .target_is_undefined(texture)
++        );
++        nvn.release_present_upload_texels();
++        let old = nvn.guest_texture(&guest, texture).unwrap();
++        assert!(!has_large_texels(&old));
++        assert!(nvn.gpu.as_ref().unwrap().renderer.has_upload_source(&old));
++        // References on inactive queues can also hold the released source.
++        for q in [41, 42] {
++            nvn.switch_render_queue(q, &mut guest).unwrap();
++            nvn.remember_binding(q, texture, old.clone(), Sampler::default(), None);
++        }
++        nvn.pool_entry_cache.insert(
++            0,
++            crate::nvn::CachedPoolEntries {
++                stamp: nvn.pool_list_stamp(0),
++                entries: vec![echora_gpu::pool::PoolEntry {
++                    texture: 2,
++                    sampler: 0,
++                    source: old.clone(),
++                    sampler_state: Sampler::default(),
++                }]
++                .into(),
++                handles: vec![42],
++                additional: vec![],
++            },
++        );
++        let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
++        renderer
++            .clear_color(
++                texture,
++                None,
++                echora_gpu::ash::vk::ClearColorValue { float32: [0.5; 4] },
++            )
++            .unwrap();
++        assert!(renderer.has_upload_source(&old));
++        nvn.release_present_upload_texels();
++        assert!(nvn.binding_memo.1.is_empty());
++        assert!(nvn.queue_memos.values().all(|(_, memo)| memo.is_empty()));
++        assert!(nvn.pool_entry_cache.is_empty());
++        assert!(
++            matches!(nvn.texture_source(&guest,texture).unwrap(),TextureSource::Target(key) if key==texture)
++        );
++        let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
++        assert!(!renderer.has_upload_source(&old));
++        assert!(
++            renderer
++                .read_target(texture)
++                .unwrap()
++                .iter()
++                .flatten()
++                .all(|c| (*c - 0.5).abs() < 0.005)
++        );
++        renderer.discard_target(texture);
++        let recovered = nvn.texture_source(&guest, texture).unwrap();
++        let TextureSource::Upload { texels, .. } = &recovered else {
++            panic!("expected guest pixels")
++        };
++        assert_eq!(texels.as_slice(), &bytes);
++        let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
++        renderer.texture_view_for(&recovered).unwrap();
++        assert!(
++            renderer
++                .read_upload_level(texture, 0)
++                .unwrap()
++                .iter()
++                .flatten()
++                .all(|c| (*c - 0.2).abs() < 0.005)
++        );
++    }
++
++    #[test]
++    fn superseded_depth_upload_survives_target_discard_before_present() {
++        let Some((mut nvn, mut memory, _, texture)) = texture_cache_fixture_of_size(0x24, 256, 256)
++        else {
++            return;
++        };
++        let props = &mut nvn.objects.get_mut(&texture).unwrap().builder;
++        props.get_mut("Format").unwrap().x[0] = 50;
++        props.get_mut("Stride").unwrap().x[0] = 512;
++        let mut cpu = Cpu::default();
++        let guest = Guest {
++            cpu: &mut cpu,
++            memory: GuestMemory::Checked(&mut memory),
++            counter: None,
++        };
++        let source = nvn.guest_texture(&guest, texture).unwrap();
++        nvn.gpu
++            .as_mut()
++            .unwrap()
++            .renderer
++            .texture_view_for(&source)
++            .unwrap();
++        for discarded in [true, false] {
++            nvn.ensure_render_target(texture).unwrap();
++            let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
++            renderer
++                .clear_depth_stencil(texture, 0, None, Some(0.75), None)
++                .unwrap();
++            if discarded {
++                renderer.discard_target(texture);
++            }
++            nvn.release_present_upload_texels();
++            let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
++            assert_eq!(renderer.has_upload_source(&source), discarded);
++            if !discarded {
++                let pixel = renderer
++                    .read_target_pixel(texture, 127, 127)
++                    .unwrap()
++                    .unwrap();
++                assert!((pixel[0] - 0.75).abs() < 0.00002);
++            }
++        }
++    }
++
++    #[test]
++    fn a_new_upload_revision_survives_an_earlier_target_write() {
++        use super::TextureSource;
++        let Some((mut nvn, mut memory, _, texture)) = texture_cache_fixture_of_size(0x24, 256, 256)
++        else {
++            return;
++        };
++        let mut cpu = Cpu::default();
++        let guest = Guest {
++            cpu: &mut cpu,
++            memory: GuestMemory::Checked(&mut memory),
++            counter: None,
++        };
++        let mut source = nvn.guest_texture(&guest, texture).unwrap();
++        nvn.ensure_render_target(texture).unwrap();
++        let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
++        renderer.texture_view_for(&source).unwrap();
++        renderer
++            .clear_color(
++                texture,
++                None,
++                echora_gpu::ash::vk::ClearColorValue { float32: [0.5; 4] },
++            )
++            .unwrap();
++        let TextureSource::Upload {
++            generation, texels, ..
++        } = &mut source
++        else {
++            unreachable!()
++        };
++        *generation = generation.wrapping_add(1);
++        *texels = std::sync::Arc::new(vec![255; 256 * 256 * 4]);
++        renderer.texture_view_for(&source).unwrap();
++        nvn.release_present_upload_texels();
++        let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
++        assert!(renderer.has_upload_source(&source));
++        assert!(
++            renderer
++                .read_upload_level(texture, 0)
++                .unwrap()
++                .iter()
++                .flatten()
++                .all(|c| *c == 1.0)
++        );
++    }
++
++    #[test]
+     fn present_releases_materialized_uploads_and_preserves_pending_sources() {
+         use super::{Sampler, TextureSource, has_large_texels};
+         use std::sync::Arc;

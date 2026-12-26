@@ -1,0 +1,734 @@
+--- a/crates/echora-gpu/src/compute.rs
++++ b/crates/echora-gpu/src/compute.rs
+@@ -17,6 +17,8 @@
+     layout: vk::PipelineLayout,
+     words: &[u32],
+ ) -> Result<vk::Pipeline, String> {
++    let _latency_probe = crate::LongOperation::new("internal_pipeline");
++
+     let module_info = vk::ShaderModuleCreateInfo::default().code(words);
+     // SAFETY: valid SPIR-V on a live device.
+     let module = unsafe { device.create_shader_module(&module_info, None) }
+--- a/crates/echora-gpu/src/draw.rs
++++ b/crates/echora-gpu/src/draw.rs
+@@ -20,6 +20,7 @@
+     pub(crate) shaders: Vec<vk::ShaderEXT>,
+     shader_stages: Vec<vk::ShaderStageFlags>,
+     frag_color_components: u32,
++    has_task_stage: bool,
+     /// With resolution scaling: the stages given the rescaling push
+     /// constants, and each texture binding's (stage index, binding) by its
+     /// scaling bit (the recompiler numbers texture descriptors in binding
+@@ -174,6 +175,7 @@
+ /// The graphics state written to the current Vulkan command buffer.
+ #[derive(Default)]
+ pub(crate) struct GraphicsState {
++    task_seen: bool,
+     program: Option<vk::PipelineLayout>,
+     raster: Option<RasterState>,
+     blends: Vec<Blend>,
+@@ -222,6 +224,7 @@
+ impl GraphicsState {
+     pub(crate) fn reset(&mut self) {
+         self.program = None;
++        self.task_seen = false;
+         self.raster = None;
+         self.blends.clear();
+         self.vertex_input = None;
+@@ -799,6 +802,8 @@
+         stages: Vec<Arc<Translated>>,
+         specialization: &[Vec<(u32, u32)>],
+     ) -> Result<Program, String> {
++        let _latency_probe = crate::LongOperation::new("create_program_specialized");
++
+         let objects = self.gpu.shader_objects()?;
+         let mut descriptors: Vec<(Descriptor, vk::ShaderStageFlags)> = Vec::new();
+         for stage in &stages {
+@@ -1039,6 +1044,7 @@
+             }
+         }
+         Ok(Program {
++            has_task_stage: has_task,
+             frag_color_components: stages
+                 .iter()
+                 .find(|stage| stage.stage == Stage::Fragment)
+@@ -1819,7 +1825,19 @@
+         // SAFETY: recording inside rendering; every handle is live.
+         unsafe {
+             if self.graphics.program != Some(program.pipeline_layout) {
++                let start = std::time::Instant::now();
+                 objects.cmd_bind_shaders(commands, &program.shader_stages, &program.shaders);
++                let ns = start.elapsed().as_nanos() as u64;
++                let (count, elapsed) = if !program.has_task_stage {
++                    ("stat: binds no task", "stat: binds no task ns")
++                } else if self.graphics.task_seen {
++                    ("stat: binds later task", "stat: binds later task ns")
++                } else {
++                    self.graphics.task_seen = true;
++                    ("stat: binds first task", "stat: binds first task ns")
++                };
++                *self.stats.entry(count).or_default() += 1;
++                *self.stats.entry(elapsed).or_default() += ns;
+                 self.graphics.program = Some(program.pipeline_layout);
+                 self.graphics.reset_program_bindings();
+             }
+--- a/crates/echora-gpu/src/lib.rs
++++ b/crates/echora-gpu/src/lib.rs
+@@ -11,6 +11,34 @@
+ // dependency information without invalidating guest translations.
+ const _: Option<&str> = option_env!("ECHORA_HOST_TUNE");
+
++use std::time::Instant as ProbeInstant;
++type Listener = fn(&'static str, ProbeInstant, ProbeInstant);
++static EVENT: std::sync::OnceLock<Listener> = std::sync::OnceLock::new();
++pub fn enable_events(cb: Listener) {
++    let _ = EVENT.set(cb);
++}
++
++pub struct LongOperation(&'static str, Option<ProbeInstant>);
++impl LongOperation {
++    #[inline]
++    pub fn new(name: &'static str) -> Self {
++        Self(name, EVENT.get().map(|_| ProbeInstant::now()))
++    }
++}
++impl Drop for LongOperation {
++    #[inline]
++    fn drop(&mut self) {
++        if let Some(start) = self.1 {
++            let end = ProbeInstant::now();
++            if end.duration_since(start).as_micros() >= 2500 {
++                if let Some(record) = EVENT.get() {
++                    record(self.0, start, end);
++                }
++            }
++        }
++    }
++}
++
+ pub use ash;
+ pub mod compute;
+ pub mod condition;
+--- a/crates/echora-gpu/src/renderer.rs
++++ b/crates/echora-gpu/src/renderer.rs
+@@ -431,6 +431,8 @@
+
+ impl SubmissionWait {
+     pub fn wait(&self, duration: std::time::Duration) -> Result<bool, String> {
++        let _latency_probe = crate::LongOperation::new("submission_wait_event");
++
+         let semaphores = [self.timeline.handle];
+         let values = [self.serial];
+         let info = vk::SemaphoreWaitInfo::default()
+@@ -502,6 +504,8 @@
+     }
+
+     fn wait(&self, handed: u64) -> Result<(), String> {
++        let _latency_probe = crate::LongOperation::new("handoff_wait");
++
+         if self.returned(handed) {
+             return Ok(());
+         }
+@@ -710,6 +714,7 @@
+     labels: Vec<String>,
+     /// Draws and dispatches recorded since the last submission.
+     work_items: u32,
++    early: [Option<(u64, u32, u8, std::time::Instant)>; 32],
+     samplers: FastMap<SamplerKey, vk::Sampler>,
+     filter_minmax_formats: FastMap<vk::Format, bool>,
+     /// Additional views retired with their image, by image and then by
+@@ -1388,6 +1393,7 @@
+             texel_buffers: FastMap::default(),
+             labels: Vec::new(),
+             work_items: 0,
++            early: [None; 32],
+             samplers: FastMap::default(),
+             filter_minmax_formats: FastMap::default(),
+             extra_views: FastMap::default(),
+@@ -3358,6 +3364,8 @@
+         row_alignment: u32,
+         mut fill: impl FnMut(&[UploadBand], &mut [u8]) -> Result<(), String>,
+     ) -> Result<(), String> {
++        let _latency_probe = crate::LongOperation::new("upload_generated_bands");
++
+         self.upload_contents(
+             source,
+             Some(GeneratedTextureUpload {
+@@ -3968,6 +3976,8 @@
+     /// completed: deferred reads are then available and retired resources
+     /// are freed.
+     pub fn flush(&mut self) -> Result<(), String> {
++        let _latency_probe = crate::LongOperation::new("flush");
++
+         if self.recording {
+             self.submit_current(None)?;
+         }
+@@ -4009,6 +4019,8 @@
+     /// has completed. Work recorded after it keeps running; when the serial
+     /// is still being recorded this is `flush`.
+     pub fn wait_for(&mut self, serial: u64) -> Result<(), String> {
++        let _latency_probe = crate::LongOperation::new("wait_for");
++
+         if serial <= self.completed_serial {
+             return Ok(());
+         }
+@@ -4141,13 +4153,77 @@
+     /// Start GPU work early when the CPU may need a result. Keep small
+     /// recordings together so an early submission can overlap useful work.
+     pub fn submit_for_cpu_dependency(&mut self) -> Result<(), String> {
+-        const MIN_BATCH_ITEMS: u32 = 32;
+-        if self.recording && self.work_items >= MIN_BATCH_ITEMS {
+-            self.flush_async()?;
+-            self.stat("stat: early CPU dependency submissions", 1);
++        static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++        let limit = *LIMIT.get_or_init(|| {
++            std::env::var("ECHORA_EARLY_AT")
++                .ok()
++                .and_then(|s| s.parse().ok())
++                .unwrap_or(32)
++        });
++        if self.recording && self.work_items >= 32.min(limit) {
++            let serial = self.recorded_serial();
++            let idx = serial as usize % 32;
++            if self.early[idx].is_none_or(|(id, ..)| id != serial) {
++                self.early[idx] = Some((serial, self.work_items, 0, std::time::Instant::now()));
++                self.stat("stat: batch early candidates", 1);
++            }
++            if self.work_items >= limit {
++                self.early[idx].as_mut().unwrap().2 |= 8;
++                self.stat("stat: batch early items", u64::from(self.work_items));
++                self.flush_async()?;
++                self.stat("stat: early CPU dependency submissions", 1);
++            }
+         }
+         Ok(())
+     }
++    pub fn first_demand(&mut self, serial: u64, phase: u8) {
++        let forced = self.recording && serial > self.flushes;
++        if forced {
++            self.stat("stat: batch demand while recording", 1);
++        }
++        let idx = serial as usize % 32;
++        let Some((id, _, state, t)) = &mut self.early[idx] else {
++            return;
++        };
++        if *id != serial || *state & phase != 0 {
++            return;
++        }
++        let emitted = *state & 8 != 0;
++        let first = *state & 7 == 0;
++        let elapsed = t.elapsed().as_micros() as u64;
++        *state |= phase;
++        if first {
++            self.stat("stat: batch demand any", 1);
++            if forced {
++                self.stat("stat: batch demand forced", 1);
++            }
++            if emitted {
++                self.stat("stat: batch demand early", 1);
++            }
++            self.stat("stat: batch demand time us", elapsed);
++            self.stat(
++                match elapsed {
++                    0..=99 => "stat: batch demand in 100us",
++                    100..=249 => "stat: batch demand in 250us",
++                    250..=499 => "stat: batch demand in 500us",
++                    500..=999 => "stat: batch demand in 1ms",
++                    _ => "stat: batch demand later",
++                },
++                1,
++            );
++        }
++        self.stat(
++            match (phase, emitted) {
++                (1, true) => "stat: batch early queried",
++                (1, false) => "stat: batch other queried",
++                (2, true) => "stat: batch early deferred",
++                (2, false) => "stat: batch other deferred",
++                (4, true) => "stat: batch early direct",
++                _ => "stat: batch other direct",
++            },
++            1,
++        );
++    }
+
+     /// Whether the submit thread's vkQueueSubmit of batch `handed` has
+     /// returned (always, for batches submitted on this thread).
+@@ -4268,6 +4344,8 @@
+
+     /// End and submit the current slot's command buffer.
+     fn submit_current(&mut self, signal: Option<vk::Semaphore>) -> Result<(), String> {
++        let _latency_probe = crate::LongOperation::new("submit_current");
++
+         self.end_and_submit_current(signal)
+             .inspect_err(|error| self.note_command_failure(error))
+     }
+@@ -4311,6 +4389,18 @@
+         self.graphics.reset();
+         self.flushes += 1;
+         self.slot.serial = self.flushes;
++        self.stat("stat: batch items", u64::from(self.work_items));
++        self.stat(
++            match self.work_items {
++                0 => "stat: batch empty",
++                1..=15 => "stat: batch tiny",
++                16..=31 => "stat: batch small",
++                32..=63 => "stat: batch medium",
++                64..=99 => "stat: batch large",
++                _ => "stat: batch full",
++            },
++            1,
++        );
+         self.work_items = 0;
+         let labels = std::mem::take(&mut self.labels);
+         // The one before stays beside it (`.prev`): with two submissions in
+@@ -4455,6 +4545,8 @@
+     /// Wait for the current slot's submission, then free what it retired,
+     /// collect its deferred reads and make the slot ready to record.
+     fn finish_current(&mut self, fence_signaled: bool) -> Result<(), String> {
++        let _latency_probe = crate::LongOperation::new("finish_current");
++
+         self.retire_current(fence_signaled)
+             .inspect_err(|error| self.note_command_failure(error))
+     }
+@@ -4827,6 +4919,8 @@
+         offset: u64,
+         length: u64,
+     ) -> Result<Option<u64>, String> {
++        let _latency_probe = crate::LongOperation::new("address_span");
++
+         const PAGE: u64 = 4096;
+         let start = offset & !(PAGE - 1);
+         let span = (offset - start + length.max(1)).next_multiple_of(PAGE);
+@@ -5930,6 +6024,8 @@
+     /// results. A target remains live, and can cancel its archive, until
+     /// the result is collected. The readback limit covers both stages.
+     pub fn finish_target_archives(&mut self) -> Result<(), String> {
++        let _latency_probe = crate::LongOperation::new("finish_target_archives");
++
+         if self.pending_archives.is_empty() {
+             return Ok(());
+         }
+@@ -6065,6 +6161,8 @@
+     /// Reconstitute an image before a command refers to it. Keep the
+     /// archive until recording the upload has succeeded.
+     pub fn restore_archived_target(&mut self, key: u64) -> Result<(), String> {
++        let _latency_probe = crate::LongOperation::new("restore_archived_target");
++
+         let Some(archived) = self.archived_targets.get(&key) else {
+             return Ok(());
+         };
+@@ -7148,6 +7246,8 @@
+         usage: vk::ImageUsageFlags,
+         levels: u32,
+     ) -> Result<Target, String> {
++        let _latency_probe = crate::LongOperation::new("create_shaped_image");
++
+         use crate::draw::ImageShape;
+         let largest = width.max(height).max(shape.depth()).max(1);
+         let levels = levels.clamp(1, 32 - largest.leading_zeros());
+@@ -7351,6 +7451,8 @@
+     }
+
+     fn destroy_target(&mut self, target: Target) {
++        let _latency_probe = crate::LongOperation::new("destroy_target");
++
+         self.texture_epoch += 1;
+         for view in self.image_views.remove(&target.image).unwrap_or_default() {
+             // (A view handle noted again for another image belongs to it.)
+@@ -9130,6 +9232,8 @@
+     }
+
+     pub fn restore_target_archive(&mut self, key: u64, bytes: &[u8]) -> Result<(), String> {
++        let _latency_probe = crate::LongOperation::new("restore_target_archive");
++
+         let (copy, size) = self.archive_copy(key)?;
+         if bytes.len() as u64 != size {
+             return Err("archived texel count does not match the target".into());
+--- a/crates/echora-gpu/src/shader.rs
++++ b/crates/echora-gpu/src/shader.rs
+@@ -4,6 +4,25 @@
+ //! `Input` and `Output` structs here mirror).
+
+ use std::ffi::c_void;
++/// Private per-present costs. Record only newly encountered shader variants and new uploads.
++static PROBES: std::sync::Mutex<[[u64; 4]; 8]> = std::sync::Mutex::new([[0; 4]; 8]);
++pub fn sample_stage_time(group: usize, start: std::time::Instant, bytes: usize) {
++    let ns = start.elapsed().as_nanos() as u64;
++    let mut data = PROBES.lock().unwrap();
++    let v = &mut data[group];
++    v[0] += 1;
++    v[1] += ns;
++    v[2] = v[2].max(ns);
++    v[3] += bytes as u64;
++}
++pub fn write_stage_times(present: u64) {
++    let results = std::mem::take(&mut *PROBES.lock().unwrap());
++    for (k, [count, ns, peak, bytes]) in results.into_iter().enumerate() {
++        if count > 0 {
++            eprintln!("new-stage {present} {k} {count} {ns} {peak} {bytes}");
++        }
++    }
++}
+
+ pub use echora_shader::compute::reduction::Reduction;
+ pub use echora_shader::compute::{BoundStorageImage, SampleType, SampledTexture};
+--- a/crates/echora-gpu/src/shader_cache.rs
++++ b/crates/echora-gpu/src/shader_cache.rs
+@@ -80,6 +80,78 @@
+     (status == vk::Result::SUCCESS && size == binary.length).then_some(binary)
+ }
+
++/// In this isolated comparison keep both interfaces, layout, specialization,
++/// next_stage and entry points unchanged. Only split whole vertex/fragment pairs.
++fn splash_split(infos: &[vk::ShaderCreateInfoEXT]) -> bool {
++    infos.len() == 2
++        && infos[0].stage == vk::ShaderStageFlags::VERTEX
++        && infos[0].next_stage == vk::ShaderStageFlags::FRAGMENT
++        && infos[1].stage == vk::ShaderStageFlags::FRAGMENT
++        && infos[1].next_stage.is_empty()
++        && infos.iter().all(|i| {
++            i.code_type == vk::ShaderCodeTypeEXT::SPIRV
++                && i.flags == vk::ShaderCreateFlagsEXT::LINK_STAGE
++        })
++}
++
++fn build_pair(
++    objects: &ash::ext::shader_object::Device,
++    infos: &[vk::ShaderCreateInfoEXT],
++    parallel: bool,
++) -> Result<Vec<vk::ShaderEXT>, String> {
++    // SAFETY: all host storage referenced by this immutable slice, including
++    // SPIR-V, specialization, pNext and layouts, remains live until the
++    // scoped caller joins us. Separate shader creations do not share outputs.
++    let build = |slice: &[vk::ShaderCreateInfoEXT]| {
++        unsafe { objects.create_shaders(slice, None) }.map_err(|(partial, err)| {
++            destroy(objects, &partial);
++            format!("vkCreateShadersEXT: {err}")
++        })
++    };
++    if !parallel {
++        return build(infos);
++    }
++    std::thread::scope(|scope| {
++        let handle = std::thread::Builder::new()
++            .name("stage-compile".into())
++            .spawn_scoped(scope, || {
++                // Keep the compiler on the same set as the ordinary host workers.
++                #[cfg(target_os = "linux")]
++                // SAFETY: read the process leader's current mask into a cpu_set_t.
++                // Set only this temporary worker's affinity.
++                unsafe {
++                    let mut set = std::mem::zeroed::<libc::cpu_set_t>();
++                    let size = std::mem::size_of_val(&set);
++                    if libc::sched_getaffinity(libc::getpid(), size, &mut set) == 0 {
++                        libc::sched_setaffinity(0, size, &set);
++                    }
++                }
++                let start = std::time::Instant::now();
++                let v = build(&infos[..1]);
++                (v, start.elapsed())
++            });
++        let Ok(job) = handle else {
++            return build(infos);
++        };
++        let start = std::time::Instant::now();
++        let fragment = build(&infos[1..]);
++        let took = start.elapsed();
++        let (vertex, vtime) = job.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
++        eprintln!("lagoon time {} {}", vtime.as_micros(), took.as_micros());
++        match (vertex, fragment) {
++            (Ok(mut a), Ok(b)) => {
++                a.extend(b);
++                Ok(a)
++            }
++            (Err(err), Ok(other)) | (Ok(other), Err(err)) => {
++                destroy(objects, &other);
++                Err(err)
++            }
++            (Err(err), Err(_)) => Err(err),
++        }
++    })
++}
++
+ /// Create the shaders of `infos` (SPIR-V), from cached binaries in
+ /// `directory` when it holds them. `layout` describes the set layouts,
+ /// push constant ranges and any other create state outside `infos`.
+@@ -90,10 +162,12 @@
+     infos: &[vk::ShaderCreateInfoEXT],
+     layout: &str,
+ ) -> Result<Vec<vk::ShaderEXT>, String> {
++    let tr_time = std::time::Instant::now();
+     let path = directory
+         .map(|directory| directory.join(format!("{}.bin", key(binary_version, infos, layout))));
+     if let Some(binaries) = path.as_deref().and_then(|path| read(path, binary_version)) {
+         if binaries.len() == infos.len() {
++            let _hit = crate::LongOperation::new("load_driver_binary");
+             let binary_infos: Vec<_> = infos
+                 .iter()
+                 .zip(&binaries)
+@@ -104,17 +178,48 @@
+                 .collect();
+             // SAFETY: the binaries and the layouts in `infos` outlive the call.
+             match unsafe { objects.create_shaders(&binary_infos, None) } {
+-                Ok(shaders) => return Ok(shaders),
++                Ok(shaders) => {
++                    crate::shader::sample_stage_time(
++                        4,
++                        tr_time,
++                        binaries.iter().map(|s| s.length).sum(),
++                    );
++                    return Ok(shaders);
++                }
+                 Err((partial, _)) => destroy(objects, &partial),
+             }
+         }
+     }
+-    // SAFETY: the code and layouts outlive the call.
+-    let shaders = unsafe { objects.create_shaders(infos, None) }.map_err(|(partial, error)| {
+-        destroy(objects, &partial);
+-        format!("vkCreateShadersEXT: {error}")
+-    })?;
++
++    let mode = std::env::var("ECHORA_SHADER_PAIR").unwrap_or_default();
++    if splash_split(infos) && matches!(mode.as_str(), "split" | "parallel") {
++        let separate = [
++            infos[0].flags(vk::ShaderCreateFlagsEXT::empty()),
++            infos[1].flags(vk::ShaderCreateFlagsEXT::empty()),
++        ];
++        eprintln!(
++            "lagoon keys {} {}",
++            key(binary_version, infos, layout),
++            key(binary_version, &separate, layout)
++        );
++        return create_shaders(objects, directory, binary_version, &separate, layout);
++    }
++    let parallel =
++        infos.len() == 2 && infos.iter().all(|i| i.flags.is_empty()) && mode == "parallel";
++    let compile = crate::LongOperation::new("compile_driver_binary");
++    let started = std::time::Instant::now();
++    let shaders = build_pair(objects, infos, parallel)?;
++    drop(compile);
+     if let Some(path) = path {
++        let elapsed = started.elapsed();
++        let mask = infos.iter().fold(0u32, |m, i| m | i.stage.as_raw());
++        let size: usize = infos.iter().map(|i| i.code_size).sum();
++        eprintln!(
++            "splash compile {} {mask:x} {size} {}",
++            elapsed.as_micros(),
++            path.file_stem().unwrap_or_default().to_string_lossy()
++        );
++        let _store = crate::LongOperation::new("store_driver_binary");
+         let binaries: Option<Vec<_>> = shaders
+             .iter()
+             .map(|shader| get_binary(objects, *shader))
+@@ -124,6 +229,7 @@
+             let _ = write(&path, binary_version, &binaries);
+         }
+     }
++    crate::shader::sample_stage_time(5, tr_time, infos.iter().map(|i| i.code_size).sum());
+     Ok(shaders)
+ }
+
+--- a/crates/echora-runtime/src/nvn.rs
++++ b/crates/echora-runtime/src/nvn.rs
+@@ -5048,6 +5048,7 @@
+         }
+         self.presented_frames += 1;
+         self.release_present_upload_texels();
++        echora_gpu::shader::write_stage_times(self.presented_frames);
+         crate::timeline::present(self.presented_frames);
+         static RECORD_PRESENTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+         if *RECORD_PRESENTS.get_or_init(|| {
+@@ -5774,6 +5775,8 @@
+     /// runs through waits), with that queue's own GPU state. Returns
+     /// whether anything ran.
+     fn run_queue(&mut self, queue: u64, core: &mut Guest, force: bool) -> Result<bool, Trap> {
++        let _latency_probe = echora_gpu::LongOperation::new("run_queue");
++
+         self.switch_render_queue(queue, core)
+             .map_err(|message| Trap::UnsupportedService {
+                 pc: core.cpu.pc,
+@@ -6271,6 +6274,8 @@
+     }
+
+     fn execute_other(&mut self, command: &Command, core: &mut Guest) -> Result<(), Trap> {
++        let _latency_probe = echora_gpu::LongOperation::new("execute_other");
++
+         match command.name {
+             "nvnCommandBufferSetRenderEnable" => {
+                 self.render.render_enable = (command.x[1] & 0xff == 0).then_some((2, 0));
+--- a/crates/echora-runtime/src/nvn_gpu.rs
++++ b/crates/echora-runtime/src/nvn_gpu.rs
+@@ -3346,6 +3346,8 @@
+         sampled_textures: &[shader::SampledTexture],
+         storage_images: &[shader::BoundStorageImage],
+     ) -> Result<(Arc<Translated>, u64), String> {
++        let _latency_probe = echora_gpu::LongOperation::new("translate_stage");
++
+         let (code, key) = self
+             .stage_code(core, gpu)
+             .ok_or_else(|| format!("stage at {gpu:#x} is in no memory pool"))?;
+@@ -3496,6 +3498,7 @@
+             };
+             // A program reading the texture pool (set 1) needs a device
+             // that holds it; elsewhere such programs stay with the plugin.
++            let tr_time = std::time::Instant::now();
+             let rust = (translator != shader::Translator::Plugin)
+                 .then(|| {
+                     shader::translate_rust_with_bound_images(
+@@ -3518,6 +3521,18 @@
+                         }
+                     })
+                 });
++            if let Some(result) = &rust {
++                let group = if result.is_err() {
++                    3
++                } else if compute[0] != 0 {
++                    2
++                } else if mesh.is_some() {
++                    1
++                } else {
++                    0
++                };
++                shader::sample_stage_time(group, tr_time, code.len());
++            }
+             let result = match (translator, rust) {
+                 (shader::Translator::Rust, Some(Ok(translated))) => {
+                     builtin = true;
+@@ -3833,6 +3848,8 @@
+     }
+
+     fn resolve_bound_program(&mut self, core: &Guest) -> Result<BoundProgram, String> {
++        let _latency_probe = echora_gpu::LongOperation::new("resolve_bound_program");
++
+         let entry = |bit| {
+             let bind = self
+                 .render
+@@ -5720,6 +5737,8 @@
+
+     /// The upload of a texture's guest memory, cached while it holds.
+     fn guest_texture(&mut self, core: &Guest, texture: u64) -> Result<TextureSource, String> {
++        let _latency_probe = echora_gpu::LongOperation::new("guest_texture");
++
+         // Flushed pieces of a cached upload: unchanged bytes keep it.
+         if let Some(ranges) = self.gpu.as_mut().unwrap().dirty.remove(&texture) {
+             // The CPU wrote the storage: a copy's rows no longer stand for it.
+@@ -6436,6 +6455,11 @@
+         if beyond_limit {
+             backend.stat("stat: uploads beyond the host's image limit", 1);
+         }
++        shader::sample_stage_time(
++            if astc { 6 } else { 7 },
++            upload_start,
++            storage_size as usize,
++        );
+         backend.stat(
+             "stat: texture upload microseconds",
+             upload_start.elapsed().as_micros() as u64,
+@@ -6714,6 +6738,8 @@
+     }
+
+     fn archive_inactive_targets(&mut self) -> Result<(), String> {
++        let _latency_probe = echora_gpu::LongOperation::new("archive_inactive_targets");
++
+         let Some(backend) = self.gpu.as_mut() else {
+             return Ok(());
+         };
+@@ -6787,6 +6813,8 @@
+     }
+
+     pub(super) fn gpu_wait_sync(&mut self, serial: Option<u64>) -> Result<(), String> {
++        let _latency_probe = echora_gpu::LongOperation::new("gpu_wait_sync");
++
+         let Some(backend) = self.gpu.as_mut() else {
+             return Ok(());
+         };
+@@ -7253,6 +7281,8 @@
+         core: &mut Guest,
+         command: &Command,
+     ) -> Result<(), String> {
++        let _latency_probe = echora_gpu::LongOperation::new("gpu_dispatch");
++
+         // What later texture bindings resolve to is not changed by running
+         // it: images it writes are targets (their bindings name them), and
+         // results it stores back into a texture's memory invalidate it
+@@ -8931,6 +8961,7 @@
+         if serial <= backend.renderer.completed_serial() {
+             return Ok(None);
+         }
++        backend.renderer.first_demand(serial, 1);
+         backend.renderer.submit_through(serial)?;
+         backend.renderer.poll_completed()?;
+         if serial <= backend.renderer.completed_serial() {
+@@ -8939,6 +8970,7 @@
+         let Some(submission) = backend.renderer.submission_wait(serial)? else {
+             return Ok(None);
+         };
++        backend.renderer.first_demand(serial, 2);
+         let timeline_kind = match (condition, backend.has_pending_bounded_write(serial)) {
+             (true, true) => "replay-counter-wait-bounded",
+             (true, false) => "replay-counter-wait-unbounded",
+@@ -9018,6 +9050,7 @@
+             let backend = self.gpu.as_mut().unwrap();
+             if serial > backend.renderer.completed_serial() {
+                 waited = true;
++                backend.renderer.first_demand(serial, 4);
+                 let started = std::time::Instant::now();
+                 backend.renderer.wait_for(serial)?;
+                 let (count, time) = match kind {
+@@ -9114,6 +9147,8 @@
+         core: &mut Guest,
+         range: Option<std::ops::Range<u64>>,
+     ) -> Result<(), String> {
++        let _latency_probe = echora_gpu::LongOperation::new("resolve_storage");
++
+         // Writes made in place reach guest memory when the GPU finishes.
+         if let Some(backend) = self.gpu.as_mut() {
+             let waits = match &range {
+@@ -9247,6 +9282,8 @@
+         core: &mut Guest,
+         range: Option<std::ops::Range<u64>>,
+     ) -> Result<(), String> {
++        let _latency_probe = echora_gpu::LongOperation::new("resolve_resident");
++
+         let Some(backend) = self.gpu.as_mut() else {
+             return Ok(());
+         };
+@@ -9497,6 +9534,8 @@
+         &mut self,
+         core: &mut Guest,
+     ) -> Result<echora_shader_abi::PageTable, String> {
++        let _latency_probe = echora_gpu::LongOperation::new("page_table");
++
+         use echora_shader_abi::{PAGE_SHIFT, PAGE_SIZE};
+         if super::debug_var_os("ECHORA_PAGE_TABLE").is_some_and(|value| value == "0") {
+             return Ok(Default::default());
+@@ -12145,6 +12184,8 @@
+         command: &Command,
+         bindings: &mut DrawBindings,
+     ) -> Result<(), String> {
++        let _latency_probe = echora_gpu::LongOperation::new("gpu_draw_with_bindings");
++
+         // Time spent in each phase (stats, microseconds), measured only
+         // when GPU timing or the timeline is on: the clock reads were ~4%
+         // of the replay thread's time.
+--- a/crates/echora-runtime/src/timeline.rs
++++ b/crates/echora-runtime/src/timeline.rs
+@@ -40,7 +40,7 @@
+
+ /// Note `kind` on `thread` from `start` to `end`.
+ pub(crate) fn span(thread: u64, kind: &str, start: Instant, end: Instant) {
+-    if !on() {
++    if !on() || end.saturating_duration_since(start).as_micros() < 2500 {
+         return;
+     }
+     let mut recording = RECORDING
+@@ -68,6 +68,7 @@
+             spans: Vec::new(),
+             until: from + setting("ECHORA_TIMELINE_PRESENTS", 10),
+         });
++        echora_gpu::enable_events(|name, from, to| span(u64::MAX - 1, name, from, to));
+         ON.store(true, Ordering::Relaxed);
+         return;
+     }

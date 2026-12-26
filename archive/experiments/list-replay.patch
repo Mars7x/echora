@@ -1,0 +1,365 @@
+--- a/crates/echora-runtime/src/nvn.rs
++++ b/crates/echora-runtime/src/nvn.rs
+@@ -289,6 +289,12 @@
+     }
+ }
+
++enum ListStop<'a> {
++    Finished,
++    Blocked,
++    Called(&'a Command),
++}
++
+ /// Queued work of one queue (see `Nvn::pending`).
+ #[derive(Debug)]
+ enum QueueItem {
+@@ -5810,6 +5816,93 @@
+         result
+     }
+
++    #[inline]
++    fn replay_step(remaining: &mut Option<u32>) -> bool {
++        // A replay in pieces (`replay_budget`) stops here when its piece
++        // is done; `resume_replay` goes on from this item.
++        // Once it has run a quarter of its commands it also stops when
++        // another thread waits for the NVN state (`NVN_WAITERS`): a
++        // recording thread waits for a short piece, and the replay
++        // still makes headway (stopping after every command starved
++        // it: spd160).
++        if let Some(budget) = remaining.as_mut() {
++            let quarter = replay_chunk().unwrap_or(0) * 3 / 4;
++            if *budget == 0
++                || hand_over_early()
++                    && *budget <= quarter
++                    && NVN_WAITERS.load(std::sync::atomic::Ordering::Relaxed) > 0
++            {
++                return false;
++            }
++            *budget -= 1;
++        }
++
++        true
++    }
++
++    fn replay_list<'a>(
++        &mut self,
++        commands: &'a [Command],
++        cursor: &mut usize,
++        descriptor_epoch: u64,
++        core: &mut Guest,
++        force: bool,
++        direct: bool,
++    ) -> Result<ListStop<'a>, Trap> {
++        for command in &commands[*cursor..] {
++            if !Self::replay_step(&mut self.replay_budget) {
++                self.replay_paused = true;
++                return Ok(ListStop::Blocked);
++            }
++            let rest = without_prefix(&command.name, "nvnCommandBuffer");
++            if rest == "WaitEvent" {
++                if !self.event_wait_holds(command, core)? {
++                    if !force {
++                        self.render.blocked_on_wait = true;
++                        return Ok(ListStop::Blocked);
++                    }
++                    *self.forced_waits.entry("WaitEvent".into()).or_default() += 1;
++                    *self
++                        .skipped_work
++                        .entry("WaitEvent unsatisfied".into())
++                        .or_default() += 1;
++                }
++                *cursor += 1;
++                self.resume_descriptor_visibility();
++                continue;
++            }
++            if !force
++                && self.replay_budget.is_some()
++                && (rest.starts_with("Draw") || rest == "SetRenderEnableConditional")
++                && Self::replay_thread()
++                && self
++                    .gpu
++                    .as_ref()
++                    .is_some_and(gpu::Backend::has_pending_mapped_writes)
++                && let Some(wait) =
++                    self.defer_replay_input_reads(core, command)
++                        .map_err(|message| Trap::InvalidState {
++                            message: format!("{}: {message}", command.name),
++                        })?
++            {
++                self.replay_paused = true;
++                self.replay_waiting_on_inputs = Some(wait);
++                return Ok(ListStop::Blocked);
++            }
++            *cursor += 1;
++            if matches!(rest, "CallCommands" | "CopyCommands") {
++                return Ok(ListStop::Called(command));
++            }
++            self.select_descriptors(descriptor_epoch.max(self.render.descriptors_after_wait));
++            if direct && !crate::timeline::on() {
++                self.run_command(command, rest, core)?;
++            } else {
++                self.execute(command, core)?;
++            }
++        }
++        Ok(ListStop::Finished)
++    }
++
+     fn replay_queue_work(
+         &mut self,
+         queue: u64,
+@@ -5824,7 +5917,6 @@
+             && !observe.readback_log
+             && !observe.capture_frame
+             && !observe.command_log;
+-        let mut replayed_list: Option<std::sync::Arc<Vec<Command>>> = None;
+         loop {
+             let Some(work) = self.pending.get_mut(&queue) else {
+                 return Ok(progressed);
+@@ -5837,24 +5929,11 @@
+                 work.pop_front();
+                 continue;
+             }
+-            // A replay in pieces (`replay_budget`) stops here when its piece
+-            // is done; `resume_replay` goes on from this item.
+-            // Once it has run a quarter of its commands it also stops when
+-            // another thread waits for the NVN state (`NVN_WAITERS`): a
+-            // recording thread waits for a short piece, and the replay
+-            // still makes headway (stopping after every command starved
+-            // it: spd160).
+-            if let Some(budget) = self.replay_budget.as_mut() {
+-                let quarter = replay_chunk().unwrap_or(0) * 3 / 4;
+-                if *budget == 0
+-                    || hand_over_early()
+-                        && *budget <= quarter
+-                        && NVN_WAITERS.load(std::sync::atomic::Ordering::Relaxed) > 0
+-                {
+-                    self.replay_paused = true;
+-                    return Ok(progressed);
+-                }
+-                *budget -= 1;
++            if !matches!(item, QueueItem::List { .. })
++                && !Self::replay_step(&mut self.replay_budget)
++            {
++                self.replay_paused = true;
++                return Ok(progressed);
+             }
+             match item {
+                 QueueItem::List {
+@@ -5863,105 +5942,63 @@
+                     descriptor_epoch,
+                     submission,
+                 } => {
+-                    let submission = *submission;
++                    let (submission, descriptor_epoch) = (*submission, *descriptor_epoch);
++                    let commands = commands.clone();
++                    let start = *next;
++                    let mut cursor = start;
+                     self.replayed_submission = submission;
+-                    // Keep a single reference while replaying this list,
+-                    // including across calls that mutate NVN state.
+-                    if replayed_list
+-                        .as_ref()
+-                        .is_none_or(|held| !std::sync::Arc::ptr_eq(held, commands))
+-                    {
+-                        replayed_list = Some(commands.clone());
+-                    }
+-                    let descriptor_epoch = *descriptor_epoch;
+-                    let command = &replayed_list.as_ref().unwrap()[*next];
+-                    let rest = without_prefix(&command.name, "nvnCommandBuffer");
+-                    if rest == "WaitEvent" {
+-                        if !self.event_wait_holds(command, core)? {
+-                            if !force {
+-                                self.render.blocked_on_wait = true;
+-                                return Ok(progressed);
+-                            }
+-                            *self.forced_waits.entry("WaitEvent".into()).or_default() += 1;
+-                            *self
+-                                .skipped_work
+-                                .entry("WaitEvent unsatisfied".into())
+-                                .or_default() += 1;
+-                        }
+-                        if let QueueItem::List { next, .. } =
+-                            self.pending.get_mut(&queue).unwrap().front_mut().unwrap()
+-                        {
+-                            *next += 1;
+-                        }
+-                        self.resume_descriptor_visibility();
+-                        progressed = true;
+-                        continue;
+-                    }
+-                    if !force
+-                        && self.replay_budget.is_some()
+-                        && (rest.starts_with("Draw") || rest == "SetRenderEnableConditional")
+-                        && Self::replay_thread()
+-                        && self
+-                            .gpu
+-                            .as_ref()
+-                            .is_some_and(gpu::Backend::has_pending_mapped_writes)
+-                    {
+-                        if let Some(wait) =
+-                            self.defer_replay_input_reads(core, command)
+-                                .map_err(|message| Trap::InvalidState {
+-                                    message: format!("{}: {message}", command.name),
+-                                })?
+-                        {
+-                            self.replay_paused = true;
+-                            self.replay_waiting_on_inputs = Some(wait);
+-                            return Ok(progressed);
+-                        }
+-                        if let QueueItem::List { next, .. } =
+-                            self.pending.get_mut(&queue).unwrap().front_mut().unwrap()
+-                        {
+-                            *next += 1;
++                    // The front entry stays visible to descriptor and fence
++                    // queries. No command changes it until a nested call.
++                    let stopped = self.replay_list(
++                        &commands,
++                        &mut cursor,
++                        descriptor_epoch,
++                        core,
++                        force,
++                        direct,
++                    );
++                    let work = self.pending.get_mut(&queue).unwrap();
++                    let Some(QueueItem::List { next, .. }) = work.front_mut() else {
++                        unreachable!()
++                    };
++                    // A failed execution consumed the command. An unresolved
++                    // dependency did not. Publish even on the error path.
++                    *next = cursor;
++                    progressed |= cursor != start;
++                    match stopped? {
++                        ListStop::Finished => {
++                            work.pop_front();
+                         }
+-                    } else {
+-                        *next += 1;
+-                    }
+-                    progressed = true;
+-                    if matches!(rest, "CallCommands" | "CopyCommands") {
+-                        // The called lists run next, in order, ahead of
+-                        // the rest of this one (their waits block too).
+-                        let shared_lists = self.lists.clone();
+-                        let mut lists = shared_lists.lock();
+-                        for handle in command.captured.iter().rev() {
+-                            match lists.use_command_list(*handle, self.presented_frames) {
+-                                Some(list) => {
+-                                    if debug_var_os("ECHORA_LIST_LOG").is_some()
+-                                        && let Some(bind) = big_vertex_bind(&list)
+-                                    {
+-                                        eprintln!(
+-                                            "list called present {} handle {handle:#x} bind {bind:x?}",
+-                                            self.presented_frames
++                        ListStop::Blocked => return Ok(progressed),
++                        ListStop::Called(command) => {
++                            // The called lists run next, in order, ahead of
++                            // the rest of this one (their waits block too).
++                            let shared_lists = self.lists.clone();
++                            let mut lists = shared_lists.lock();
++                            for handle in command.captured.iter().rev() {
++                                match lists.use_command_list(*handle, self.presented_frames) {
++                                    Some(list) => {
++                                        if debug_var_os("ECHORA_LIST_LOG").is_some()
++                                            && let Some(bind) = big_vertex_bind(&list)
++                                        {
++                                            eprintln!(
++                                                "list called present {} handle {handle:#x} bind {bind:x?}",
++                                                self.presented_frames
++                                            );
++                                        }
++                                        self.pending.get_mut(&queue).unwrap().push_front(
++                                            QueueItem::List {
++                                                commands: list,
++                                                next: 0,
++                                                descriptor_epoch,
++                                                submission,
++                                            },
+                                         );
+                                     }
+-                                    self.pending.get_mut(&queue).unwrap().push_front(
+-                                        QueueItem::List {
+-                                            commands: list,
+-                                            next: 0,
+-                                            descriptor_epoch,
+-                                            submission,
+-                                        },
+-                                    );
++                                    None => self.note_stale(*handle, "queued call"),
+                                 }
+-                                None => self.note_stale(*handle, "queued call"),
+                             }
+                         }
+-                        continue;
+-                    }
+-                    self.select_descriptors(
+-                        descriptor_epoch.max(self.render.descriptors_after_wait),
+-                    );
+-                    if direct && !crate::timeline::on() {
+-                        self.run_command(command, rest, core)?;
+-                    } else {
+-                        self.execute(command, core)?;
+                     }
+                 }
+                 QueueItem::Fence { sync, args } => {
+@@ -14478,6 +14515,61 @@
+     }
+
+     #[test]
++    fn replay_keeps_the_list_cursor_on_yield_and_on_error() {
++        let mut cpu = Cpu::default();
++        let mut memory = Memory::new(1 << 39);
++        let mut guest = Guest {
++            cpu: &mut cpu,
++            memory: GuestMemory::Checked(&mut memory),
++            counter: None,
++        };
++        let mut nvn = Nvn::default();
++        let make = |name, x| Command {
++            name,
++            x: [0, x, 2, 3, 4, 0, 0, 0],
++            v: [0; 8],
++            captured: vec![],
++            states: Default::default(),
++        };
++        let scissor = |x| make("nvnCommandBufferSetScissor", x);
++        let mut commands = vec![scissor(11), scissor(12), scissor(13)];
++        // The signal fails during execution. The invalid wait fails before
++        // execution, so the queue must still point to the wait.
++        commands.extend([
++            make("nvnCommandBufferSignalEvent", 99),
++            scissor(14),
++            make("nvnCommandBufferWaitEvent", 99),
++        ]);
++        nvn.pending
++            .entry(1)
++            .or_default()
++            .push_back(QueueItem::List {
++                commands: std::sync::Arc::new(commands),
++                next: 0,
++                descriptor_epoch: 3,
++                submission: 7,
++            });
++        let next = |nvn: &Nvn| {
++            let QueueItem::List { next, .. } = &nvn.pending[&1][0] else {
++                unreachable!()
++            };
++            *next
++        };
++        nvn.replay_budget = Some(2);
++        assert!(nvn.run_queue(1, &mut guest, false).unwrap());
++        assert_eq!(next(&nvn), 2);
++        assert_eq!(nvn.render.scissor, Some([12, 2, 3, 4]));
++        nvn.replay_budget = None;
++        assert!(nvn.run_queue(1, &mut guest, false).is_err());
++        assert_eq!(next(&nvn), 4);
++        assert_eq!(nvn.render.scissor, Some([13, 2, 3, 4]));
++        assert!(nvn.run_queue(1, &mut guest, false).is_err());
++        assert_eq!(next(&nvn), 5);
++        assert_eq!(nvn.render.scissor, Some([14, 2, 3, 4]));
++        assert_eq!(nvn.replayed_submission, 0);
++    }
++
++    #[test]
+     fn replay_budget_counts_commands_across_empty_and_finished_lists() {
+         let mut cpu = Cpu::default();
+         let mut memory = Memory::new(1 << 39);

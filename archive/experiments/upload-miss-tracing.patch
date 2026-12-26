@@ -1,0 +1,154 @@
+--- a/crates/echora-runtime/src/nvn_gpu.rs
++++ b/crates/echora-runtime/src/nvn_gpu.rs
+@@ -8411,6 +8411,88 @@
+
+     /// A memoized binding of `handle`, unless GPU writes recorded since it
+     /// was last checked lie under its texture (it resolves anew then).
++
++    fn probe_upload(
++        &self,
++        core: &Guest,
++        handle: u64,
++    ) -> Result<(u64, echora_gpu::pool::PoolEntry, bool), &'static str> {
++        let entry = self
++            .binding_memo
++            .1
++            .get(&handle)
++            .ok_or("stat: oldview absent")?;
++        if entry.present == self.presented_frames {
++            return Err("stat: oldview this present");
++        }
++        if !matches!(entry.source, TextureSource::Upload { .. }) {
++            return Err("stat: oldview not upload");
++        }
++        let texture = entry.texture;
++        if self.texture_cpu_uncached(texture) {
++            return Err("stat: oldview uncached");
++        }
++        if has_large_texels(&entry.source) {
++            return Err("stat: oldview owns texels");
++        }
++        let backing = entry.backing.as_ref().ok_or("stat: oldview no backing")?;
++        let virt = matches!(backing, TextureBacking::Virtual { .. });
++        if backing
++            .pieces()
++            .iter()
++            .any(|(_, range)| self.gpu_writes_pending(range))
++        {
++            return Err("stat: oldview pending");
++        }
++        if self.texture_object_backing(texture).as_ref() != Some(backing) {
++            return Err("stat: oldview remap");
++        }
++        let b = self.gpu.as_ref().unwrap();
++        let (old, src, storage) = b.textures.get(&texture).ok_or("stat: oldview no texture")?;
++        if storage != backing {
++            return Err("stat: oldview replacement");
++        }
++        let held = echora_gpu::pool::PoolEntry {
++            texture: 0,
++            sampler: 0,
++            source: entry.source.clone(),
++            sampler_state: entry.sampler,
++        };
++        if !held.matches_binding(src, &entry.sampler) {
++            return Err("stat: oldview view mismatch");
++        }
++        if b.dirty.contains_key(&texture) {
++            return Err("stat: oldview dirty");
++        }
++        if b.shadows.contains_key(&texture) {
++            return Err("stat: oldview shadow");
++        }
++        if !b.renderer.has_upload_source(src) {
++            return Err("stat: oldview not resident");
++        }
++        if *b
++            .texture_checked
++            .get(&texture)
++            .ok_or("stat: oldview unchecked")?
++            != self.presented_frames
++        {
++            let props = self
++                .texture_properties(texture)
++                .map_err(|_| "stat: oldview bad dimensions")?;
++            let (h, d) =
++                texture_height_and_depth(props.target, props.height.unwrap_or(1), props.depth);
++            if backing.sample(
++                core,
++                props.format.ok_or("stat: oldview bad format")? as u32,
++                [props.width.unwrap_or(1), h, d],
++            ) != *old
++            {
++                return Err("stat: oldview sample changed");
++            }
++        }
++        Ok((texture, held, virt))
++    }
++
+     fn memoized_binding(
+         &mut self,
+         handle: u64,
+@@ -12667,6 +12749,8 @@
+                                 .as_mut()
+                                 .unwrap()
+                                 .stat("stat: texture binding memo misses", 1);
++                            let oldview = self.probe_upload(core, handle);
++                            let began = std::time::Instant::now();
+                             let started = timing.then(std::time::Instant::now);
+                             let texture = self.handle_texture(handle).map_err(|error| {
+                                 format!(
+@@ -12689,6 +12773,53 @@
+                                 ));
+                             }
+                             let sampler = self.binding_sampler(handle, texture, &source);
++                            let cost = began.elapsed().as_nanos() as u64;
++                            let (reason, group) = match oldview {
++                                Ok((id, prev, virt)) => {
++                                    if id != texture || !prev.matches_binding(&source, &sampler) {
++                                        (
++                                            "stat: oldview failed comparison",
++                                            "stat: oldview ns failed comparison",
++                                        )
++                                    } else if virt {
++                                        ("stat: oldview virtual", "stat: oldview ns virtual")
++                                    } else {
++                                        ("stat: oldview physical", "stat: oldview ns physical")
++                                    }
++                                }
++                                Err(reason) => (
++                                    reason,
++                                    match reason {
++                                        "stat: oldview absent" => "stat: oldview ns absent",
++                                        "stat: oldview pending" => "stat: oldview ns pending",
++                                        "stat: oldview this present" => {
++                                            "stat: oldview ns this present"
++                                        }
++                                        "stat: oldview owns texels" => {
++                                            "stat: oldview ns owns texels"
++                                        }
++                                        "stat: oldview view mismatch" => {
++                                            "stat: oldview ns view mismatch"
++                                        }
++                                        _ => "stat: oldview ns other",
++                                    },
++                                ),
++                            };
++                            let b = self.gpu.as_mut().unwrap();
++                            b.stat(reason, 1);
++                            b.stat(group, cost);
++                            b.stat(
++                                match storage {
++                                    Some(TextureBacking::Linear(_)) => {
++                                        "stat: oldview misses linear"
++                                    }
++                                    Some(TextureBacking::Virtual { .. }) => {
++                                        "stat: oldview misses virtual"
++                                    }
++                                    _ => "stat: oldview misses absent",
++                                },
++                                1,
++                            );
+                             let (sample_type, _) = self.remember_binding(
+                                 handle,
+                                 texture,

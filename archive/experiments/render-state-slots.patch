@@ -1,0 +1,181 @@
+--- a/crates/echora-runtime/src/nvn.rs
++++ b/crates/echora-runtime/src/nvn.rs
+@@ -1171,6 +1171,151 @@
+     pub texels: Vec<[f32; 4]>,
+ }
+
++/// Record each binding once. Draws can address the most common names by
++/// slot, while dumps and the less common names use the original lookup order.
++#[derive(Clone, Debug)]
++pub struct CommandState {
++    indices: FastMap<&'static str, usize>,
++    commands: Vec<Option<Command>>,
++}
++
++const STATE_SLOTS: usize = 23;
++
++impl Default for CommandState {
++    fn default() -> Self {
++        let mut commands = Vec::new();
++        commands.resize_with(STATE_SLOTS, || None);
++        Self {
++            indices: FastMap::default(),
++            commands,
++        }
++    }
++}
++
++impl CommandState {
++    // Fold a constant property name at each read site. The indices for
++    // uncommon names start beyond this prefix, even in an empty state.
++    #[inline(always)]
++    fn hot(key: &str) -> Option<usize> {
++        Some(match key {
++            "BindProgram@0" => 0,
++            "BindProgram@1" => 1,
++            "BindProgram@2" => 2,
++            "BindProgram@3" => 3,
++            "BindProgram@4" => 4,
++            "BindProgram@5" => 5,
++            "BindProgram@6" => 6,
++            "BindProgram@7" => 7,
++            "BindVertexAttribState" => 8,
++            "BindVertexStreamState" => 9,
++            "SetTexturePool" => 10,
++            "SetSamplerPool" => 11,
++            "SetViewport" => 12,
++            "SetDepthRange" => 13,
++            "SetPrimitiveRestart" => 14,
++            "SetPolygonOffsetClamp" => 15,
++            "SetBlendColor" => 16,
++            "BindPolygonState" => 17,
++            "BindChannelMaskState" => 18,
++            "BindColorState" => 19,
++            "BindDepthStencilState" => 20,
++            "BindMultisampleState" => 21,
++            "BindBlendState" => 22,
++            _ => return None,
++        })
++    }
++
++    #[inline]
++    pub fn insert(&mut self, name: &'static str, command: Command) -> Option<Command> {
++        if let Some(slot) = Self::hot(name) {
++            let previous = self.commands[slot].replace(command);
++            if previous.is_none() {
++                self.indices.insert(name, slot);
++            }
++            return previous;
++        }
++        let index = *self.indices.entry(name).or_insert_with(|| {
++            self.commands.push(None);
++            self.commands.len() - 1
++        });
++        self.commands[index].replace(command)
++    }
++
++    #[inline]
++    pub fn get(&self, key: &str) -> Option<&Command> {
++        let slot = match Self::hot(key) {
++            Some(slot) => slot,
++            None => *self.indices.get(key)?,
++        };
++        self.commands[slot].as_ref()
++    }
++
++    pub fn iter(&self) -> impl Iterator<Item = (&&'static str, &Command)> {
++        self.indices
++            .iter()
++            .map(|(k, &id)| (k, self.commands[id].as_ref().unwrap()))
++    }
++
++    pub fn keys(&self) -> impl Iterator<Item = &&'static str> {
++        self.indices.keys()
++    }
++}
++
++impl std::ops::Index<&str> for CommandState {
++    type Output = Command;
++    fn index(&self, key: &str) -> &Command {
++        self.get(key).expect("unbound command")
++    }
++}
++
++#[cfg(test)]
++mod command_state_tests {
++    use super::*;
++    #[test]
++    fn hot_slots_and_other_bindings_are_independent() {
++        let mut state = CommandState::default();
++        let keys = [
++            "SetViewport",
++            "BindProgram@5",
++            "BindProgram@0",
++            "BindVertexStreamState",
++            "BindVertexAttribState",
++            "BindTexture/2/15",
++            "SetTexturePool",
++            "SetSamplerPool",
++            "BindBlendState",
++            "BindProgram@6",
++            "SetViewportArray",
++            "BindProgram",
++            "BindProgram@8",
++            "",
++        ];
++        let cmd = |name, id| Command {
++            name,
++            x: [id; 8],
++            v: [!id; 8],
++            captured: vec![id, 7],
++            states: Default::default(),
++        };
++        for (id, k) in keys.into_iter().enumerate() {
++            assert!(state.get(k).is_none());
++            assert!(state.insert(k, cmd(k, id as u64)).is_none());
++        }
++        let saved = state.clone();
++        for (id, k) in keys.into_iter().enumerate().rev() {
++            let x = id as u64;
++            assert_eq!(state.insert(k, cmd(k, !x)).unwrap().captured, [x, 7]);
++            assert_eq!(state[k].v, [x; 8]);
++            assert_eq!(saved[k].x, [x; 8]);
++        }
++        assert_eq!(state.keys().count(), keys.len());
++        for (&name, bind) in state.iter() {
++            assert_eq!(name, bind.name);
++            assert!(std::ptr::eq(bind, &state[name]));
++        }
++    }
++}
++
+ const MAX_COLOR_TARGETS: usize = 8;
+
+ #[derive(Clone, Debug, Default)]
+@@ -1207,7 +1352,7 @@
+     /// Decoded raster state follows the queue across switches and replays.
+     raster: gpu::RasterBindings,
+     /// Original bindings are also available to diagnostic command dumps.
+-    pub state: FastMap<&'static str, Command>,
++    pub state: CommandState,
+     descriptor_epoch: Option<u64>,
+     /// A queue released by a guest wait can see registrations published
+     /// while it was blocked.
+@@ -7921,7 +8066,7 @@
+                 });
+             text += &format!("indirect record words {words:x?}\n");
+         }
+-        for (key, bind) in &self.render.state {
++        for (key, bind) in self.render.state.iter() {
+             let Some(bit) = key.strip_prefix("BindProgram@") else {
+                 continue;
+             };
+@@ -8150,7 +8295,7 @@
+     /// them).
+     fn bound_stage_keys(&self, core: &Guest) -> Vec<u64> {
+         let mut keys = Vec::new();
+-        for (key, bind) in &self.render.state {
++        for (key, bind) in self.render.state.iter() {
+             if !key.starts_with("BindProgram@") {
+                 continue;
+             }

@@ -1,0 +1,306 @@
+--- a/crates/echora-gpu/src/renderer.rs
++++ b/crates/echora-gpu/src/renderer.rs
+@@ -652,6 +652,7 @@
+     /// Held while the queue is used (submissions, presents).
+     pub(crate) queue_lock: std::sync::Arc<std::sync::Mutex<()>>,
+     submitter: Option<Submitter>,
++    pool_cleanup: Option<PoolCleanup>,
+     /// The texture pool's set (`crate::pool`), once a program reads it.
+     pub(crate) texture_pool: Option<crate::pool::TexturePool>,
+     pub(crate) spare_texture_pool: Option<crate::pool::TexturePool>,
+@@ -958,6 +959,160 @@
+     area: [i32; 4],
+ }
+
++/// The spare owns one primary command buffer and its pool. The ring, fence,
++/// descriptors, queries and recorded resource lifetimes stay with the slot.
++struct SpareCommands {
++    gpu: std::sync::Arc<Gpu>,
++    pool: vk::CommandPool,
++    commands: vk::CommandBuffer,
++}
++
++impl SpareCommands {
++    fn new(gpu: std::sync::Arc<Gpu>) -> Result<Self, String> {
++        let info = vk::CommandPoolCreateInfo::default().queue_family_index(gpu.queue_family);
++        // SAFETY: this is the renderer's device and graphics queue family.
++        let pool = unsafe { gpu.device.create_command_pool(&info, None) }
++            .map_err(vk_error("vkCreateCommandPool"))?;
++        let mut pair = Self {
++            gpu,
++            pool,
++            commands: vk::CommandBuffer::null(),
++        };
++        let alloc = vk::CommandBufferAllocateInfo::default()
++            .command_pool(pool)
++            .level(vk::CommandBufferLevel::PRIMARY)
++            .command_buffer_count(1);
++        // SAFETY: we have sole ownership of this new pool.
++        pair.commands = unsafe { pair.gpu.device.allocate_command_buffers(&alloc) }
++            .map_err(vk_error("vkAllocateCommandBuffers"))?[0];
++        Ok(pair)
++    }
++    fn swap(&mut self, slot: &mut Slot) {
++        std::mem::swap(&mut self.pool, &mut slot.command_pool);
++        std::mem::swap(&mut self.commands, &mut slot.commands);
++    }
++    fn clear(self) -> Result<Self, String> {
++        // SAFETY: retire_current has waited for both submission and GPU completion.
++        // The worker owns the pool until it publishes this pair.
++        unsafe {
++            self.gpu
++                .device
++                .reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())
++        }
++        .map_err(vk_error("vkResetCommandPool"))?;
++        Ok(self)
++    }
++}
++
++impl Drop for SpareCommands {
++    fn drop(&mut self) {
++        // SAFETY: the pair can only hold an unused or completed buffer.
++        unsafe { self.gpu.device.destroy_command_pool(self.pool, None) }
++    }
++}
++
++/// Only one pool may be outstanding. If the worker is busy, reset
++/// synchronously rather than holding up another submission for the spare.
++struct PoolCleanup {
++    ready: Option<SpareCommands>,
++    send: Option<std::sync::mpsc::SyncSender<SpareCommands>>,
++    done: std::sync::Mutex<std::sync::mpsc::Receiver<Result<SpareCommands, String>>>,
++    worker: Option<std::thread::JoinHandle<()>>,
++    offloaded: u64,
++    inline: u64,
++}
++impl PoolCleanup {
++    fn new(gpu: std::sync::Arc<Gpu>) -> Result<Self, String> {
++        let ready = Some(SpareCommands::new(gpu)?);
++        let (send, take) = std::sync::mpsc::sync_channel::<SpareCommands>(1);
++        let (finish, done) = std::sync::mpsc::sync_channel(1);
++        let worker = std::thread::Builder::new()
++            .name("echora-cleanup".into())
++            .spawn(move || {
++                // Keep the command pool worker on the same set as the ordinary host workers.
++                #[cfg(target_os = "linux")]
++                // SAFETY: read the process leader's current mask into a cpu_set_t.
++                // Set only this worker's affinity.
++                unsafe {
++                    let mut set = std::mem::zeroed::<libc::cpu_set_t>();
++                    let size = std::mem::size_of_val(&set);
++                    if libc::sched_getaffinity(libc::getpid(), size, &mut set) == 0 {
++                        libc::sched_setaffinity(0, size, &set);
++                    }
++                }
++
++                while let Ok(pair) = take.recv() {
++                    let result = pair.clear();
++                    let stop = result.is_err();
++                    if finish.send(result).is_err() || stop {
++                        break;
++                    }
++                }
++            })
++            .map_err(|e| format!("command pool cleanup: {e}"))?;
++        Ok(Self {
++            ready,
++            send: Some(send),
++            done: std::sync::Mutex::new(done),
++            worker: Some(worker),
++            offloaded: 0,
++            inline: 0,
++        })
++    }
++    fn exchange(&mut self, slot: &mut Slot) -> Result<bool, String> {
++        use std::sync::mpsc::TryRecvError;
++        let mut next = match self.ready.take() {
++            Some(pair) => pair,
++            None => match self
++                .done
++                .get_mut()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .try_recv()
++            {
++                Ok(result) => result?,
++                Err(TryRecvError::Empty) => {
++                    self.inline += 1;
++                    return Ok(false);
++                }
++                Err(TryRecvError::Disconnected) => {
++                    return Err("command pool cleanup disconnected".into());
++                }
++            },
++        };
++        next.swap(slot);
++        self.send
++            .as_ref()
++            .expect("live reset worker")
++            .send(next)
++            .map_err(|_| "command pool cleanup stopped".to_string())?;
++        self.offloaded += 1;
++        Ok(true)
++    }
++    fn drain(&mut self) -> Result<(), String> {
++        if self.ready.is_none() {
++            self.ready = Some(
++                self.done
++                    .get_mut()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner)
++                    .recv()
++                    .map_err(|_| "command pool cleanup terminated".to_string())??,
++            );
++        }
++        Ok(())
++    }
++}
++impl Drop for PoolCleanup {
++    fn drop(&mut self) {
++        self.send.take();
++        if let Some(worker) = self.worker.take() {
++            let _ = worker.join();
++        }
++        if std::env::var_os("ECHORA_POOL_PROBE").is_some() {
++            eprintln!("cleanup: worker {} inline {}", self.offloaded, self.inline);
++        }
++    }
++}
++
+ impl Slot {
+     fn new(device: &ash::Device, queue_family: u32) -> Result<Self, String> {
+         let mut slot = Self {
+@@ -1366,6 +1521,7 @@
+             timer,
+             shader_cache: None,
+             fatal: None,
++            pool_cleanup: None,
+             gpu,
+             submission_timeline,
+             queue_lock,
+@@ -1464,6 +1620,9 @@
+             let ring = renderer.host_buffer_with(RING_SIZE, usage, addressable)?;
+             renderer.spares[index].ring = ring;
+         }
++        if std::env::var_os("ECHORA_POOL_CLEANUP").is_some_and(|v| v == "1") {
++            renderer.pool_cleanup = Some(PoolCleanup::new(renderer.gpu.clone())?);
++        }
+         Ok(renderer)
+     }
+
+@@ -3986,6 +4145,10 @@
+             // slot. Every earlier batch that could use its resources is done.
+             self.release_retired_resources();
+         }
++        if let Some(cleanup) = &mut self.pool_cleanup {
++            let finished = cleanup.drain();
++            finished.inspect_err(|e| self.note_command_failure(e))?;
++        }
+         Ok(())
+     }
+
+@@ -4515,23 +4678,47 @@
+                 }
+             }
+         }
++
++        let resetting = std::time::Instant::now();
+         // SAFETY: the fence has signaled and this slot is no longer in use.
+         unsafe {
+-            device
+-                .reset_command_pool(self.slot.command_pool, vk::CommandPoolResetFlags::empty())
+-                .map_err(vk_error("vkResetCommandPool"))?;
+-            device
+-                .reset_descriptor_pool(
+-                    self.slot.descriptor_pool,
+-                    vk::DescriptorPoolResetFlags::empty(),
+-                )
+-                .map_err(vk_error("vkResetDescriptorPool"))?;
++            if let Some(cleanup) = &mut self.pool_cleanup {
++                // A completed ONE_TIME_SUBMIT buffer is invalid. Free the
++                // descriptors before handing its pool to the worker.
++                device
++                    .reset_descriptor_pool(
++                        self.slot.descriptor_pool,
++                        vk::DescriptorPoolResetFlags::empty(),
++                    )
++                    .map_err(vk_error("vkResetDescriptorPool"))?;
++
++                if !cleanup.exchange(&mut self.slot)? {
++                    device
++                        .reset_command_pool(
++                            self.slot.command_pool,
++                            vk::CommandPoolResetFlags::empty(),
++                        )
++                        .map_err(vk_error("vkResetCommandPool"))?;
++                }
++            } else {
++                device
++                    .reset_command_pool(self.slot.command_pool, vk::CommandPoolResetFlags::empty())
++                    .map_err(vk_error("vkResetCommandPool"))?;
++                device
++                    .reset_descriptor_pool(
++                        self.slot.descriptor_pool,
++                        vk::DescriptorPoolResetFlags::empty(),
++                    )
++                    .map_err(vk_error("vkResetDescriptorPool"))?;
++            }
+             // Keep the completed fence signaled if a pool reset fails,
+             // so a retry can observe completion without another submission.
+             device
+                 .reset_fences(&[self.slot.fence])
+                 .map_err(vk_error("vkResetFences"))?;
+         }
++
++        let reset_ns = resetting.elapsed().as_nanos() as u64;
+         self.slot.in_flight = false;
+         // Its markers are passed: their events are reset for reuse.
+         for id in std::mem::take(&mut self.slot.markers) {
+@@ -4585,6 +4772,7 @@
+             self.completed_reads.push((token, bytes));
+         }
+         self.slot.pending_reads = pending_reads;
++        self.stat("stat: command pool reset path ns", reset_ns);
+         self.slot.ring_used = 0;
+         self.slot.sets_used = 0;
+         self.slot.descriptors_used = [0; 4];
+@@ -9911,6 +10099,7 @@
+         }
+         self.set_condition(None);
+         let flushed = self.flush();
++        self.pool_cleanup.take();
+         if let Some(mut submitter) = self.submitter.take() {
+             submitter.stop();
+         }
+@@ -10403,6 +10592,32 @@
+     }
+
+     #[test]
++
++    fn pool_handoff_preserves_queued_read_values() {
++        let Some(mut renderer) = renderer() else {
++            return;
++        };
++        renderer.pool_cleanup = Some(super::PoolCleanup::new(renderer.gpu.clone()).unwrap());
++        renderer.resident_buffer(1, 4).unwrap();
++        let mut tokens = Vec::new();
++        for i in 0..60u32 {
++            renderer.fill_resident(1, 0, 4, i).unwrap();
++            tokens.push(renderer.read_resident(1, 0, 4).unwrap());
++            renderer.submit_frame().unwrap();
++        }
++        renderer.flush().unwrap();
++        assert!(!renderer.reads_pending());
++        let reads = renderer.take_reads(&tokens);
++        for (i, token) in tokens.iter().enumerate() {
++            assert_eq!(reads[token], (i as u32).to_le_bytes());
++        }
++        let cleanup = renderer.pool_cleanup.as_ref().unwrap();
++        assert!(cleanup.ready.is_some());
++        assert!(cleanup.offloaded > 0);
++        assert_eq!(cleanup.offloaded + cleanup.inline, 60);
++        eprintln!("pool handoff completed");
++    }
++    #[test]
+     fn flush_collects_reads_from_queued_and_recorded_work() {
+         let Some(mut renderer) = renderer() else {
+             return;

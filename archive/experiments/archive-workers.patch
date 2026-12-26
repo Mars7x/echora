@@ -1,0 +1,1109 @@
+--- a/crates/echora-gpu/src/renderer.rs
++++ b/crates/echora-gpu/src/renderer.rs
+@@ -83,25 +83,117 @@
+     image: Option<vk::Image>,
+ }
+
++/// In-flight transfers still share one ring's budget. Once the raw bytes
++/// have reached the compression thread they no longer need a ring slot.
++/// Allow another ring's worth of work to overlap compression without
++/// growing the staging allocation or allowing the compression queue to
++/// grow without bound. Count cancelled jobs until their copies retire.
++fn archive_has_room(
++    pending: &FastMap<u64, PendingArchive>,
++    total: u64,
++    size: u64,
++    overlap: bool,
++) -> bool {
++    if total + size <= RING_SIZE {
++        return true;
++    }
++    if !overlap || total + size > 2 * RING_SIZE {
++        return false;
++    }
++    let transferring: u64 = pending
++        .values()
++        .filter(|item| item.read.is_some())
++        .map(|item| item.bytes)
++        .sum();
++    transferring + size <= RING_SIZE
++}
++
++fn archive_minimum() -> u64 {
++    static MINIMUM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    let minimum =
++        *MINIMUM.get_or_init(
++            || match std::env::var("ECHORA_ARCHIVE_MINIMUM").as_deref() {
++                Ok("1024") => 1 << 20,
++                Ok("512") => 1 << 19,
++                Ok("128") => 1 << 17,
++                Ok("64") => 1 << 16,
++                _ => 1 << 18,
++            },
++        );
++    minimum
++}
++
+ struct ArchiveCompressor {
+     jobs: std::sync::mpsc::Sender<(u64, Vec<u8>)>,
+-    results: std::sync::mpsc::Receiver<(u64, Option<Vec<u8>>)>,
++    results: std::sync::mpsc::Receiver<CompressionResult>,
+     thread: std::thread::JoinHandle<()>,
+ }
+
++struct CompressionResult {
++    key: u64,
++    bytes: Option<Vec<u8>>,
++    ns: u64,
++    index: u8,
++    raw: u64,
++}
++
+ impl ArchiveCompressor {
+-    fn start() -> Option<Self> {
++    fn start(setup: impl FnOnce() + Send + 'static) -> Option<Self> {
++        let (parallel, level) = match std::env::var("ECHORA_ARCHIVE_THREADS").as_deref() {
++            Ok("dual") => (true, 1),
++            Ok("quick") => (false, -1),
++            Ok("dense") => (false, 2),
++            _ => (false, 1),
++        };
++        Self::start_workers(setup, parallel, level)
++    }
++
++    fn start_workers(
++        setup: impl FnOnce() + Send + 'static,
++        parallel: bool,
++        level: i32,
++    ) -> Option<Self> {
+         let (jobs, pending) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+         let (finished, results) = std::sync::mpsc::channel();
+         let thread = std::thread::Builder::new()
+             .name("echora-target-archive".into())
+             .spawn(move || {
+-                let mut compressor = zstd::bulk::Compressor::new(1).ok();
+-                for (key, raw) in pending {
+-                    let compressed = compressor.as_mut().and_then(|c| c.compress(&raw).ok());
+-                    if finished.send((key, compressed)).is_err() {
+-                        break;
++                setup();
++                let pending = std::sync::Mutex::new(pending);
++                let consume = |index| {
++                    let mut codec = zstd::bulk::Compressor::new(level).ok();
++                    loop {
++                        let next = pending.lock().unwrap().recv();
++                        let Ok((key, raw)) = next else { break };
++                        let timer = std::time::Instant::now();
++                        let bytes = codec.as_mut().and_then(|c| c.compress(&raw).ok());
++                        let ns = timer.elapsed().as_nanos() as u64;
++                        let raw = raw.len() as u64;
++                        if finished
++                            .send(CompressionResult {
++                                key,
++                                bytes,
++                                ns,
++                                index,
++                                raw,
++                            })
++                            .is_err()
++                        {
++                            break;
++                        }
+                     }
++                };
++                if parallel {
++                    // Spawn after setup so the second worker inherits the
++                    // allowed CPU mask. A failed spawn leaves one consumer.
++                    std::thread::scope(|scope| {
++                        let _helper = std::thread::Builder::new()
++                            .name("echora-archive-2".into())
++                            .spawn_scoped(scope, || consume(1));
++                        consume(0);
++                    });
++                } else {
++                    consume(0);
+                 }
+             })
+             .ok()?;
+@@ -5897,17 +5989,39 @@
+         let Ok((_, size)) = self.archive_copy(key) else {
+             return Ok(ArchiveRequest::Ineligible);
+         };
+-        if !(1 << 20..=RING_SIZE).contains(&size) {
++        let minimum = archive_minimum();
++        if !(minimum..=RING_SIZE).contains(&size) {
+             return Ok(ArchiveRequest::Ineligible);
+         }
+-        if self.pending_archives.contains_key(&key)
+-            || self.pending_archive_bytes + size > RING_SIZE
+-            || !self.slot.ring_fits(size, 16)
+-        {
++        let image = target.image;
++        static OVERLAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let overlap =
++            *OVERLAP.get_or_init(|| std::env::var("ECHORA_PIPE_ARCHIVES").as_deref() != Ok("0"));
++        if self.pending_archives.contains_key(&key) {
+             return Ok(ArchiveRequest::Deferred);
+         }
+-        let image = target.image;
++        if !archive_has_room(
++            &self.pending_archives,
++            self.pending_archive_bytes,
++            size,
++            overlap,
++        ) {
++            self.stat("stat: archive capacity deferrals", 1);
++            return Ok(ArchiveRequest::Deferred);
++        }
++        if !self.slot.ring_fits(size, 16) {
++            self.stat("stat: archive ring deferrals", 1);
++            return Ok(ArchiveRequest::Deferred);
++        }
++        if self.pending_archive_bytes + size > RING_SIZE {
++            self.stat("stat: archive overlapped copies", 1);
++            self.stat("stat: archive overlapped bytes", size);
++        }
+         let token = self.queue_target_archive_read(key)?;
++        if size < 1 << 20 {
++            self.stat("stat: small snapshots requested", 1);
++            self.stat("stat: small snapshot readback bytes", size);
++        }
+         self.pending_archives.insert(
+             key,
+             PendingArchive {
+@@ -5926,9 +6040,16 @@
+         }
+     }
+
++    /// Start the archive worker with the caller's setup on its own thread.
++    /// The first caller chooses the setup. Failure uses inline compression.
++    pub fn start_archive_worker(&self, setup: impl FnOnce() + Send + 'static) {
++        self.archive_compressor
++            .get_or_init(|| ArchiveCompressor::start(setup));
++    }
++
+     /// Move completed copies to the compression worker and collect its
+     /// results. A target remains live, and can cancel its archive, until
+-    /// the result is collected. The readback limit covers both stages.
++    /// the result is collected. The total budget includes both stages.
+     pub fn finish_target_archives(&mut self) -> Result<(), String> {
+         if self.pending_archives.is_empty() {
+             return Ok(());
+@@ -5940,8 +6061,44 @@
+             .into_iter()
+             .flat_map(|worker| worker.results.try_iter())
+             .collect();
+-        for (key, bytes) in compressed {
++        for CompressionResult {
++            key,
++            bytes,
++            ns,
++            index,
++            raw,
++        } in compressed
++        {
++            let before = std::time::Instant::now();
++            self.stat("stat: snapshot compressor raw bytes", raw);
++            self.stat(
++                "stat: snapshot compressor encoded bytes",
++                bytes.as_ref().map_or(0, |b| b.len() as u64),
++            );
++            self.stat(
++                if index == 0 {
++                    "stat: snapshot compressor ns"
++                } else {
++                    "stat: secondary compressor ns"
++                },
++                ns,
++            );
++            self.stat(
++                if index == 0 {
++                    "stat: snapshot compressor jobs"
++                } else {
++                    "stat: secondary compressor jobs"
++                },
++                1,
++            );
++            if self.pending_archives[&key].image.is_none() {
++                self.stat("stat: cancelled compression bytes", raw);
++            }
+             self.finish_target_archive(key, bytes);
++            self.stat(
++                "stat: compressor finish ns",
++                before.elapsed().as_nanos() as u64,
++            );
+         }
+         let mut tokens: Vec<_> = self
+             .pending_archives
+@@ -5968,7 +6125,7 @@
+             }
+             let worker = self
+                 .archive_compressor
+-                .get_or_init(ArchiveCompressor::start);
++                .get_or_init(|| ArchiveCompressor::start(|| {}));
+             let raw = match worker {
+                 Some(worker) => match worker.jobs.send((key, raw)) {
+                     Ok(()) => continue,
+@@ -6018,6 +6175,14 @@
+         let target = self.targets.remove(&key).unwrap();
+         self.slot.retired_uploads.push(target);
+         self.stat("stat: inactive target image bytes archived", archive.bytes);
++        if archive.bytes < 1 << 20 {
++            self.stat("stat: small snapshots retained", 1);
++            self.stat("stat: small snapshots retained bytes", archive.bytes);
++            self.stat(
++                "stat: small snapshots compressed bytes",
++                compressed.len() as u64,
++            );
++        }
+         self.stat(
+             "stat: inactive target compressed bytes",
+             compressed.len() as u64,
+@@ -6094,6 +6259,14 @@
+         self.target_changes += 1;
+         self.changed_targets.push(key);
+         self.stat("stat: target archives restored", 1);
++        if bytes.len() < 1 << 20 {
++            self.stat("stat: small snapshots restored", 1);
++            self.stat("stat: small snapshots restored bytes", bytes.len() as u64);
++            self.stat(
++                "stat: small snapshots restored us",
++                started.elapsed().as_micros() as u64,
++            );
++        }
+         self.stat(
+             "stat: restored target archive compressed bytes",
+             compressed_bytes,
+@@ -6329,6 +6502,20 @@
+         ]
+     }
+
++    pub fn retired_bytes(&self, key: u64) -> Option<(u64, bool)> {
++        let t = self.targets.get(&key)?;
++        let ready = t.layout != vk::ImageLayout::UNDEFINED
++            && !self.fresh_targets.contains(&key)
++            && key < STAGING_KEYS
++            && self
++                .archive_copy(key)
++                .is_ok_and(|(_, size)| (archive_minimum()..=RING_SIZE).contains(&size));
++        Some((t.allocation_bytes, ready))
++    }
++    pub fn pending_archive_size(&self) -> u64 {
++        self.pending_archive_bytes
++    }
++
+     /// Vulkan image allocations held by each cache, including command
+     /// buffers that still own images removed from either cache.
+     pub fn image_allocation_bytes(&self) -> [(&'static str, u64); 3] {
+@@ -12612,7 +12799,11 @@
+         renderer.flush().unwrap();
+         renderer.finish_target_archives().unwrap();
+         if let Some(worker) = renderer.archive_compressor.get().and_then(Option::as_ref) {
+-            let (result, compressed) = worker
++            let super::CompressionResult {
++                key: result,
++                bytes: compressed,
++                ..
++            } = worker
+                 .results
+                 .recv_timeout(std::time::Duration::from_secs(5))
+                 .unwrap();
+@@ -12842,6 +13033,204 @@
+     }
+
+     #[test]
++    fn archive_capacity_counts_cancelled_copies_until_their_read_finishes() {
++        let mut pending = FastMap::default();
++        let mut total = 0;
++        let chunk = RING_SIZE / 2;
++        for (key, token) in [(1, None), (2, Some(5))] {
++            pending.insert(
++                key,
++                PendingArchive {
++                    read: token,
++                    bytes: chunk,
++                    image: None,
++                },
++            );
++            total += chunk;
++        }
++        assert!(!archive_has_room(&pending, total, 1, false));
++        assert!(archive_has_room(&pending, total, chunk, true));
++        assert!(!archive_has_room(&pending, total, chunk + 1, true));
++        // Both transfers completed, even if the worker hasn't returned
++        // either result. Keep the two-stage bound even after another
++        // compression job begins.
++        pending.get_mut(&2).unwrap().read = None;
++        assert!(archive_has_room(&pending, total, RING_SIZE, true));
++        pending.insert(
++            3,
++            PendingArchive {
++                read: None,
++                bytes: chunk,
++                image: None,
++            },
++        );
++        total += chunk;
++        assert!(archive_has_room(&pending, total, chunk, true));
++        assert!(!archive_has_room(&pending, total, chunk + 1, true));
++    }
++
++    #[test]
++    fn parallel_snapshots_return_each_completed_payload_with_its_key() {
++        use std::collections::BTreeMap;
++        use std::sync::{
++            Arc,
++            atomic::{AtomicUsize, Ordering},
++        };
++        for (parallel, level) in [(false, 1), (true, 1), (false, -1)] {
++            let first = Arc::new(AtomicUsize::new(0));
++            let count = first.clone();
++            let worker = super::ArchiveCompressor::start_workers(
++                move || {
++                    count.fetch_add(1, Ordering::Relaxed);
++                },
++                parallel,
++                level,
++            )
++            .unwrap();
++            let mut expected = BTreeMap::new();
++            for k in 0..43u64 {
++                let mut raw = vec![k as u8; 65533 + ((k as usize) * 17)];
++                if k % 7 == 0 {
++                    raw.resize(921600, k as u8);
++                }
++                raw[4096..4104].copy_from_slice(&k.to_be_bytes());
++                worker.jobs.send((k, raw.clone())).unwrap();
++                expected.insert(k, raw);
++            }
++            for _ in 0..43 {
++                let item = worker
++                    .results
++                    .recv_timeout(std::time::Duration::from_secs(5))
++                    .unwrap();
++                let original = expected.remove(&item.key).unwrap();
++                assert_eq!(original.len(), item.raw as usize);
++                assert!(item.index <= u8::from(parallel));
++                assert_eq!(
++                    zstd::bulk::decompress(&item.bytes.unwrap(), original.len()).unwrap(),
++                    original
++                );
++            }
++            assert!(expected.is_empty());
++            worker.stop();
++            assert_eq!(first.load(Ordering::Relaxed), 1);
++        }
++    }
++
++    #[test]
++    fn pending_compression_can_overlap_a_second_transfer() {
++        let Some(mut renderer) = renderer() else {
++            return;
++        };
++        // A little over half of the ring per image.
++        let pixels = 3072 * 2732;
++        let size = 4 * pixels as u64;
++        let clear = |r: &mut Renderer, k, value| {
++            r.clear_color(
++                k,
++                None,
++                vk::ClearColorValue {
++                    float32: [value, 0., 0., 1.],
++                },
++            )
++            .unwrap();
++        };
++        for key in 1..=3 {
++            renderer
++                .target(key, 3072, 2732, vk::Format::R8G8B8A8_UNORM)
++                .unwrap();
++            clear(&mut renderer, key, 1.);
++        }
++        assert_eq!(
++            renderer.queue_target_archive(1).unwrap(),
++            ArchiveRequest::Queued
++        );
++        renderer.flush().unwrap();
++        renderer.finish_target_archives().unwrap();
++        if let Some(first) = renderer.pending_archives.get(&1) {
++            assert!(first.read.is_none());
++            assert_eq!(renderer.pending_archive_bytes, size);
++        }
++        assert_eq!(
++            renderer.queue_target_archive(2).unwrap(),
++            ArchiveRequest::Queued
++        );
++        assert_eq!(
++            renderer.queue_target_archive(3).unwrap(),
++            ArchiveRequest::Deferred
++        );
++        // If a worker is unavailable, compression falls back to the caller.
++        renderer.restore_archived_target(1).unwrap();
++        clear(&mut renderer, 1, 0.);
++        renderer.flush().unwrap();
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
++        while !renderer.pending_archives.is_empty() {
++            assert!(std::time::Instant::now() < deadline);
++            renderer.finish_target_archives().unwrap();
++            std::thread::yield_now();
++        }
++        assert!(renderer.archived_targets.contains_key(&2));
++        assert_eq!(renderer.pending_archive_bytes, 0);
++        renderer.restore_archived_target(2).unwrap();
++        assert_eq!(
++            renderer.read_target_bytes(1, 4).unwrap(),
++            [0, 0, 0, 255].repeat(pixels)
++        );
++        assert_eq!(
++            renderer.read_target_bytes(2, 4).unwrap(),
++            [255, 0, 0, 255].repeat(pixels)
++        );
++    }
++
++    #[test]
++    fn small_target_archives_keep_the_full_payload_and_cancel_on_write() {
++        let Some(mut renderer) = renderer() else {
++            return;
++        };
++        let format = vk::Format::R8G8B8A8_UNORM;
++        let clear = |r: &mut Renderer, key, color| {
++            r.clear_color(key, None, vk::ClearColorValue { float32: color })
++                .unwrap();
++        };
++        let red = [1.0, 0.0, 0.0, 1.0];
++        let blue = [0.0, 0.0, 1.0, 1.0];
++        // The cut-off is the packed buffer length, including for odd
++        // widths where the Vulkan allocation can be several pages larger.
++        for (key, w, h) in [(1, 255, 257), (2, 256, 256), (3, 381, 275)] {
++            renderer.target(key, w, h, format).unwrap();
++            clear(&mut renderer, key, red);
++            let expected = if key == 1 {
++                ArchiveRequest::Ineligible
++            } else {
++                ArchiveRequest::Queued
++            };
++            assert_eq!(renderer.queue_target_archive(key).unwrap(), expected);
++        }
++        // A command which reuses this image before the transfer finishes
++        // must keep the newer contents.
++        clear(&mut renderer, 2, blue);
++        renderer.flush().unwrap();
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
++        while !renderer.pending_archives.is_empty() {
++            assert!(std::time::Instant::now() < deadline);
++            renderer.finish_target_archives().unwrap();
++            std::thread::yield_now();
++        }
++        assert_eq!(renderer.archived_targets.len(), 1);
++        assert_eq!(renderer.archived_targets[&3].decoded_bytes, 381 * 275 * 4);
++        assert_eq!(
++            renderer.read_target_bytes(2, 4).unwrap(),
++            [0, 0, 255, 255].repeat(256 * 256)
++        );
++        renderer.restore_archived_target(3).unwrap();
++        assert_eq!(
++            renderer.read_target_bytes(3, 4).unwrap(),
++            [255, 0, 0, 255].repeat(381 * 275)
++        );
++        assert!(renderer.archived_targets.is_empty());
++        assert_eq!(renderer.pending_archive_bytes, 0);
++    }
++
++    #[test]
+     fn retiring_an_image_keeps_its_scaled_texels_and_logical_target_key() {
+         let Some(mut renderer) = renderer() else {
+             return;
+--- a/crates/echora-gpu/src/vulkan.rs
++++ b/crates/echora-gpu/src/vulkan.rs
+@@ -9,6 +9,32 @@
+
+ use crate::shader::{Descriptor, DescriptorKind, Stage, Translated};
+
++/// A single observation of a Vulkan memory heap, in bytes. The budget and
++/// process usage are driver estimates. They can change independently.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct HeapBudget {
++    pub device_local: bool,
++    pub size: u64,
++    pub budget: u64,
++    pub usage: u64,
++}
++
++fn heap_budgets(
++    properties: &vk::PhysicalDeviceMemoryProperties,
++    estimates: &vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>,
++) -> Vec<HeapBudget> {
++    properties.memory_heaps[..properties.memory_heap_count as usize]
++        .iter()
++        .enumerate()
++        .map(|(index, heap)| HeapBudget {
++            device_local: heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL),
++            size: heap.size,
++            budget: estimates.heap_budget[index],
++            usage: estimates.heap_usage[index],
++        })
++        .collect()
++}
++
+ pub struct Gpu {
+     pub(crate) entry: ash::Entry,
+     pub(crate) instance: ash::Instance,
+@@ -16,6 +42,7 @@
+     pub device: ash::Device,
+     pub queue: vk::Queue,
+     pub queue_family: u32,
++    memory_budget: bool,
+     pub(crate) timeline_semaphore: bool,
+     shader_object: Option<ash::ext::shader_object::Device>,
+     /// VK_KHR_swapchain is enabled (windowed presentation is possible).
+@@ -318,6 +345,10 @@
+         };
+         let use_objects = objects != 0 && has(ash::ext::shader_object::NAME);
+         let mut enabled_extensions = Vec::new();
++        let memory_budget = has(ash::ext::memory_budget::NAME);
++        if memory_budget {
++            enabled_extensions.push(ash::ext::memory_budget::NAME.as_ptr());
++        }
+         if use_objects {
+             enabled_extensions.push(ash::ext::shader_object::NAME.as_ptr());
+         }
+@@ -682,6 +713,7 @@
+             device,
+             queue,
+             queue_family,
++            memory_budget,
+             timeline_semaphore: s12.timeline_semaphore != 0,
+             shader_object,
+             swapchain,
+@@ -732,6 +764,27 @@
+         })
+     }
+
++    /// Query the process budget and usage for each heap in Vulkan heap
++    /// index order. A driver without VK_EXT_memory_budget returns None.
++    /// This is a snapshot for diagnostics, so only query it on demand.
++    pub fn memory_budget(&self) -> Option<Vec<HeapBudget>> {
++        if !self.memory_budget {
++            return None;
++        }
++        let mut estimates = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
++        let properties = {
++            let mut out = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut estimates);
++            // SAFETY: live physical device and a writable output chain for
++            // an extension advertised by the device.
++            unsafe {
++                self.instance
++                    .get_physical_device_memory_properties2(self.physical, &mut out)
++            };
++            out.memory_properties
++        };
++        Some(heap_budgets(&properties, &estimates))
++    }
++
+     pub fn memory_properties(&self) -> vk::PhysicalDeviceMemoryProperties {
+         // SAFETY: the instance and physical device are live.
+         unsafe {
+@@ -1062,6 +1115,58 @@
+ mod tests {
+     use super::*;
+     #[test]
++    fn budget_entries_preserve_heap_order_and_overcommit() {
++        let mut properties = vk::PhysicalDeviceMemoryProperties {
++            memory_heap_count: 2,
++            ..Default::default()
++        };
++        properties.memory_heaps[0].size = 4096;
++        properties.memory_heaps[1].size = 8192;
++        properties.memory_heaps[1].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
++        let mut estimates = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
++        estimates.heap_budget[..2].copy_from_slice(&[2048, 6000]);
++        estimates.heap_usage[..2].copy_from_slice(&[512, 7000]);
++        assert_eq!(
++            heap_budgets(&properties, &estimates),
++            [
++                HeapBudget {
++                    device_local: false,
++                    size: 4096,
++                    budget: 2048,
++                    usage: 512
++                },
++                HeapBudget {
++                    device_local: true,
++                    size: 8192,
++                    budget: 6000,
++                    usage: 7000
++                },
++            ]
++        );
++    }
++
++    #[test]
++    fn memory_budget_covers_the_physical_device_heaps() {
++        if std::env::var_os("ECHORA_GPU").is_none() {
++            return;
++        }
++        let gpu = Gpu::new().unwrap();
++        let Some(heaps) = gpu.memory_budget() else {
++            return;
++        };
++        let properties = gpu.memory_properties();
++        assert_eq!(heaps.len(), properties.memory_heap_count as usize);
++        for (heap, mem) in heaps.iter().zip(&properties.memory_heaps) {
++            assert_eq!(heap.size, mem.size);
++            assert!(heap.budget > 0 && heap.budget <= heap.size);
++            assert_eq!(
++                heap.device_local,
++                mem.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
++            );
++        }
++    }
++
++    #[test]
+     fn hmma_needs_the_requested_accumulator_without_saturation() {
+         use vk::ComponentTypeKHR as T;
+         let shape = CooperativeMatrixShape {
+--- a/crates/echora-runtime/src/host_cores.rs
++++ b/crates/echora-runtime/src/host_cores.rs
+@@ -8,30 +8,30 @@
+ //! workers and the threads they start run on the other cores. Forest scene,
+ //! Ryzen 7 5800X3D: 19.2-19.4 frames a second without, 19.8-20.0 with.
+ //!
+-//! Only on Linux, with at least eight logical CPUs (a smaller host has no
+-//! core to spare). ECHORA_REPLAY_CORE=0 leaves placement to the scheduler.
++//! Only on Linux, with at least eight allowed logical CPUs.
++//! ECHORA_REPLAY_CORE=0 leaves placement to the scheduler.
+ // sched_setaffinity is a libc call.
+ #![allow(unsafe_code)]
+
+ /// The logical CPUs of the core kept for the replay thread, and every
+-/// other online CPU; `None` when no core is kept.
++/// other allowed CPU; `None` when no core is kept.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub(crate) struct Reserved {
+     pub kept: Vec<usize>,
+     pub others: Vec<usize>,
+ }
+
+-/// The core to keep: the one holding the highest-numbered online CPU (CPU 0
+-/// takes most interrupts), given the online CPUs and each CPU's siblings.
+-fn choose(online: &[usize], siblings: impl Fn(usize) -> Option<Vec<usize>>) -> Option<Reserved> {
+-    if online.len() < 8 {
++/// The core to keep: the one holding the highest-numbered allowed CPU (CPU 0
++/// takes most interrupts), given the allowed CPUs and each CPU's siblings.
++fn choose(allowed: &[usize], siblings: impl Fn(usize) -> Option<Vec<usize>>) -> Option<Reserved> {
++    if allowed.len() < 8 {
+         return None;
+     }
+-    let last = *online.iter().max()?;
++    let last = *allowed.iter().max()?;
+     let mut kept = siblings(last).unwrap_or_else(|| vec![last]);
+-    kept.retain(|cpu| online.contains(cpu));
++    kept.retain(|cpu| allowed.contains(cpu));
+     kept.sort_unstable();
+-    let others: Vec<usize> = online
++    let others: Vec<usize> = allowed
+         .iter()
+         .copied()
+         .filter(|cpu| !kept.contains(cpu))
+@@ -57,37 +57,54 @@
+     Some(cpus)
+ }
+
+-/// The core kept for the replay thread on this host.
++/// A game can inherit a narrower mask than the system's online CPUs,
++/// for example from taskset. The kernel uses the sysfs list format here.
++fn allowed_cpus(status: &str) -> Option<Vec<usize>> {
++    parse_list(
++        status
++            .lines()
++            .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?,
++    )
++}
++
++/// Choose once per run. Effective affinity belongs to the calling thread
++/// and can differ between runs in the same process.
+ pub(crate) fn reserved() -> Option<Reserved> {
+-    static RESERVED: std::sync::OnceLock<Option<Reserved>> = std::sync::OnceLock::new();
+-    RESERVED
+-        .get_or_init(|| {
+-            if !cfg!(target_os = "linux")
+-                || crate::nvn::debug_var_os("ECHORA_REPLAY_CORE").is_some_and(|value| value == "0")
+-            {
+-                return None;
+-            }
+-            let read = |path: &str| std::fs::read_to_string(path).ok();
+-            let online = parse_list(&read("/sys/devices/system/cpu/online")?)?;
+-            choose(&online, |cpu| {
+-                parse_list(&read(&format!(
+-                    "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+-                ))?)
+-            })
+-        })
+-        .clone()
++    if !cfg!(target_os = "linux")
++        || crate::nvn::debug_var_os("ECHORA_REPLAY_CORE").is_some_and(|value| value == "0")
++    {
++        return None;
++    }
++    let read = |path: &str| std::fs::read_to_string(path).ok();
++    let allowed = allowed_cpus(&read("/proc/thread-self/status")?)?;
++    #[cfg(target_os = "linux")]
++    if allowed
++        .iter()
++        .any(|&cpu| cpu >= 8 * std::mem::size_of::<libc::cpu_set_t>())
++    {
++        return None;
++    }
++    choose(&allowed, |cpu| {
++        parse_list(&read(&format!(
++            "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
++        ))?)
++    })
+ }
+
+ /// Restrict the calling thread to `cpus` (threads it starts inherit that).
+ /// A refusal (a container's CPU limit) leaves placement as it was.
+-pub(crate) fn run_on(cpus: &[usize]) {
++pub(crate) fn run_on(cpus: Option<&[usize]>) {
++    let Some(cpus) = cpus else { return };
+     #[cfg(target_os = "linux")]
+     // SAFETY: the set is zeroed and filled within its capacity, and the
+     // call reads it for the calling thread only.
+     unsafe {
+         let mut set: libc::cpu_set_t = std::mem::zeroed();
+         let capacity = 8 * std::mem::size_of::<libc::cpu_set_t>();
+-        for &cpu in cpus.iter().filter(|&&cpu| cpu < capacity) {
++        for &cpu in cpus {
++            if cpu >= capacity {
++                return;
++            }
+             libc::CPU_SET(cpu, &mut set);
+         }
+         libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+@@ -122,6 +139,33 @@
+     }
+
+     #[test]
++    fn restrict_both_pools_to_the_inherited_mask() {
++        let status =
++            "Cpus_allowed:\t3cf3\nCpus_allowed_list:\t0-1,4-7,10-13\nMems_allowed_list:\t0\n";
++        let cpus = allowed_cpus(status).unwrap();
++        let split = choose(&cpus, |cpu| {
++            assert_eq!(cpu, 13);
++            Some(vec![5, 13])
++        })
++        .unwrap();
++        assert_eq!(split.kept, [5, 13]);
++        assert_eq!(split.others, [0, 1, 4, 6, 7, 10, 11, 12]);
++        // Excluding an SMT sibling must keep that CPU out of both pools.
++        let smaller = allowed_cpus("Cpus_allowed_list: 0-1,4,6-7,10-13").unwrap();
++        let split = choose(&smaller, |_| Some(vec![5, 13])).unwrap();
++        assert_eq!(split.kept, [13]);
++        assert_eq!(split.others, [0, 1, 4, 6, 7, 10, 11, 12]);
++    }
++
++    #[test]
++    fn respect_small_and_unavailable_cpu_sets() {
++        assert_eq!(allowed_cpus("Cpus_allowed: ffff"), None);
++        assert_eq!(allowed_cpus("Cpus_allowed_list: 0-bad"), None);
++        let limited = allowed_cpus("Cpus_allowed_list: 15-20").unwrap();
++        assert_eq!(choose(&limited, |_| panic!("no core to spare")), None);
++    }
++
++    #[test]
+     fn small_hosts_keep_no_core() {
+         let online: Vec<usize> = (0..6).collect();
+         assert_eq!(choose(&online, |cpu| Some(vec![cpu])), None);
+--- a/crates/echora-runtime/src/nvn.rs
++++ b/crates/echora-runtime/src/nvn.rs
+@@ -1005,6 +1005,9 @@
+     last_frame_hash: Option<u64>,
+     /// Work commands skipped under ECHORA_NVN_SKIP_WORK, by name.
+     pub skipped_work: BTreeMap<String, u64>,
++    /// Host workers may use these CPUs when replay has its own core.
++    #[serde(skip)]
++    pub(crate) archive_cpus: Option<Vec<usize>>,
+     /// Host GPU execution (ECHORA_GPU), created on first use.
+     #[serde(skip)]
+     gpu: Option<gpu::Backend>,
+--- a/crates/echora-runtime/src/nvn_gpu.rs
++++ b/crates/echora-runtime/src/nvn_gpu.rs
+@@ -693,6 +693,8 @@
+     target_index: TargetIndex,
+     draw_attachments: DrawAttachments,
+     retired_since: HashMap<u64, u64>,
++    local_pressure: bool,
++    last_budget_poll: Option<u64>,
+ }
+
+ impl std::fmt::Debug for Backend {
+@@ -956,6 +958,21 @@
+     }
+ }
+
++/// Start earlier only when local heap usage is close to its budget.
++/// Leave a margin for changes in other clients before returning to normal.
++fn archive_pressure(budget: u64, usage: u64, active: bool, threshold: u64) -> bool {
++    if budget == 0 {
++        return false;
++    }
++    let reserve = (budget / threshold).min(3 << 30);
++    budget.saturating_sub(usage)
++        <= if active {
++            reserve + reserve / 2
++        } else {
++            reserve
++        }
++}
++
+ impl Backend {
+     fn configure_render_scale(renderer: &mut Renderer, guest_height: Option<u32>) {
+         if Scale::env_override().is_some() {
+@@ -1058,6 +1075,8 @@
+             target_index: TargetIndex::default(),
+             draw_attachments: DrawAttachments::default(),
+             retired_since: HashMap::default(),
++            local_pressure: false,
++            last_budget_poll: None,
+         }))
+     }
+
+@@ -3147,6 +3166,40 @@
+                 })
+                 .sum();
+             let shadows: usize = backend.shadows.values().map(Vec::len).sum();
++            let mut age_bins = [0u64; 7];
++            let mut eligible = 0;
++            for (&key, &seen) in &backend.retired_since {
++                if let Some((size, ready)) = backend.renderer.retired_bytes(key) {
++                    let age = self.presented_frames.saturating_sub(seen);
++                    let bin = match age {
++                        0 => 0,
++                        1 => 1,
++                        2..=3 => 2,
++                        4..=7 => 3,
++                        8..=15 => 4,
++                        16..=23 => 5,
++                        _ => 6,
++                    };
++                    if ready {
++                        eligible += size;
++                        age_bins[bin] += size;
++                    }
++                }
++            }
++            line += &format!(
++                " pressure {} queue {} ready {} ages {} {} {} {} {} {} {}",
++                u8::from(backend.local_pressure),
++                backend.renderer.pending_archive_size(),
++                eligible,
++                age_bins[0],
++                age_bins[1],
++                age_bins[2],
++                age_bins[3],
++                age_bins[4],
++                age_bins[5],
++                age_bins[6]
++            );
++
+             line += &format!(
+                 " | textures {} texels {}MB shadows {} {}MB hashes {} dirty {} checked {} notes {} pending {} index {}",
+                 backend.textures.len(),
+@@ -3166,6 +3219,17 @@
+             for (name, bytes) in backend.renderer.image_allocation_bytes() {
+                 line += &format!(" {name} {bytes}");
+             }
++            if let Some(heaps) = backend.renderer.gpu.memory_budget() {
++                for (index, heap) in heaps.iter().enumerate() {
++                    line += &format!(
++                        " heap {index} local {} size {} budget {} usage {}",
++                        u8::from(heap.device_local),
++                        heap.size,
++                        heap.budget,
++                        heap.usage
++                    );
++                }
++            }
+         }
+         use std::io::Write;
+         if let Ok(mut file) = std::fs::OpenOptions::new()
+@@ -6720,6 +6784,45 @@
+         use echora_gpu::renderer::ArchiveRequest;
+         backend.renderer.finish_target_archives()?;
+         let present = self.presented_frames;
++        static MODE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
++        let (threshold, delay) =
++            *MODE.get_or_init(|| match std::env::var("ECHORA_EARLY_ARCHIVE").as_deref() {
++                Ok("early") => (8, 2),
++                Ok("mild") => (8, 8),
++                Ok("reserve") => (5, 2),
++                Ok("prompt") => (5, 1),
++                _ => (8, ARCHIVE_AFTER_PRESENTS),
++            });
++        if !backend.retired_since.is_empty() && backend.last_budget_poll != Some(present) {
++            let start = std::time::Instant::now();
++            backend.last_budget_poll = Some(present);
++            backend.local_pressure = backend
++                .renderer
++                .gpu
++                .memory_budget()
++                .and_then(|v| {
++                    v.into_iter()
++                        .filter(|h| h.device_local && h.size > 0)
++                        .max_by_key(|h| h.size)
++                })
++                .is_some_and(|h| {
++                    archive_pressure(h.budget, h.usage, backend.local_pressure, threshold)
++                });
++            backend.stat(
++                "stat: local memory query ns",
++                start.elapsed().as_nanos() as u64,
++            );
++            backend.stat("stat: local memory queries", 1);
++            if backend.local_pressure {
++                backend.stat("stat: memory pressure presents", 1);
++            }
++        }
++        let age = if backend.local_pressure {
++            delay
++        } else {
++            ARCHIVE_AFTER_PRESENTS
++        };
++
+         // Targets moved or discarded since they retired leave the map.
+         let renderer = &backend.renderer;
+         backend
+@@ -6729,7 +6832,7 @@
+             .retired_since
+             .iter()
+             .filter_map(|(&key, &seen)| {
+-                if present.saturating_sub(seen) < ARCHIVE_AFTER_PRESENTS {
++                if present.saturating_sub(seen) < age {
+                     return None;
+                 }
+                 let target = backend.renderer.existing_target(key)?;
+@@ -6739,7 +6842,17 @@
+             .collect();
+         candidates.sort_unstable();
+         for (_, key) in candidates.into_iter().take(ARCHIVES_PER_SUBMIT) {
+-            match backend.renderer.queue_target_archive(key)? {
++            let request = backend.renderer.queue_target_archive(key)?;
++            if matches!(request, ArchiveRequest::Queued)
++                && let Some(cpus) = self.archive_cpus.take()
++            {
++                // A child started on the replay thread would inherit its
++                // reserved CPU even when it spends the whole frame compressing.
++                backend
++                    .renderer
++                    .start_archive_worker(move || crate::host_cores::run_on(Some(&cpus)));
++            }
++            match request {
+                 ArchiveRequest::Queued | ArchiveRequest::Ineligible => {
+                     backend.retired_since.remove(&key);
+                 }
+@@ -17469,6 +17582,18 @@
+     }
+
+     #[test]
++    fn early_archive_uses_a_margin_and_can_handle_overcommit() {
++        use super::archive_pressure;
++        assert!(!archive_pressure(0, 10, true, 8));
++        assert!(archive_pressure(1000, 1211, false, 8));
++        assert!(archive_pressure(1000, 875, false, 8));
++        assert!(!archive_pressure(1000, 870, false, 8));
++        assert!(archive_pressure(1000, 870, true, 8));
++        assert!(!archive_pressure(1000, 800, true, 8));
++        assert!(!archive_pressure(u64::MAX, 1024, true, 8));
++    }
++
++    #[test]
+     fn archived_target_stays_visible_through_a_storage_alias() {
+         use crate::nvn::{Bag, Guest, GuestMemory, retired_texture, write_shared};
+         use echora_gpu::draw::TextureSource;
+--- a/crates/echora-runtime/src/runtime.rs
++++ b/crates/echora-runtime/src/runtime.rs
+@@ -2886,6 +2886,14 @@
+         let zstd_streams = self
+             .zstd_offlock
+             .then(|| std::sync::Mutex::new(std::mem::take(&mut self.zstd_streams)));
++        // Each thread sets its own affinity on entry. Leave the machine
++        // thread's inherited mask intact, even when a spawn fails.
++        let placement = replay_core
++            .as_ref()
++            .and_then(|_| crate::host_cores::reserved());
++        let worker_cpus = placement.as_ref().map(|p| p.others.as_slice());
++        let replay_cpus = placement.as_ref().map(|p| p.kept.as_slice());
++        self.nvn.archive_cpus = worker_cpus.map(<[usize]>::to_vec);
+         let nvn = parking_lot::Mutex::new(std::mem::replace(&mut self.nvn, placeholder));
+         let shared = Shared {
+             machine: std::sync::Mutex::new(&mut *self),
+@@ -2914,12 +2922,6 @@
+             replay_failed: std::sync::Mutex::new(None),
+         };
+         let finished: Vec<(Core, Option<Trap>)> = std::thread::scope(|scope| {
+-            // One host core is kept for the replay thread (`host_cores`): the
+-            // workers and the threads they start inherit the other CPUs.
+-            let kept_core = replay_core.as_ref().and(crate::host_cores::reserved());
+-            if let Some(reserved) = &kept_core {
+-                crate::host_cores::run_on(&reserved.others);
+-            }
+             let handles: Vec<_> = cores
+                 .into_iter()
+                 .enumerate()
+@@ -2944,7 +2946,10 @@
+                     std::thread::Builder::new()
+                         .name(format!("guest-worker-{index}"))
+                         .stack_size(64 << 20)
+-                        .spawn_scoped(scope, move || worker.run(shared, dispatch))
++                        .spawn_scoped(scope, move || {
++                            crate::host_cores::run_on(worker_cpus);
++                            worker.run(shared, dispatch)
++                        })
+                         .expect("spawn guest worker")
+                 })
+                 .collect();
+@@ -2955,7 +2960,10 @@
+                 let shared = &shared;
+                 std::thread::Builder::new()
+                     .name("echora-audio".into())
+-                    .spawn_scoped(scope, move || audio_thread(shared))
++                    .spawn_scoped(scope, move || {
++                        crate::host_cores::run_on(worker_cpus);
++                        audio_thread(shared)
++                    })
+                     .expect("spawn audio thread");
+             }
+             if let Some(core) = replay_core {
+@@ -2963,15 +2971,12 @@
+                 std::thread::Builder::new()
+                     .name("nvn-replay".into())
+                     .stack_size(64 << 20)
+-                    .spawn_scoped(scope, move || replay_thread(shared, core))
++                    .spawn_scoped(scope, move || {
++                        crate::host_cores::run_on(replay_cpus);
++                        replay_thread(shared, core)
++                    })
+                     .expect("spawn replay thread");
+             }
+-            // The machine's own thread runs on every CPU again.
+-            if let Some(reserved) = &kept_core {
+-                let mut all = reserved.others.clone();
+-                all.extend(&reserved.kept);
+-                crate::host_cores::run_on(&all);
+-            }
+             let finished = handles
+                 .into_iter()
+                 .map(|handle| handle.join().expect("guest worker panicked"))
+@@ -5387,12 +5392,6 @@
+ /// run (as the console's GPU works while its CPU goes on).
+ fn replay_thread(shared: &Shared, mut core: Core) {
+     use std::sync::atomic::Ordering;
+-    // This thread runs on the core the workers keep off (`host_cores`):
+-    // allowed every CPU, the scheduler kept it beside a worker often enough
+-    // to lose the gain.
+-    if let Some(reserved) = crate::host_cores::reserved() {
+-        crate::host_cores::run_on(&reserved.kept);
+-    }
+     let _watch = crate::fault::watch(&core);
+     crate::fault::precise_timers();
+     while !shared.stop.load(Ordering::Acquire) {

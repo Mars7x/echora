@@ -1,0 +1,110 @@
+--- a/crates/echora-runtime/src/nvn.rs
++++ b/crates/echora-runtime/src/nvn.rs
+@@ -799,6 +799,12 @@
+     /// Older registrations still visible to submitted work and frame captures.
+     #[serde(skip)]
+     descriptor_history: FastMap<(u64, u32), Vec<PreviousDescriptor>>,
++    /// Most recent replacement in each bucket of descriptor indices.
++    /// Pools and descriptor kinds share buckets. A collision can only
++    /// force a binding to be resolved again. This outlives the registration
++    /// history, since even an idle queue can still hold a cached binding.
++    #[serde(skip)]
++    descriptor_replacements: Option<Box<[u64; 1024]>>,
+     #[serde(skip)]
+     descriptor_epoch: u64,
+     /// Guest queue submissions so far: each submitted list's id
+@@ -5371,9 +5377,34 @@
+
+     fn select_descriptors(&mut self, epoch: u64) {
+         if self.render.descriptor_epoch != Some(epoch) {
+-            self.render.descriptor_epoch = Some(epoch);
+-            self.binding_memo.1.clear();
++            let previous = self.render.descriptor_epoch.replace(epoch);
++            let before = self.binding_memo.1.len();
++            // A resolved binding can only depend on registrations of
++            // its texture and sampler. Replaying an older submission or a
++            // different queue can move the visible epoch in either direction.
++            // Keep a binding only if neither index changed after the earlier
++            // epoch. Pool changes still invalidate the binding stamp, and
++            // the usual per-present and GPU write checks still apply.
++            if let (Some(old), Some(latest)) = (previous, self.descriptor_replacements.as_deref()) {
++                let unchanged = |id: u64| latest[id as usize % latest.len()] <= old.min(epoch);
++                let recent = self.presented_frames.saturating_sub(1);
++                self.binding_memo.1.retain(|handle, binding| {
++                    binding.present >= recent
++                        && unchanged(handle & 0xf_ffff)
++                        && unchanged(handle >> 20 & 0xfff)
++                });
++            } else {
++                self.binding_memo.1.clear();
++            }
+             self.pool_inputs += 1;
++            if let Some(backend) = self.gpu.as_mut() {
++                backend.stat("stat: descriptor epoch changes", 1);
++                backend.stat("stat: bindings at descriptor epoch changes", before as u64);
++                backend.stat(
++                    "stat: bindings retained across descriptor epochs",
++                    self.binding_memo.1.len() as u64,
++                );
++            }
+         }
+     }
+
+@@ -5491,6 +5522,10 @@
+     ) {
+         let oldest = self.oldest_descriptor_epoch();
+         self.descriptor_epoch += 1;
++        let latest = self
++            .descriptor_replacements
++            .get_or_insert_with(|| Box::new([0; 1024]));
++        latest[id as usize % latest.len()] = self.descriptor_epoch;
+         let Some(oldest) = oldest else {
+             self.descriptor_history.clear();
+             return;
+--- a/crates/echora-runtime/src/nvn_gpu.rs
++++ b/crates/echora-runtime/src/nvn_gpu.rs
+@@ -19918,5 +19918,44 @@
+     }
+
+     #[test]
++    fn descriptor_changes_invalidate_old_and_new_queued_bindings() {
++        use super::super::ReplacedRegistration;
++
++        let mut nvn = Nvn::default();
++        let unchanged = 7 | 11 << 20;
++        let texture = 5 | 11 << 20;
++        let sampler = 7 | 3 << 20;
++        let collision = 1029 | 11 << 20;
++        let fill = |nvn: &mut Nvn| {
++            for handle in [unchanged, texture, sampler, collision] {
++                nvn.binding_memo
++                    .1
++                    .insert(handle, memo_binding(9, TextureSource::Target(9), None));
++            }
++        };
++        nvn.select_descriptors(0);
++        // No list needs registration history. Old resolves can still
++        // be cached, or filled again by another submitted list.
++        nvn.replace_descriptor(2, 5, |_| ReplacedRegistration::DefaultNullTexture);
++        nvn.replace_descriptor(4, 3, |_| ReplacedRegistration::Sampler(Sampler::default()));
++        assert!(nvn.descriptor_history.is_empty());
++        for epoch in [2, 0, 2] {
++            fill(&mut nvn);
++            nvn.select_descriptors(epoch);
++            assert_eq!(nvn.binding_memo.1.len(), 1);
++            assert!(nvn.memoized_binding(unchanged).is_some());
++        }
++
++        // A change older than BOTH epochs need not invalidate again.
++        fill(&mut nvn);
++        nvn.replace_descriptor(2, 19, |_| ReplacedRegistration::DefaultNullTexture);
++        nvn.select_descriptors(3);
++        assert_eq!(nvn.binding_memo.1.len(), 4);
++        nvn.presented_frames = 2;
++        nvn.select_descriptors(1);
++        assert!(nvn.binding_memo.1.is_empty());
++    }
++
++    #[test]
+     fn a_new_render_target_evicts_cached_uploads_of_its_mip_aliases() {
+         use echora_guest::memory::{Memory, READ, STATE_NORMAL, WRITE};

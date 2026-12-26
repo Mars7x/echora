@@ -1,0 +1,358 @@
+--- a/crates/echora-gpu/src/renderer.rs
++++ b/crates/echora-gpu/src/renderer.rs
+@@ -119,6 +119,26 @@
+     }
+ }
+
++/// A passing condition established from a completed sample report.
++/// The caller must check that the same report still owns the word at draw time.
++#[derive(Clone, Copy, Debug)]
++pub struct PassingSample {
++    report: crate::SampleReport,
++    predicate: (vk::Buffer, u64, bool),
++}
++
++impl PassingSample {
++    pub fn report(self) -> crate::SampleReport {
++        self.report
++    }
++}
++
++pub enum SampleDecision {
++    Reject,
++    Pass(PassingSample),
++    Pending,
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum ArchiveRequest {
+     Queued,
+@@ -934,6 +954,7 @@
+     /// The wanted condition (`Renderer::condition`) is active in this
+     /// slot's command buffer, and began inside its open rendering pass.
+     condition_active: bool,
++    condition_passed: bool,
+     condition_inside: bool,
+ }
+
+@@ -981,6 +1002,7 @@
+             markers: Vec::new(),
+             open_pass: None,
+             condition_active: false,
++            condition_passed: false,
+             condition_inside: false,
+         };
+         let created = (|| {
+@@ -1625,11 +1647,36 @@
+         inverted: bool,
+         report: Option<crate::SampleReport>,
+     ) -> bool {
+-        self.set_condition(Some((buffer, offset, inverted)));
+-        !self.slot.condition_active
+-            && report
+-                .and_then(|id| self.completed_sample_count(id))
+-                .is_some_and(|count| u32::try_from(count).is_ok() && (count != 0) == inverted)
++        matches!(
++            self.select_sample_condition(buffer, offset, inverted, report),
++            SampleDecision::Reject
++        )
++    }
++
++    /// Use a completed count when this report is the last write to the
++    /// predicate word. An active condition may have read an earlier value.
++    pub fn select_sample_condition(
++        &mut self,
++        buffer: vk::Buffer,
++        offset: u64,
++        inverted: bool,
++        report: Option<crate::SampleReport>,
++    ) -> SampleDecision {
++        let predicate = (buffer, offset, inverted);
++        self.set_condition(Some(predicate));
++        if !self.slot.condition_active
++            && let Some(report) = report
++            && let Some(count) = self.completed_sample_count(report)
++            && let Ok(count) = u32::try_from(count)
++        {
++            if (count != 0) == inverted {
++                return SampleDecision::Reject;
++            }
++            if !self.condition_needs_resolve() {
++                return SampleDecision::Pass(PassingSample { report, predicate });
++            }
++        }
++        SampleDecision::Pending
+     }
+
+     /// Whether beginning the wanted condition must first write reports
+@@ -1656,6 +1703,27 @@
+         Ok(())
+     }
+
++    pub(crate) fn apply_draw_condition(
++        &mut self,
++        pass: Option<PassingSample>,
++    ) -> Result<(), String> {
++        if let Some(pass) = pass
++            && self.condition == Some(pass.predicate)
++            && !self.slot.condition_active
++            && !self.condition_needs_resolve()
++        {
++            // A real begin would latch a passing predicate for this scope.
++            // Preserve the scope even if another command overwrites the word.
++            self.recording_commands()?;
++            self.slot.condition_active = true;
++            self.slot.condition_passed = true;
++            self.slot.condition_inside = self.slot.open_pass.is_some();
++            self.stat("stat: passing conditions bypassed", 1);
++            return Ok(());
++        }
++        self.apply_condition()
++    }
++
+     /// Begin the wanted condition if it is not active (before recording a
+     /// draw or attachment clear, inside a rendering pass or outside any):
+     /// one begun inside a pass ends with it.
+@@ -1703,7 +1771,9 @@
+         if !self.slot.condition_inside {
+             self.end_pass();
+         }
+-        if let Some(conditional) = self.gpu.conditional_rendering.as_ref() {
++        if !std::mem::take(&mut self.slot.condition_passed)
++            && let Some(conditional) = self.gpu.conditional_rendering.as_ref()
++        {
+             // SAFETY: recording; conditional rendering is active, and this
+             // is where it began (its pass still open, or outside any).
+             unsafe { (conditional.fp().cmd_end_conditional_rendering_ext)(self.slot.commands) };
+--- a/crates/echora-gpu/src/draw.rs
++++ b/crates/echora-gpu/src/draw.rs
+@@ -1254,7 +1254,7 @@
+             pool: Default::default(),
+         };
+         let result = self.without_occlusion_count(|renderer| {
+-            renderer.draw_with_raster_scale(&draw, Some(Scale::ONE))?;
++            renderer.draw_with_raster_scale(&draw, Some(Scale::ONE), None)?;
+             Ok(())
+         });
+         self.shader_clear_programs[slot] = Some(program);
+@@ -1266,13 +1266,24 @@
+     /// writes, its (stage index, binding) and the token of its contents
+     /// after the next flush (`take_reads`).
+     pub fn draw(&mut self, draw: &Draw) -> Result<Vec<((usize, u32), u64)>, String> {
+-        self.draw_with_raster_scale(draw, None)
++        self.draw_with_raster_scale(draw, None, None)
++    }
++
++    /// Record a draw under a report that was checked again after binding
++    /// all its resources. When absent, apply the usual GPU condition.
++    pub fn draw_with_sample(
++        &mut self,
++        draw: &Draw,
++        pass: Option<crate::renderer::PassingSample>,
++    ) -> Result<Vec<((usize, u32), u64)>, String> {
++        self.draw_with_raster_scale(draw, None, pass)
+     }
+
+     fn draw_with_raster_scale(
+         &mut self,
+         draw: &Draw,
+         raster_scale: Option<Scale>,
++        pass: Option<crate::renderer::PassingSample>,
+     ) -> Result<Vec<((usize, u32), u64)>, String> {
+         let empty = match draw.mesh {
+             Some(MeshGroups::Direct(groups)) => groups.contains(&0),
+@@ -1673,7 +1684,7 @@
+                 .map(|key| (key, draw.depth_level, draw.depth_layer)),
+             area,
+         )?;
+-        self.apply_condition()?;
++        self.apply_draw_condition(pass)?;
+         let commands = self.recording_commands()?;
+         // The device's function tables by reference (cloning them copies
+         // hundreds of pointers per draw).
+@@ -2667,6 +2678,75 @@
+                     renderer.set_sample_condition(buffer, at, false, Some(report)),
+                     actual == 0
+                 );
++                use crate::renderer::SampleDecision;
++                let invert = actual == 0;
++                let SampleDecision::Pass(pass) =
++                    renderer.select_sample_condition(buffer, at, invert, Some(report))
++                else {
++                    panic!("completed condition should pass")
++                };
++                let begun = renderer.counted("stat: conditions begun");
++                let bypassed = renderer.counted("stat: passing conditions bypassed");
++                renderer.apply_draw_condition(Some(pass)).unwrap();
++                // A later write cannot change the decision in this scope.
++                renderer
++                    .fill_resident(97, at, 4, u32::from(invert))
++                    .unwrap();
++                renderer.apply_condition().unwrap();
++                assert_eq!(renderer.counted("stat: conditions begun"), begun);
++                assert_eq!(
++                    renderer.counted("stat: passing conditions bypassed"),
++                    bypassed + 1
++                );
++                assert!(matches!(
++                    renderer.select_sample_condition(buffer, at, invert, Some(report)),
++                    SampleDecision::Pending
++                ));
++                renderer.set_condition(None);
++                assert!(matches!(
++                    renderer.select_sample_condition(buffer, at, invert, None),
++                    SampleDecision::Pending
++                ));
++                renderer.apply_draw_condition(None).unwrap();
++                assert_eq!(renderer.counted("stat: conditions begun"), begun + 1);
++                renderer.set_condition(None);
++                renderer.fill_resident(97, at, 4, actual as u32).unwrap();
++
++                // Inside rendering, ending the pass ends the bypass too.
++                // Reusing the same address must then observe a changed word.
++                renderer.set_condition(None);
++                renderer.samples_reset().unwrap();
++                let SampleDecision::Pass(pass) =
++                    renderer.select_sample_condition(buffer, at, invert, Some(report))
++                else {
++                    panic!("expected a known passing predicate")
++                };
++                let started = renderer.counted("stat: conditions begun");
++                let skipped = renderer.counted("stat: passing conditions bypassed");
++                renderer.draw_with_sample(draw, Some(pass)).unwrap();
++                renderer.end_pass();
++                renderer
++                    .fill_resident(97, at, 4, u32::from(invert))
++                    .unwrap();
++                renderer.draw(draw).unwrap();
++                renderer.set_condition(None);
++                renderer.samples_report(buffer, 48, 13).unwrap();
++                let check = renderer.read_resident(97, 48, 16).unwrap();
++                renderer.flush().unwrap();
++                let bytes = renderer.take_reads(&[check]);
++                let samples = u64::from_le_bytes(bytes[&check][..8].try_into().unwrap());
++                assert_eq!(
++                    renderer.counted("stat: passing conditions bypassed"),
++                    skipped + 1
++                );
++                assert_eq!(renderer.counted("stat: conditions begun"), started + 1);
++                if renderer.gpu.occlusion_query_precise {
++                    assert_eq!(samples, 8);
++                } else {
++                    assert_ne!(samples, 0);
++                }
++                renderer.fill_resident(97, at, 4, actual as u32).unwrap();
++                renderer.set_condition(Some((buffer, at, false)));
+                 renderer.apply_condition().unwrap();
+                 // Already begun. A second set of the same predicate need
+                 // not make a second read of the current word.
+--- a/crates/echora-runtime/src/nvn_gpu.rs
++++ b/crates/echora-runtime/src/nvn_gpu.rs
+@@ -673,6 +673,7 @@
+     addressed_mirrors: super::FastSet<u64>,
+     /// A failed predicate is a shortcut only for this exact report.
+     rejected_sample: Option<(u64, u64, echora_gpu::SampleReport)>,
++    passing_sample: Option<(u64, u64, echora_gpu::renderer::PassingSample)>,
+     /// Memory pools the GPU can read in place through guest memory's file
+     /// (see `Renderer::import_file`), by guest base: size, file and the
+     /// file offset of the base. Learned at presents (`share_new_pools`).
+@@ -957,6 +958,13 @@
+ }
+
+ impl Backend {
++    /// A word can be overwritten between setting the condition and
++    /// binding the draw. Recheck the identity just before recording it.
++    fn current_passing_sample(&self) -> Option<echora_gpu::renderer::PassingSample> {
++        let (base, guest, pass) = self.passing_sample?;
++        (self.resident.get(&base)?.reports.get(&guest) == Some(&pass.report())).then_some(pass)
++    }
++
+     fn configure_render_scale(renderer: &mut Renderer, guest_height: Option<u32>) {
+         if Scale::env_override().is_some() {
+             return;
+@@ -1049,6 +1057,7 @@
+             samples_reports: super::FastSet::default(),
+             addressed_mirrors: Default::default(),
+             rejected_sample: None,
++            passing_sample: None,
+             shared_pools: HashMap::default(),
+             shared_pieces: HashMap::default(),
+             shared_guest_index: Default::default(),
+@@ -11458,6 +11467,7 @@
+         address: u64,
+     ) -> Result<bool, String> {
+         self.gpu.as_mut().unwrap().rejected_sample = None;
++        self.gpu.as_mut().unwrap().passing_sample = None;
+         // Compared on the GPU when it was set (this queue's state again
+         // after another's, or after a replay): the outcome it had then, as
+         // the console evaluates a condition once, where it is set.
+@@ -11531,16 +11541,25 @@
+                     let backend = self.gpu.as_mut().unwrap();
+                     let base = guest - offset;
+                     let report = backend.resident[&base].reports.get(&guest).copied();
+-                    if backend
+-                        .renderer
+-                        .set_sample_condition(buffer, offset, mode == 0, report)
+-                    {
+-                        backend.rejected_sample = report.map(|id| (base, guest, id));
+-                        backend.stat("stat: sample condition known false", 1);
+-                    } else if report.is_none() {
+-                        backend.stat("stat: sample condition untracked", 1);
+-                    } else {
+-                        backend.stat("stat: sample condition on GPU", 1);
++                    use echora_gpu::renderer::SampleDecision;
++                    match backend.renderer.select_sample_condition(
++                        buffer,
++                        offset,
++                        mode == 0,
++                        report,
++                    ) {
++                        SampleDecision::Reject => {
++                            backend.rejected_sample = report.map(|id| (base, guest, id));
++                            backend.stat("stat: sample condition known false", 1);
++                        }
++                        SampleDecision::Pass(pass) => {
++                            backend.passing_sample = Some((base, guest, pass));
++                            backend.stat("stat: sample condition known true", 1);
++                        }
++                        SampleDecision::Pending if report.is_none() => {
++                            backend.stat("stat: sample condition untracked", 1)
++                        }
++                        SampleDecision::Pending => backend.stat("stat: sample condition on GPU", 1),
+                     }
+                     return Ok(true);
+                 }
+@@ -11779,6 +11798,7 @@
+     pub(super) fn gpu_clear_condition(&mut self) {
+         if let Some(backend) = self.gpu.as_mut() {
+             backend.rejected_sample = None;
++            backend.passing_sample = None;
+             backend.renderer.set_condition(None);
+         }
+     }
+@@ -14041,7 +14061,9 @@
+             backend.renderer.label(label);
+         }
+         let mut storage_results = 0;
+-        let result = backend.renderer.draw(&draw);
++
++        let pass = backend.current_passing_sample();
++        let result = backend.renderer.draw_with_sample(&draw, pass);
+         if !read_spans.is_empty() {
+             backend.queue_reads.record(
+                 backend.renderer.completed_serial(),
+@@ -21884,6 +21906,14 @@
+         retire(&mut nvn);
+         nvn.execute_command(&condition(0), &mut core).unwrap();
+         assert!(!nvn.rejected_sample());
++        let passing = |nvn: &Nvn| nvn.gpu.as_ref().unwrap().current_passing_sample().is_some();
++        assert!(passing(&nvn));
++        nvn.gpu_invalidate(base + 16..base + 20, None);
++        assert!(passing(&nvn));
++        nvn.gpu_invalidate(base + 3..base + 4, None);
++        assert!(!passing(&nvn));
++        write(&mut nvn, &mut core, 0);
++        retire(&mut nvn);
+         nvn.execute_command(&condition(1), &mut core).unwrap();
+         assert!(nvn.rejected_sample());
+         // A rejected draw doesn't need a valid bound program.

@@ -1,0 +1,125 @@
+--- a/crates/echora-gpu/src/renderer.rs
++++ b/crates/echora-gpu/src/renderer.rs
+@@ -6295,6 +6295,52 @@
+         }
+     }
+
++    pub fn image_roster(&self) -> Vec<[u64; 15]> {
++        let mut out = Vec::new();
++        let mut emit = |kind, key, info: TargetInfo, n, generation, hash, bytes| {
++            let (shape, layers) = match info.shape {
++                ImageShape::D1 { layers } => (1, layers),
++                ImageShape::D2 { layers } => (2, layers),
++                ImageShape::D3 { depth } => (3, depth),
++                ImageShape::Cube { layers } => (4, layers),
++            };
++            out.push([
++                kind,
++                key,
++                n,
++                generation,
++                hash,
++                bytes,
++                info.width as u64,
++                info.height as u64,
++                shape,
++                layers as u64,
++                info.format.as_raw() as u64,
++                info.levels as u64,
++                info.scale.numerator as u64,
++                info.scale.denominator as u64,
++                u64::from(info.initialized),
++            ]);
++        };
++        for (&key, t) in &self.targets {
++            emit(0, key, t.into(), t.allocation_bytes, 0, 0, 0);
++        }
++        for (&key, (gen_id, t)) in &self.uploads {
++            emit(1, key, t.into(), t.allocation_bytes, *gen_id, 0, 0);
++        }
++        for (&key, t) in &self.archived_targets {
++            emit(
++                2,
++                key,
++                t.info,
++                t.compressed.len() as u64,
++                0,
++                t.hash,
++                t.decoded_bytes as u64,
++            );
++        }
++        out
++    }
+     /// Debugging: the sizes of the renderer's caches.
+     pub fn cache_sizes(&self) -> Vec<(&'static str, usize)> {
+         let mut payloads = FastSet::default();
+--- a/crates/echora-runtime/src/nvn_gpu.rs
++++ b/crates/echora-runtime/src/nvn_gpu.rs
+@@ -3160,6 +3160,67 @@
+                 backend.pending_storage.len(),
+                 backend.target_index.storage.len(),
+             );
++
++            if let Some(path) = super::debug_var_os("ECHORA_ROSTER") {
++                use std::fmt::Write as _;
++                use std::hash::{Hash, Hasher};
++                let mut log = String::new();
++                for row in backend.renderer.image_roster() {
++                    let [kind, key, _, generation, ..] = row;
++                    let cached=backend.textures.get(&key)
++                        .filter(|(_,source,_)| matches!(source,TextureSource::Upload{generation:g,key:k,..} if *g==generation&&*k==key));
++                    let own = if kind != 1 {
++                        self.texture_object_backing(key)
++                    } else {
++                        None
++                    };
++                    let backing = if kind == 1 {
++                        cached.map(|(_, _, b)| b)
++                    } else {
++                        own.as_ref()
++                    };
++                    let last = if kind == 1 {
++                        backend.texture_checked.get(&key)
++                    } else {
++                        backend.retired_since.get(&key)
++                    };
++                    let (hash, blocks) = if kind == 1
++                        && cached.is_some()
++                        && let Some(v) = backend.storage_hashes.get(&key)
++                    {
++                        let mut h = std::collections::hash_map::DefaultHasher::new();
++                        v.hash(&mut h);
++                        (h.finish(), v.len())
++                    } else {
++                        (0, 0)
++                    };
++                    write!(log, "{}", self.presented_frames).unwrap();
++                    for v in row {
++                        write!(log, " {v}").unwrap();
++                    }
++                    write!(
++                        log,
++                        " {} {hash} {blocks} {} {}",
++                        last.copied().unwrap_or(u64::MAX),
++                        u8::from(backend.dirty.contains_key(&key)),
++                        backing.map_or(0, TextureBacking::size)
++                    )
++                    .unwrap();
++                    if let Some(b) = backing {
++                        for (offset, r) in b.pieces() {
++                            write!(log, " {} {} {}", offset, r.start, r.end).unwrap();
++                        }
++                    }
++                    log.push('\n');
++                }
++                std::fs::OpenOptions::new()
++                    .create(true)
++                    .append(true)
++                    .open(path)
++                    .unwrap()
++                    .write_all(log.as_bytes())
++                    .unwrap();
++            }
+             for (name, size) in backend.renderer.cache_sizes() {
+                 line += &format!(" {name} {size}");
+             }

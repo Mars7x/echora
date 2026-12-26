@@ -1,0 +1,108 @@
+--- a/crates/echora-runtime/src/nvn.rs
++++ b/crates/echora-runtime/src/nvn.rs
+@@ -5901,10 +5901,12 @@
+                         && self.replay_budget.is_some()
+                         && (rest.starts_with("Draw") || rest == "SetRenderEnableConditional")
+                         && Self::replay_thread()
+-                        && self
+-                            .gpu
+-                            .as_ref()
+-                            .is_some_and(gpu::Backend::has_pending_mapped_writes)
++                        && self.gpu.as_mut().is_some_and(|gpu| {
++                            gpu.preflight_for(
++                                rest == "SetRenderEnableConditional",
++                                self.presented_frames,
++                            )
++                        })
+                     {
+                         if let Some(wait) =
+                             self.defer_replay_input_reads(core, command)
+--- a/crates/echora-runtime/src/nvn_gpu.rs
++++ b/crates/echora-runtime/src/nvn_gpu.rs
+@@ -553,6 +553,7 @@
+     uniform_writes: HashMap<usize, shader::handle_reads::UniformWriteRanges>,
+     /// Last unbounded store and bounded writes in submission order.
+     unbounded_write_serial: u64,
++    preflight_frame: Option<u64>,
+     queue_reads: QueueReads,
+     shared_writes: VecDeque<(u64, BoundedWrites)>,
+     /// Compute stage keys translated with raw storage pointers
+@@ -1007,6 +1008,7 @@
+             reductions: HashMap::default(),
+             uniform_writes: HashMap::default(),
+             unbounded_write_serial: 0,
++            preflight_frame: None,
+             queue_reads: QueueReads::default(),
+             shared_writes: VecDeque::new(),
+             native_programs: Default::default(),
+@@ -1061,6 +1063,42 @@
+         }))
+     }
+
++    pub(super) fn preflight_for(&mut self, condition: bool, frame: u64) -> bool {
++        if !self.has_pending_mapped_writes() {
++            return false;
++        }
++        if condition {
++            return true;
++        }
++        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++        let mode = *MODE.get_or_init(|| match std::env::var("ECHORA_PREFLIGHT_SET").as_deref() {
++            Ok("bounded") => 1,
++            Ok("inline") => 2,
++            Ok("recent") => 3,
++            _ => 0,
++        });
++        let uncertain = self.unbounded_write_serial > self.renderer.completed_serial();
++        let recent = self
++            .preflight_frame
++            .is_some_and(|last| frame.saturating_sub(last) <= 1);
++        let check = match mode {
++            1 => uncertain,
++            2 => false,
++            3 => uncertain || recent,
++            _ => true,
++        };
++        self.stat(
++            match (check, uncertain) {
++                (true, true) => "stat: gate check unbounded",
++                (true, false) => "stat: gate check bounded",
++                (false, true) => "stat: gate direct unbounded",
++                (false, false) => "stat: gate direct bounded",
++            },
++            1,
++        );
++        check
++    }
++
+     pub(super) fn has_pending_mapped_writes(&self) -> bool {
+         self.renderer.supports_submission_wait()
+             && self.page_table_writes
+@@ -8931,6 +8969,12 @@
+         if serial <= backend.renderer.completed_serial() {
+             return Ok(None);
+         }
++        if !condition {
++            backend.stat("stat: gate preflight found pending", 1);
++            if backend.has_pending_bounded_write(serial) {
++                backend.preflight_frame = Some(self.presented_frames);
++            }
++        }
+         backend.renderer.submit_through(serial)?;
+         backend.renderer.poll_completed()?;
+         if serial <= backend.renderer.completed_serial() {
+@@ -9020,6 +9064,14 @@
+                 waited = true;
+                 let started = std::time::Instant::now();
+                 backend.renderer.wait_for(serial)?;
++                if kind == "uniforms" {
++                    backend.preflight_frame = Some(self.presented_frames);
++                    backend.stat("stat: gate synchronous uniform reads", 1);
++                    backend.stat(
++                        "stat: gate synchronous uniform ns",
++                        started.elapsed().as_nanos() as u64,
++                    );
++                }
+                 let (count, time) = match kind {
+                     "indices" => (
+                         "stat: draw input waits for indices",

@@ -1,0 +1,165 @@
+--- a/crates/echora-runtime/src/nvn.rs
++++ b/crates/echora-runtime/src/nvn.rs
+@@ -1124,8 +1124,21 @@
+     }
+ }
+
++/// A hit returns the remaining length in the winning pool. Only
++/// addresses before the next start are guaranteed to have that winner.
++#[derive(Clone, Copy, Debug, Default)]
++struct PoolHit {
++    gpu: u64,
++    valid: u64,
++    guest: u64,
++    size: u64,
++}
++
++const POOL_HITS: usize = 128;
++
+ #[derive(Debug, Default)]
+ struct PoolRanges {
++    hits: Vec<PoolHit>,
+     buckets: SpanBuckets,
+     epoch: Option<u64>,
+     entries: Vec<PoolRange>,
+@@ -8255,16 +8268,41 @@
+     /// memory pool. Sorted ranges and their running maximum end allow a
+     /// binary search even when ranges overlap.
+     fn pool_for(&self, address: u64) -> Option<(u64, u64)> {
+-        let index = self.indexed_pool_ranges();
++        let mut index = self.indexed_pool_ranges();
++        let slot = (((address >> 16) ^ (address >> 24)) as usize) & (POOL_HITS - 1);
++        let hit = index.hits[slot];
++        let offset = address.wrapping_sub(hit.gpu);
++        if offset < hit.valid {
++            return Some((hit.guest + offset, hit.size - offset));
++        }
+         let ranges = &index.entries;
+         let after = index.buckets.after(ranges, address, |range| range.gpu);
+-        ranges[..after]
+-            .iter()
++        let (last, rest) = ranges[..after].split_last()?;
++        if address >= last.furthest_end {
++            return None;
++        }
++        let offset = address - last.gpu;
++        if offset < last.size {
++            // The last start wins ties. Cap the interval at the next
++            // start, but return the full remaining size of this mapping.
++            let next = ranges.get(after).map_or(u64::MAX, |r| r.gpu);
++            let entry = PoolHit {
++                gpu: last.gpu,
++                valid: last.size.min(next - last.gpu),
++                guest: last.guest,
++                size: last.size,
++            };
++            index.hits[slot] = entry;
++            return Some((entry.guest + offset, entry.size - offset));
++        }
++        // An earlier, wider pool may resume after a narrow overlap.
++        // Keep those answers out of the memo.
++        rest.iter()
+             .rev()
+-            .take_while(|range| address < range.furthest_end)
+-            .find_map(|range| {
+-                let offset = address - range.gpu;
+-                (offset < range.size).then(|| (range.guest + offset, range.size - offset))
++            .take_while(|r| address < r.furthest_end)
++            .find_map(|r| {
++                let offset = address - r.gpu;
++                (offset < r.size).then(|| (r.guest + offset, r.size - offset))
+             })
+     }
+
+@@ -8369,6 +8407,8 @@
+             }
+         }
+         ranges.sort_by_key(|range| range.gpu);
++        index.hits.clear();
++        index.hits.resize(POOL_HITS, PoolHit::default());
+         index.buckets.rebuild(ranges, |range| range.gpu);
+         let mut end = 0;
+         for range in ranges {
+@@ -10400,6 +10440,82 @@
+     }
+
+     #[test]
++    fn pool_lookups_preserve_overlaps_and_invalidate_on_remap() {
++        let mut nvn = Nvn::default();
++        let base = 0x10_0000;
++        let wide = super::PoolAllocation {
++            gpu: Some(base),
++            size: 0x90000,
++            storage: 0x400_0000,
++            flags: 0,
++        };
++        let small = super::PoolAllocation {
++            gpu: Some(base + 64),
++            size: 128,
++            storage: 0x800_0000,
++            flags: 0,
++        };
++        nvn.memory_pools.insert(2, Some(wide));
++        nvn.memory_pools.insert(3, Some(small));
++        let check = |nvn: &Nvn, a: u64| {
++            let expected = nvn
++                .indexed_pool_ranges()
++                .entries
++                .iter()
++                .rev()
++                .find_map(|range| {
++                    let i = a.checked_sub(range.gpu)?;
++                    (i < range.size).then(|| (range.guest + i, range.size - i))
++                });
++            assert_eq!(nvn.pool_for(a), expected, "GPU address {a:#x}");
++        };
++        assert_eq!(nvn.pool_for(base), Some((wide.storage, wide.size)));
++        for delta in [63, 64, 191, 192, 65, 194, 0x8ffff, 0x90000, 1, 200, 128, 1] {
++            check(&nvn, base + delta);
++        }
++        // Same bounds, different guest owner and same-start tie.
++        nvn.memory_pools.insert(
++            4,
++            Some(super::PoolAllocation {
++                storage: 0x900_0000,
++                ..small
++            }),
++        );
++        nvn.pool_epoch += 1;
++        for i in (0..256).rev() {
++            check(&nvn, base + i);
++        }
++        nvn.memory_pools.remove(&2);
++        nvn.pool_epoch += 1;
++        for a in [
++            base,
++            base + 1,
++            base + 63,
++            base + 64,
++            base + 200,
++            0,
++            u64::MAX,
++        ] {
++            check(&nvn, a);
++        }
++        for i in 0..200 {
++            nvn.memory_pools.insert(
++                16 + i,
++                Some(super::PoolAllocation {
++                    gpu: Some(base + (i / 3) * 0x1_0000),
++                    storage: 0x10_0000 + i * 0x10_0000,
++                    size: 1 + (i * 0x8_5003) % 0x9_4000,
++                    flags: 0,
++                }),
++            );
++        }
++        nvn.pool_epoch += 1;
++        for a in (0..0x50_0000).step_by(997) {
++            check(&nvn, base + a);
++        }
++    }
++
++    #[test]
+     fn span_buckets_match_a_whole_search_across_gaps_duplicates_and_remaps() {
+         let mut buckets = super::SpanBuckets::default();
+         for count in [4096, 64, 127, 63, 0, 8193] {
