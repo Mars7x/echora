@@ -939,7 +939,7 @@ pub struct Nvn {
     /// Commands a replay in pieces may still run before it stops
     /// (`pump_queues`), and whether it stopped with work left.
     #[serde(skip)]
-    replay_budget: Option<u32>,
+    replay_budget: Option<ReplayBudget>,
     #[serde(skip)]
     replay_paused: bool,
     /// Progress under the NVN lock lets observers distinguish contention
@@ -3242,28 +3242,53 @@ const KINDS: &[&str] = &[
     "Event",
 ];
 
-/// Commands a replay runs before it lets other threads' NVN calls in
-/// (ECHORA_REPLAY_CHUNK, default 96; 0 runs it whole).
-/// Threads waiting to take the NVN state's lock (the runtime counts them
-/// while they wait): a replay in pieces stops early for them.
+/// Threads waiting to take the NVN state's lock.
 pub static NVN_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// ECHORA_REPLAY_NO_HANDOVER (measuring): replay pieces run their whole
-/// budget even while other threads wait for the NVN state.
-fn hand_over_early() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ECHORA_REPLAY_NO_HANDOVER").is_none())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplayBudget {
+    remaining: u32,
+    handover_at: u32,
 }
 
-fn replay_chunk() -> Option<u32> {
-    static CHUNK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let chunk = *CHUNK.get_or_init(|| {
-        std::env::var("ECHORA_REPLAY_CHUNK")
+impl ReplayBudget {
+    fn new(commands: u32, early: bool) -> Self {
+        // Run at least a quarter of the piece before yielding to a waiter.
+        // Subtracting keeps the threshold exact even at u32::MAX.
+        Self {
+            remaining: commands,
+            handover_at: if early {
+                commands - commands.div_ceil(4)
+            } else {
+                0
+            },
+        }
+    }
+
+    #[inline]
+    fn take(&mut self, waiters: &std::sync::atomic::AtomicUsize) -> bool {
+        if self.remaining == 0
+            || self.remaining <= self.handover_at
+                && waiters.load(std::sync::atomic::Ordering::Relaxed) != 0
+        {
+            return false;
+        }
+        self.remaining -= 1;
+        true
+    }
+}
+
+/// Copy the configured budget for each replay piece. Zero runs the whole queue.
+fn replay_chunk() -> Option<ReplayBudget> {
+    static CHUNK: std::sync::OnceLock<Option<ReplayBudget>> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        let commands = std::env::var("ECHORA_REPLAY_CHUNK")
             .ok()
             .and_then(|value| value.parse().ok())
-            .unwrap_or(96)
-    });
-    (chunk > 0).then_some(chunk)
+            .unwrap_or(96);
+        let early = std::env::var_os("ECHORA_REPLAY_NO_HANDOVER").is_none();
+        (commands > 0).then(|| ReplayBudget::new(commands, early))
+    })
 }
 
 /// `name` without `prefix` when it starts with it (`strip_prefix`: no
@@ -5726,10 +5751,7 @@ impl Nvn {
     /// The replay thread waited `time` for the NVN state.
     pub fn note_replay_thread_wait(&mut self, time: std::time::Duration) {
         if let Some(backend) = self.gpu.as_mut() {
-            backend.stat(
-                "stat: replay thread us waiting for the lock",
-                time.as_micros() as u64,
-            );
+            backend.replay_lock_wait += time;
         }
     }
 
@@ -5737,8 +5759,8 @@ impl Nvn {
     pub fn note_replay_thread(&mut self, time: std::time::Duration) {
         self.replay_pieces = self.replay_pieces.wrapping_add(1);
         if let Some(backend) = self.gpu.as_mut() {
-            backend.stat("stat: replay thread pieces", 1);
-            backend.stat("stat: replay thread us", time.as_micros() as u64);
+            backend.replay_pieces += 1;
+            backend.replay_time += time;
         }
     }
 
@@ -5875,17 +5897,11 @@ impl Nvn {
             // recording thread waits for a short piece, and the replay
             // still makes headway (stopping after every command starved
             // it: spd160).
-            if let Some(budget) = self.replay_budget.as_mut() {
-                let quarter = replay_chunk().unwrap_or(0) * 3 / 4;
-                if *budget == 0
-                    || hand_over_early()
-                        && *budget <= quarter
-                        && NVN_WAITERS.load(std::sync::atomic::Ordering::Relaxed) > 0
-                {
-                    self.replay_paused = true;
-                    return Ok(progressed);
-                }
-                *budget -= 1;
+            if let Some(budget) = self.replay_budget.as_mut()
+                && !budget.take(&NVN_WAITERS)
+            {
+                self.replay_paused = true;
+                return Ok(progressed);
             }
             match item {
                 QueueItem::List {
@@ -13940,7 +13956,7 @@ mod tests {
         assert!(nvn.render.blocked_on_wait);
         register(&mut nvn, &mut guest, 1);
         guest.memory.write_u32(address, 1).unwrap();
-        nvn.replay_budget = Some(1);
+        nvn.replay_budget = Some(ReplayBudget::new(1, true));
         nvn.run_queue(queue, &mut guest, false).unwrap();
         nvn.replay_budget = None;
         assert!(!nvn.render.blocked_on_wait);
@@ -14550,6 +14566,34 @@ mod tests {
     }
 
     #[test]
+    fn replay_handover_respects_waiters_and_rounds_up_the_first_quarter() {
+        use std::sync::atomic::AtomicUsize;
+        let waiting = AtomicUsize::new(1);
+        let idle = AtomicUsize::new(0);
+        for commands in [1, 2, 3, 4, 5, 48, 95, 96, 97] {
+            let mut budget = ReplayBudget::new(commands, true);
+            for _ in 0..commands.div_ceil(4) {
+                assert!(budget.take(&waiting));
+            }
+            assert!(!budget.take(&waiting));
+            for _ in commands.div_ceil(4)..commands {
+                assert!(budget.take(&idle));
+            }
+            assert!(!budget.take(&idle));
+
+            let mut full = ReplayBudget::new(commands, false);
+            for _ in 0..commands {
+                assert!(full.take(&waiting));
+            }
+            assert!(!full.take(&waiting));
+        }
+        let mut large = ReplayBudget::new(u32::MAX, true);
+        large.remaining = 0xc000_0000;
+        assert!(large.take(&waiting));
+        assert!(!large.take(&waiting));
+    }
+
+    #[test]
     fn replay_budget_counts_commands_across_empty_and_finished_lists() {
         let mut cpu = Cpu::default();
         let mut memory = Memory::new(1 << 39);
@@ -14586,11 +14630,11 @@ mod tests {
             ]
             .into(),
         );
-        nvn.replay_budget = Some(1);
+        nvn.replay_budget = Some(ReplayBudget::new(1, true));
         nvn.pump_queues(&mut guest).unwrap();
         assert_eq!(nvn.render.scissor, Some([11, 2, 3, 4]));
         assert!(nvn.replay_paused());
-        nvn.replay_budget = Some(1);
+        nvn.replay_budget = Some(ReplayBudget::new(1, true));
         nvn.pump_queues(&mut guest).unwrap();
         assert_eq!(nvn.render.scissor, Some([22, 2, 3, 4]));
         assert!(!nvn.replay_paused());
@@ -14609,7 +14653,7 @@ mod tests {
         let mut nvn = Nvn::default();
         nvn.render_queue = Some(1);
         nvn.render.colors = vec![3];
-        nvn.replay_budget = Some(7);
+        nvn.replay_budget = Some(ReplayBudget::new(7, true));
         nvn.pending
             .entry(1)
             .or_default()
@@ -14639,7 +14683,7 @@ mod tests {
             assert_eq!(nvn.render_queue, Some(1));
             assert_eq!(nvn.render.colors, [3]);
             assert!(nvn.render.scissor.is_none());
-            assert_eq!(nvn.replay_budget, Some(7));
+            assert_eq!(nvn.replay_budget, Some(ReplayBudget::new(7, true)));
             assert!(matches!(
                 nvn.pending[&1].front(),
                 Some(QueueItem::Fence { sync: 0x1000, .. })

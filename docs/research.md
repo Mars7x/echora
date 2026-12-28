@@ -1267,6 +1267,41 @@ fell within the control range, passed replay checks and missed the
 The runner with hints had SHA-256
 `511b499c06a0ef27a1a8f112328894023b14fa84f4937524bffe69e4cc13f90b`.
 
+### Replay chunk size at the ladder
+
+The replay thread gives other NVN callers a chance to run between
+pieces of submitted work. With the default limit of 96 commands, a
+waiting caller can get the lock after 24 commands. With a limit of
+48, it can get the lock after 12. Both settings still honor pending
+inputs and queue dependencies.
+
+An initial run at 48 on `ad52b8c` reached 22.118 FPS with 529,568
+pieces. That build rounded down to whole microseconds after every
+piece and lock acquisition. The error grows with the number of pieces,
+so the following runs use a new build that rounds only the totals.
+The replay loop also now copies a precomputed handoff threshold for
+each piece. This avoids repeated settings checks and prevents overflow
+at large chunk sizes.
+
+Each row covers presents 3,800–4,600 of the forest preset in run order.
+Lock time counts the replay thread acquiring the NVN lock. Pool time
+counts other threads waiting for replay before finalizing memory pools.
+These measurements overlap.
+
+| Limit | FPS | p95 ms | Pieces | Replay s | Lock s | Pool s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 96 | 21.838 | 68.268 | 282,461 | 24.434 | 0.966 | 7.555 |
+| 48 | 21.933 | 63.801 | 526,955 | 24.204 | 0.936 | 7.762 |
+| 48 | 21.630 | 70.338 | 524,782 | 24.209 | 0.914 | 8.482 |
+| 96 | 21.783 | 67.007 | 277,223 | 24.324 | 0.909 | 7.838 |
+
+The shorter limit increased the mean number of pieces by 88%. The
+default averaged 21.81 FPS and the shorter limit averaged 21.78 FPS.
+The order reversed between pairs. We kept 96. All four runs passed
+the replay checks and missed the 60 Hz budget on all 800 intervals.
+The forest checkpoint checksum was unchanged. Runner SHA-256 was
+`6858da0b07931bd9a056bf3c86cbd90097b6aa08499fe265e36d70d56d4e6002`.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

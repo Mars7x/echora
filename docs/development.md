@@ -105,7 +105,8 @@ read.
 | `ECHORA_DYNAMIC_UNIFORMS=0` | Use ordinary uniform descriptors for graphics. By default, graphics programs within the Vulkan device's dynamic uniform limit can reuse a descriptor set while changing uniform offsets. |
 | `ECHORA_SUBMIT_ITEMS=N` | Change the maximum draws and dispatches per Vulkan submission. The default is 100 so the GPU can start processing work before the CPU finishes recording the frame. |
 | `ECHORA_REPLAY_INLINE=1` | Replay submitted GPU work on the submitting guest thread instead of a thread of its own. |
-| `ECHORA_REPLAY_CHUNK=N` | Let other threads access NVN state after at most N replayed commands. The default is 96, and 0 runs the replay without yielding between commands. |
+| `ECHORA_REPLAY_CHUNK=N` | Let other threads access NVN state after at most N replayed commands. The default is 96. A waiting caller can take the lock after the first quarter of the chunk, rounded up. Zero disables this budget. |
+| `ECHORA_REPLAY_NO_HANDOVER=1` | Disable early handoff to waiting callers while keeping the chunk limit. Dependencies can still stop a replay. |
 | `ECHORA_CPU_INDIRECT=1` | Read indirect draw and dispatch arguments back on the CPU instead of letting the GPU read them (debugging). |
 | `ECHORA_PAGE_TABLE=0` | Give translated programs an empty GPU page table, so their global memory reads return zeros (debugging). The page table is on by default. |
 | `ECHORA_KEEP_PAGE_TABLE_EXTENT=0` | Shrink the GPU page table to the rounded size of the live pools on every rebuild. The default retains up to 32 MiB of empty tail entries per table to reduce repeated resizing. |
@@ -258,6 +259,13 @@ checking textures and waiting for the machine lock across all workers.
 Texture checks can run during replay, and several workers can wait at
 once. Compare each counter across runs of the same length. Adding them
 would count some time more than once.
+
+The replay piece count measures how often the replay thread resumed
+work. The replay lock timer measures time acquiring the NVN lock on
+that thread, including attempts that find no work. The runtime sums
+both replay and lock durations before rounding each total to whole
+microseconds. Earlier builds dropped fractional microseconds on every
+piece and lock attempt. The resulting undercount depends on chunk size.
 
 Each preset also reports the thread with the most elapsed time in guest
 execution, using the scheduler's `thread_time_us` and

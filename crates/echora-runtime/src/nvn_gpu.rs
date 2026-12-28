@@ -619,6 +619,11 @@ pub struct Backend {
     /// "stat: " counters by their static name (`stat`; merged into the
     /// notes for the report by `notes_with_stats`).
     stats: super::FastMap<StatName, u64>,
+    // Sum before rounding. Hundreds of thousands of lock attempts can
+    // each take less than one microsecond during a benchmark.
+    pub(super) replay_time: std::time::Duration,
+    pub(super) replay_lock_wait: std::time::Duration,
+    pub(super) replay_pieces: u64,
     /// Draws described in ECHORA_GPU_LOG so far (the first few are).
     traced: u32,
     /// Draws probed (ECHORA_GPU_PROBE).
@@ -1073,6 +1078,9 @@ impl Backend {
             compute_programs: HashMap::default(),
             notes: BTreeMap::new(),
             stats: Default::default(),
+            replay_time: Default::default(),
+            replay_lock_wait: Default::default(),
+            replay_pieces: 0,
             traced: 0,
             probed: 0,
             watched_pixels: PixelWatchHistory::default(),
@@ -1500,6 +1508,19 @@ impl Backend {
     /// The notes with the stat counters added in.
     pub(super) fn notes_with_stats(&self) -> BTreeMap<String, u64> {
         let mut notes = self.notes.clone();
+        if self.replay_pieces != 0 {
+            notes.insert("stat: replay thread pieces".into(), self.replay_pieces);
+            notes.insert(
+                "stat: replay thread us".into(),
+                self.replay_time.as_micros() as u64,
+            );
+        }
+        if self.replay_pieces != 0 || !self.replay_lock_wait.is_zero() {
+            notes.insert(
+                "stat: replay thread us waiting for the lock".into(),
+                self.replay_lock_wait.as_micros() as u64,
+            );
+        }
         for (name, counter) in [
             "stat: shared write projections",
             "stat: shared write projection writes",
@@ -2316,6 +2337,9 @@ impl Nvn {
         if let Some(backend) = self.gpu.as_mut() {
             backend.notes.retain(|name, _| !name.starts_with("stat: "));
             backend.stats.clear();
+            backend.replay_time = Default::default();
+            backend.replay_lock_wait = Default::default();
+            backend.replay_pieces = 0;
             backend.renderer.restart_timing();
             backend.projection_counts.set([0; 4]);
             backend.shared_guest_index.get_mut().walks.set([0; 2]);
@@ -20768,6 +20792,33 @@ mod pool_tests {
     }
 
     #[test]
+    fn replay_times_round_only_after_summing_the_measured_pieces() {
+        let Ok(Some(backend)) = Backend::create(None) else {
+            return;
+        };
+        let mut nvn = Nvn {
+            gpu: Some(backend),
+            ..Nvn::default()
+        };
+        for _ in 0..3 {
+            nvn.note_replay_thread_wait(std::time::Duration::from_nanos(700));
+            nvn.note_replay_thread(std::time::Duration::from_nanos(1_400));
+        }
+        let notes = nvn.gpu.as_ref().unwrap().notes_with_stats();
+        assert_eq!(notes["stat: replay thread pieces"], 3);
+        assert_eq!(notes["stat: replay thread us"], 4);
+        assert_eq!(notes["stat: replay thread us waiting for the lock"], 2);
+        nvn.reset_gpu_stats();
+        nvn.note_replay_thread_wait(std::time::Duration::from_nanos(950));
+        nvn.note_replay_thread(std::time::Duration::from_nanos(900));
+        let notes = nvn.gpu.as_ref().unwrap().notes_with_stats();
+        assert_eq!(notes["stat: replay thread pieces"], 1);
+        assert_eq!(notes["stat: replay thread us"], 0);
+        assert_eq!(notes["stat: replay thread us waiting for the lock"], 0);
+        assert_eq!(nvn.replay_pieces, 4);
+    }
+
+    #[test]
     fn shared_memory_counters_follow_the_profiling_interval() {
         let Ok(Some(mut backend)) = Backend::create(None) else {
             return;
@@ -22504,7 +22555,7 @@ mod replay_input_wait_tests {
                 descriptor_epoch: 0,
                 submission: 0,
             });
-        nvn.replay_budget = Some(1);
+        nvn.replay_budget = Some(crate::nvn::ReplayBudget::new(1, true));
         let mut memory = Memory::new(1 << 39);
         let mut cpu = Cpu::default();
         let mut core = Guest {

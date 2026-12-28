@@ -34,8 +34,8 @@ The test includes movement and time standing still after the cutscene.
 On a separate [outdoor route by the ladder](docs/research.md#kokiri-forest-ladder-after-the-autosave),
 the same GPU changes raised the average from 20.69 to 21.45 FPS.
 A [recent starting room run](docs/research.md#looking-up-packed-gpu-buffers)
-reached 23.11 FPS. Two [forest runs](docs/research.md#repeated-guest-memory-lookups)
-averaged 21.64 FPS, with 15.33 and 14.81 FPS over the first 100 frames
+reached 23.11 FPS. Two [forest runs](docs/research.md#replay-chunk-size-at-the-ladder)
+averaged 21.81 FPS, with 14.98 and 14.74 FPS over the first 100 frames
 approaching the ladder. Small changes in FPS are hard to attribute
 because the amount of guest code executed varies between runs.
 

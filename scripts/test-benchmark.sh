@@ -51,6 +51,8 @@ with open("synthetic report.json", "w") as f:
             "stat: draw microseconds": 12_345,
             "stat: replay deferred mapped uniform reads": 1817,
             "stat: replay thread us": 34_500_000,
+            "stat: replay thread pieces": 279_328,
+            "stat: replay thread us waiting for the lock": 911_000,
             "stat: flush ns waiting for the other slot": 1_803_452_056,
             "stat: replay finished us for nvnMemoryPoolFinalize": 0,
             "stat: texture check microseconds": 1_123_456,
@@ -93,6 +95,8 @@ grep -qx original "start save/progress"
 test "$(find work -name pacing.txt -size +0c | wc -l)" -eq 2
 test "$(find work -name progress | wc -l)" -eq 2
 "$benchmark" --room clean "start save" > output
+grep -Fxq 'Replay pieces 279,328' output
+grep -Fxq 'Replay lock wait 0.911 s over the measured window' output
 grep -Fxq 'GPU replay 34.500 s over the measured window' output
 grep -Fxq 'Submission slot reuse 1.803 s over the measured window' output
 grep -Fxq 'Memory pool wait 0.000 s over the measured window' output
