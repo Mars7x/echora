@@ -37,7 +37,10 @@ used a larger command budget and skipped 21 draws, now fixed. Each recent
 figure averages two repeats after a first pass on each route.
 The early forest figure also averages two runs.
 The first forest pass averaged 16.98 FPS while the driver cache filled.
-Both repeats averaged about 23.8 FPS after the first 100 frames.
+A [separate forest test](docs/research.md#shader-creation-on-the-forest-approach)
+measured 9.59 seconds creating programs on the first visit and 0.29
+seconds on the next.
+The two forest repeats in the table reached about 23.8 FPS after the first 100 frames.
 These comparisons span several changes, including [worker placement](docs/research.md#separate-physical-cores-for-guest-workers)
 and [shorter GPU waits](docs/research.md#compute-writes-in-the-starting-room).
 The [GPU profiler](docs/research.md#timing-draws-across-submissions)

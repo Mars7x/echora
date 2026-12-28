@@ -1828,6 +1828,33 @@ Both checkpoint checksums matched. The device loss did not recur in
 these runs. Its cause remains unresolved. Runner SHA-256 was
 `a97da5a4beb4e0f7121987367e1c774ea9efba0c63e8bae76c757945293dd86d`.
 
+### Shader creation on the forest approach
+
+We started with a new empty Echora shader cache, repeated the forest
+preset and then ran the room preset with the same cache. Driver settings
+were unchanged. The counters start at present 3,800 in the forest and
+4,000 in the room. Programs created before those points are excluded,
+even when their binaries remain in the cache.
+
+| Route | FPS | Binary programs | Binary s | SPIR-V programs | SPIR-V s | Replay s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest first visit | 17.292 | 0 | 0.000 | 114 | 9.585 | 33.192 |
+| Forest repeat | 21.876 | 115 | 0.019 | 3 | 0.274 | 24.140 |
+| Room | 23.654 | 17 | 0.003 | 1 | 0.086 | 32.357 |
+
+The first 100 forest intervals went from 6.327 to 14.255 FPS. The
+longest interval fell from 1,199.978 to 234.941 ms. Over the final
+700 intervals throughput changed from 22.982 to 23.684 FPS. Programs
+can differ between runs. The timings cover program creation across
+the full window and overlap replay. The 9.292 seconds saved in program
+creation explain much of the first-visit delay. They do not explain
+the remaining frame time on the deck.
+
+The three runs recorded no skipped GPU operations, stale submissions or
+sync timeouts. Both saves retained their checksums. All 3,200 measured
+intervals exceeded 16.67 ms. Runner SHA-256 was
+`c5f9f9cf02bd38af99c6c0d4681301c808fb575f02371592c8a72ed4e9096679`.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

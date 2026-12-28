@@ -264,6 +264,16 @@ Texture checks can run during replay, and several workers can wait at
 once. Compare each counter across runs of the same length. Adding them
 would count some time more than once.
 
+The program creation lines report successful Vulkan program creations
+and elapsed seconds by source. Each linked group counts once. A binary
+hit requires the driver to accept the cached binaries. The SPIR-V line
+includes calls that fall back after a cache miss, damaged file or driver
+rejection. Both timers include cache lookup and driver work. The SPIR-V
+timer also includes writing the cache. They exclude guest shader
+translation and reset at `ECHORA_PROFILE_FROM`. To measure a first visit,
+set `ECHORA_SHADER_CACHE` to a new empty directory and use the same
+directory for the repeat. See the [forest results](research.md#shader-creation-on-the-forest-approach).
+
 The replay piece count measures how often the replay thread resumed
 work. The replay lock timer measures time acquiring the NVN lock on
 that thread, including attempts that find no work. The runtime sums

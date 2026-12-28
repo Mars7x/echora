@@ -1522,6 +1522,17 @@ impl Backend {
     /// The notes with the stat counters added in.
     pub(super) fn notes_with_stats(&self) -> BTreeMap<String, u64> {
         let mut notes = self.notes.clone();
+        let creation = self.renderer.shader_creation();
+        notes.insert("stat: programs from binary".into(), creation.binary_count);
+        notes.insert(
+            "stat: programs from binary us".into(),
+            creation.binary_time.as_micros() as u64,
+        );
+        notes.insert("stat: programs from SPIR-V".into(), creation.spirv_count);
+        notes.insert(
+            "stat: programs from SPIR-V us".into(),
+            creation.spirv_time.as_micros() as u64,
+        );
         if self.texture_checks != 0 {
             notes.insert("stat: texture checks".into(), self.texture_checks);
             notes.insert(

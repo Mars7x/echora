@@ -80,6 +80,12 @@ fn get_binary(
     (status == vk::Result::SUCCESS && size == binary.length).then_some(binary)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    Binary,
+    Spirv,
+}
+
 /// Create the shaders of `infos` (SPIR-V), from cached binaries in
 /// `directory` when it holds them. `layout` describes the set layouts,
 /// push constant ranges and any other create state outside `infos`.
@@ -89,7 +95,7 @@ pub(crate) fn create_shaders(
     binary_version: ([u8; 16], u32),
     infos: &[vk::ShaderCreateInfoEXT],
     layout: &str,
-) -> Result<Vec<vk::ShaderEXT>, String> {
+) -> Result<(Vec<vk::ShaderEXT>, Source), String> {
     let path = directory
         .map(|directory| directory.join(format!("{}.bin", key(binary_version, infos, layout))));
     if let Some(binaries) = path.as_deref().and_then(|path| read(path, binary_version)) {
@@ -104,7 +110,7 @@ pub(crate) fn create_shaders(
                 .collect();
             // SAFETY: the binaries and the layouts in `infos` outlive the call.
             match unsafe { objects.create_shaders(&binary_infos, None) } {
-                Ok(shaders) => return Ok(shaders),
+                Ok(shaders) => return Ok((shaders, Source::Binary)),
                 Err((partial, _)) => destroy(objects, &partial),
             }
         }
@@ -124,7 +130,7 @@ pub(crate) fn create_shaders(
             let _ = write(&path, binary_version, &binaries);
         }
     }
-    Ok(shaders)
+    Ok((shaders, Source::Spirv))
 }
 
 fn destroy(objects: &ash::ext::shader_object::Device, shaders: &[vk::ShaderEXT]) {
@@ -297,18 +303,31 @@ mod tests {
             .code_type(vk::ShaderCodeTypeEXT::SPIRV)
             .code(crate::draw::words_as_bytes(&code))
             .name(c"main");
-        let shaders =
-            create_shaders(objects, None, gpu.shader_binary_version, &[info], "").unwrap();
-        let binary = get_binary(objects, shaders[0]);
-        destroy(objects, &shaders);
-        let binary = binary.unwrap();
-        let info = info
-            .code_type(vk::ShaderCodeTypeEXT::BINARY)
-            .code(binary.bytes());
-        // SAFETY: the shader binary came from this device and its aligned
-        // storage and layout information remain live for the call.
-        let shaders = unsafe { objects.create_shaders(&[info], None) }.unwrap();
-        destroy(objects, &shaders);
+        let directory = tempfile::tempdir().unwrap();
+        let create = || {
+            let (shaders, source) = create_shaders(
+                objects,
+                Some(directory.path()),
+                gpu.shader_binary_version,
+                &[info],
+                "",
+            )
+            .unwrap();
+            destroy(objects, &shaders);
+            source
+        };
+        assert_eq!(create(), Source::Spirv);
+        assert_eq!(create(), Source::Binary);
+        // A damaged file triggers a retry from SPIR-V and is replaced.
+        let path = std::fs::read_dir(directory.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::write(path, b"truncated").unwrap();
+        assert_eq!(create(), Source::Spirv);
+        assert_eq!(create(), Source::Binary);
     }
 
     #[test]

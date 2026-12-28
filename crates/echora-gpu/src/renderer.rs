@@ -663,6 +663,15 @@ struct GeneratedTextureUpload<'a> {
 pub type UploadBand = (crate::draw::UploadRegion, u32);
 type FillUploadBands<'a> = dyn FnMut(&[UploadBand], &mut [u8]) -> Result<(), String> + 'a;
 
+/// Successful linked programs by source, including cache I/O and driver time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ShaderCreation {
+    pub binary_count: u64,
+    pub binary_time: std::time::Duration,
+    pub spirv_count: u64,
+    pub spirv_time: std::time::Duration,
+}
+
 pub struct Renderer {
     /// The submission slot being recorded: its command buffer, fence,
     /// ring, descriptor pool and what they hold until it completes (the
@@ -863,6 +872,7 @@ pub struct Renderer {
     /// Where linked shader objects' driver binaries are kept between runs
     /// (see `crate::shader_cache`), if anywhere.
     pub(crate) shader_cache: Option<std::path::PathBuf>,
+    pub(crate) shader_creation: std::cell::Cell<ShaderCreation>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -1406,6 +1416,7 @@ impl Renderer {
             loop_trace_buffers: Vec::new(),
             timer,
             shader_cache: None,
+            shader_creation: Default::default(),
             fatal: None,
             gpu,
             submission_timeline,
@@ -6294,8 +6305,14 @@ impl Renderer {
         }
     }
 
+    /// Program creation totals since the last timing reset.
+    pub fn shader_creation(&self) -> ShaderCreation {
+        self.shader_creation.get()
+    }
+
     /// Restart the timing report's totals (ECHORA_PROFILE_FROM).
     pub fn restart_timing(&mut self) {
+        self.shader_creation.set(ShaderCreation::default());
         if let Some(timer) = self.timer.as_mut() {
             timer.restart();
         }

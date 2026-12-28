@@ -1031,13 +1031,27 @@ impl Renderer {
             )
             .expect("writing to a String");
         }
-        let mut shaders = crate::shader_cache::create_shaders(
+        let started = std::time::Instant::now();
+        let (mut shaders, source) = crate::shader_cache::create_shaders(
             objects,
             self.shader_cache.as_deref(),
             self.gpu.shader_binary_version,
             &infos,
             &cache_layout,
         )?;
+        let elapsed = started.elapsed();
+        let mut totals = self.shader_creation.get();
+        match source {
+            crate::shader_cache::Source::Binary => {
+                totals.binary_count += 1;
+                totals.binary_time += elapsed;
+            }
+            crate::shader_cache::Source::Spirv => {
+                totals.spirv_count += 1;
+                totals.spirv_time += elapsed;
+            }
+        }
+        self.shader_creation.set(totals);
         let mut shader_stages: Vec<_> = stages
             .iter()
             .map(|stage| stage_flags(stage.stage))

@@ -121,6 +121,11 @@ if times:
     if micros and count:
         print(f"Guest thread {thread} ran {count:,} instructions in {micros / 1e6:.3f} s "
               f"({count / micros:.2f} instructions/µs)")
+for source in ("binary", "SPIR-V"):
+    key = f"stat: programs from {source}"
+    if key in notes and f"{key} us" in notes:
+        micros = notes[f"{key} us"]
+        print(f"Programs from {source} {notes[key]:,} in {micros / 1e6:.3f} s")
 draws = notes.get("stat: draws")
 draw_time = notes.get("stat: draw microseconds")
 if draws and draw_time is not None:

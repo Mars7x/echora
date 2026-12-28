@@ -56,6 +56,10 @@ with open("synthetic report.json", "w") as f:
     data = {"nvn": nvn}
     if case == "clean":
         nvn["gpu_notes"].update({
+            "stat: programs from binary": 1_001,
+            "stat: programs from binary us": 125_000,
+            "stat: programs from SPIR-V": 0,
+            "stat: programs from SPIR-V us": 0,
             "stat: draws": 1_000,
             "stat: draw microseconds": 12_345,
             "stat: replay deferred mapped uniform reads": 1817,
@@ -106,6 +110,8 @@ grep -qx original "start save/progress"
 test "$(find work -name pacing.txt -size +0c | wc -l)" -eq 2
 test "$(find work -name progress | wc -l)" -eq 2
 "$benchmark" --room clean "start save" > output
+grep -Fxq 'Programs from binary 1,001 in 0.125 s' output
+grep -Fxq 'Programs from SPIR-V 0 in 0.000 s' output
 grep -Fxq 'Replay pieces 279,328' output
 grep -Fxq 'Replay lock wait 0.911 s over the measured window' output
 grep -Fxq 'GPU replay 34.500 s over the measured window' output
