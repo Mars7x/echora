@@ -2407,6 +2407,15 @@ for side entrances and for short budgets. The interpreter comparison
 exercises a nested loop, both return and call exits, and stopping and
 resuming at each budget.
 
+A [layout experiment](research.md#keeping-byte-comparisons-with-different-exits-together)
+also grouped comparisons with distinct mismatch exits. We retained
+the original window layout after the starting room slowed down.
+
+The interpreter test includes a loop split in half by a window boundary
+with four different mismatch exits. It checks every mismatch position,
+equal inputs, page crossings, live condition flags and every budget
+and host slice up to the end of the trace.
+
 ## Profile-guided code layout
 
 On Linux you can group the functions used most often in a scene at the

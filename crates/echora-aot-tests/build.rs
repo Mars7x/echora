@@ -1157,6 +1157,28 @@ fn byte_run_code(out: &mut String) {
         0xd65f_03c0, // RET
     ]);
     writeln!(out, "pub const LOOP: u64 = {loop_entry:#x};").expect("write");
+    // Different mismatch exits prevent word fusion. The four paired
+    // tests still form one loop spanning two dispatch windows.
+    words.resize((words.len() + 10).next_multiple_of(256) - 10, 0xd503_201f);
+    let split_entry = BASE + 4 * words.len() as u64;
+    entries.push(split_entry);
+    writeln!(out, "pub const SPLIT: u64 = {split_entry:#x};").expect("write");
+    words.extend([0x9400_0002, 0xd400_00e1]);
+    let header = words.len();
+    for offset in 0..4 {
+        words.push(0x3940_000b | (offset << 10)); // LDRB W11, [X0, offset]
+        words.push(0x3940_002e | (offset << 10)); // LDRB W14, [X1, offset]
+        words.push(0x6b0e_017f); // CMP W11, W14
+        words.push(0x5400_0001 | ((14 - 3 * offset) << 5)); // B.NE to a distinct ADD
+    }
+    words.push(0x5280_0e2c); // MOV W12, #113
+    words.extend([0x9100_04c6; 4]); // ADD X6, X6, #1
+    // Keep the comparison flags live through each mismatch exit.
+    words.push(0x1a8e_0170); // CSEL W16, W11, W14, EQ
+    words.extend([0x9100_1000, 0x9100_1021, 0xf100_0442]); // advance inputs, decrement count
+    let distance = (words.len() - header) as u32;
+    words.push(0x5400_0001 | ((distance.wrapping_neg() & 0x7ffff) << 5));
+    words.push(0xd65f_03c0);
     let region = CodeRegion {
         name: "byte_runs".into(),
         base: BASE,

@@ -29,12 +29,13 @@ Here’s how two saved routes have changed on the same PC.
 
 | Gameplay at 1280 × 720 | Early FPS | Recent FPS | Gain |
 | --- | ---: | ---: | ---: |
-| [Starting room after the cutscene](docs/research.md#movement-in-the-starting-room) | 20.83 | [23.11](docs/research.md#looking-up-packed-gpu-buffers) | +2.28 |
+| [Starting room after the cutscene](docs/research.md#movement-in-the-starting-room) | 20.83 | [23.02](docs/research.md#keeping-byte-comparisons-with-different-exits-together) | +2.18 |
 | [Kokiri Forest ladder after the autosave](docs/research.md#kokiri-forest-ladder-after-the-autosave) | 20.69 | [21.74](docs/research.md#timing-draws-across-submissions) | +1.06 |
 
 The room test includes movement and time standing still. The early run
-used a larger command budget and skipped 21 draws, now fixed. The forest
-figures average two early runs and three recent runs.
+used a larger command budget and skipped 21 draws, now fixed. The recent room
+figure averages two runs. The forest figures average two early runs
+and three recent runs. Gains use unrounded measurements.
 Both comparisons span several changes, including [worker placement](docs/research.md#separate-physical-cores-for-guest-workers)
 and [shorter GPU waits](docs/research.md#compute-writes-in-the-starting-room).
 The [GPU profiler](docs/research.md#timing-draws-across-submissions)

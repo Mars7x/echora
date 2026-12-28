@@ -126,34 +126,36 @@ fn matches_each_exit_and_sliced_execution() {
     };
     // A mismatch at each lane, and no mismatch. Test every budget
     // and slice through both loop heads and the normally inlined exit.
-    for mismatch in 0..=16 {
-        for offset in [17, 4093] {
-            state.x = std::array::from_fn(|_| random.next());
-            state.nzcv = random.value() as u8 & 15;
-            state.x[2] = 4;
-            state.x[9] = u64::from(offset == 17); // one inlined exit returns, one calls
-            for side in 0..2 {
-                let start = offset + side * 128;
-                let mut bytes = [73u8; 16];
-                if side == 1 && mismatch < 16 {
-                    bytes[mismatch] ^= 1;
+    for entry in [lifted::LOOP, lifted::SPLIT] {
+        for mismatch in 0..=16 {
+            for offset in [17, 4093] {
+                state.x = std::array::from_fn(|_| random.next());
+                state.nzcv = random.value() as u8 & 15;
+                state.x[2] = 4;
+                state.x[9] = u64::from(offset == 17); // one inlined exit returns, one calls
+                for side in 0..2 {
+                    let start = offset + side * 128;
+                    let mut bytes = [73u8; 16];
+                    if side == 1 && mismatch < 16 {
+                        bytes[mismatch] ^= 1;
+                    }
+                    state.x[side] = DATA + start as u64;
+                    state.memory[start..start + 16].copy_from_slice(&bytes);
+                    m.memory.write(state.x[side], &bytes).unwrap();
                 }
-                state.x[side] = DATA + start as u64;
-                state.memory[start..start + 16].copy_from_slice(&bytes);
-                m.memory.write(state.x[side], &bytes).unwrap();
-            }
-            let trace = reference(lifted::LOOP, &mut state);
-            for dispatch in [windows::dispatch as Dispatch, structured::dispatch] {
-                exercise(&mut m, dispatch, &trace, u64::MAX, u64::MAX);
-                for limit in 1..=trace.len() as u64 {
-                    exercise(&mut m, dispatch, &trace, limit, u64::MAX);
-                    exercise(&mut m, dispatch, &trace, u64::MAX, limit);
+                let trace = reference(entry, &mut state);
+                for dispatch in [windows::dispatch as Dispatch, structured::dispatch] {
+                    exercise(&mut m, dispatch, &trace, u64::MAX, u64::MAX);
+                    for limit in 1..=trace.len() as u64 {
+                        exercise(&mut m, dispatch, &trace, limit, u64::MAX);
+                        exercise(&mut m, dispatch, &trace, u64::MAX, limit);
+                    }
                 }
             }
         }
     }
     for (mode, &entry) in ENTRIES.iter().enumerate() {
-        if entry == lifted::LOOP {
+        if [lifted::LOOP, lifted::SPLIT].contains(&entry) {
             continue;
         }
         let width = if mode < 4 { 4 } else { 8 };

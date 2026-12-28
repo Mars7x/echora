@@ -1499,6 +1499,61 @@ skipped GPU operations, stale submissions or sync timeouts. The private
 checkpoint retained its checksum. The revised runner had SHA-256
 `84ccf14c441a571dcefc559e98447f2384d52d8da8e6e5834ec078e1fb19a0cd`.
 
+### Keeping byte comparisons with different exits together
+
+Two neighboring dispatch windows accounted for 2,109 of 15,161 host
+samples on guest thread 85 in the [earlier forest profile](#reusing-texture-layouts-during-replay).
+The loop compares byte pairs, but different mismatch branches have
+different effects. We tried a [structured layout](codegen-speed.md#loops-around-comparisons)
+that kept this 112-block loop together without widening the loads.
+It selected loops crossing a window boundary with at least four blocks
+starting with byte loads at matching offsets from different bases and
+a comparison of the destination registers. The experiment affected
+24 of 1,111 generated regions.
+
+On the same forest preset with host sampling, the two windows accounted
+for 502 samples and the new function for 451 out of 14,887 on thread 85.
+Their combined share fell from 13.91% to 6.40%. These runs used different
+runtime revisions. The sample counts confirm the new function ran, but
+cannot isolate the change in CPU time.
+
+The following forest runs had host sampling disabled. The control is
+the bounds run above. The instruction rate counts guest instructions
+per microsecond of guest execution on thread 85.
+
+| Layout | FPS | p95 ms | Guest instructions (billions) | Guest s | Instructions/µs | Replay s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous | 21.679 | 65.111 | 37.48 | 21.953 | 1,707 | 23.920 |
+| Structured | 21.706 | 64.923 | 43.38 | 21.641 | 2,005 | 23.889 |
+
+The instruction mix varied. The higher instruction rate came with
+nearly unchanged frame times. The approach ran at 15.62 FPS and the
+last 700 intervals at 22.99 FPS. All 800 exceeded 16.67 ms.
+
+We then ran the starting room preset twice per build on the same
+runtime, covering presents 4,000–5,600. Slot time measures how long
+the renderer spent finishing and reusing submission slots.
+
+| Layout in run order | FPS | p95 ms | Thread 85 instructions (billions) | Slot s | Deferred uniform reads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Structured | 21.205 | 55.656 | 92.78 | 1.290 | 3,996 |
+| Structured | 22.783 | 51.393 | 75.78 | 0.120 | 1,768 |
+| Previous | 23.140 | 49.616 | 64.44 | 0.128 | 1,778 |
+| Previous | 22.894 | 50.569 | 66.73 | 0.116 | 1,937 |
+
+The first run had unusually long slot waits. Even the faster
+experimental run trailed both controls. With no clear forest gain,
+we restored the previous layout and kept the interpreter regression
+test. The two controls averaged 23.017 FPS. All four room runs missed
+the 16.67 ms budget on every interval. Neither preset reported skipped
+GPU operations, stale submissions or sync timeouts. Both checkpoints
+retained their checksums.
+
+The experimental runner SHA-256 was
+`fa0c52072b717830ed01a2ce9aba3bb127ef823a1b8d62045742a2f906bb0634`.
+After restoration all generated region sources, six translated libraries,
+the shared guest library and the runner matched their original hashes.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
