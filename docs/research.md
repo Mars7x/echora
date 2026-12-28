@@ -1605,6 +1605,48 @@ zero skipped GPU operations, stale submissions and sync timeouts.
 Both checkpoints retained their checksums. The runner SHA-256 was
 `fdfcc7a0cdd1ba179c2acec7f3ae55fe05d494eadbc1f7d35f7436d2acdd78b6`.
 
+### Updating targets only for related memory pools
+
+The render target index matches a texture's storage to the image and
+mip level drawn there. Creating or releasing a pool used to mark
+every target in virtual memory for another lookup. A diagnostic run
+counted 1,556 pool changes between presents 3,800 and 4,600 on the
+forest route. Of 1,026,326 target marks before deduplication, none
+named the changed pool directly or through a virtual mapping.
+
+The index now records which physical pool handles each virtual pool
+maps. It tracks all mappings, including those covering later mip levels.
+A mapping still names its physical handle while the pool is missing,
+so recreating it triggers another lookup. Remapping the virtual pool
+discards its saved dependencies. The next refresh reads the new mappings.
+A Radeon test checks unrelated pool changes, removal, recreation at a
+different address and remapping to another pool.
+
+The controls below are the [raster reuse runs](#reusing-decoded-raster-settings)
+on `93d7615`. The index column sums incremental update time, recorded in
+whole microseconds per refresh. Each row covers 800 forest intervals or
+1,600 room intervals. The diagnostic counters were off for all rows.
+
+| Route | Pool tracking | FPS | p95 ms | Index ms | Replay s | Pool wait s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Previous | 21.842 | 67.556 | 541.7 | 23.245 | 7.839 |
+| Forest | Related | 21.877 | 65.028 | 22.5 | 23.549 | 7.696 |
+| Forest | Related | 21.895 | 66.957 | 24.2 | 23.679 | 7.776 |
+| Room | Previous | 22.902 | 50.380 | 697.2 | 34.134 | 9.889 |
+| Room | Related | 23.613 | 48.389 | 27.6 | 33.087 | 8.619 |
+| Room | Related | 23.481 | 48.931 | 47.9 | 33.384 | 8.793 |
+
+Index time fell by 93–96%. The room averaged 23.55 FPS, up 0.65 FPS
+from the control. Thread 85 also ran fewer instructions in both room
+runs, so the index change may explain only part of the gain. The forest
+averaged 21.89 FPS, within 0.05 FPS of the control. Forest replay time
+rose slightly and the two new runs recorded 7,356 and 9,539 more draws.
+
+All 4,800 new intervals exceeded 16.67 ms. The runs reported zero
+skipped GPU operations, stale submissions and sync timeouts. Both
+checkpoints retained their checksums. The new runner SHA-256 was
+`90b813da03db8a810815b9213f4b862c310b341993467c4859f62ed27e4f7739`.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

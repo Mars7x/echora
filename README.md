@@ -29,20 +29,20 @@ Here’s how two saved routes have changed on the same PC.
 
 | Gameplay at 1280 × 720 | Early FPS | Recent FPS | Gain |
 | --- | ---: | ---: | ---: |
-| [Starting room after the cutscene](docs/research.md#movement-in-the-starting-room) | 20.83 | [23.02](docs/research.md#keeping-byte-comparisons-with-different-exits-together) | +2.18 |
-| [Kokiri Forest ladder after the autosave](docs/research.md#kokiri-forest-ladder-after-the-autosave) | 20.69 | [21.74](docs/research.md#timing-draws-across-submissions) | +1.06 |
+| [Starting room after the cutscene](docs/research.md#movement-in-the-starting-room) | 20.83 | [23.55](docs/research.md#updating-targets-only-for-related-memory-pools) | +2.71 |
+| [Kokiri Forest ladder after the autosave](docs/research.md#kokiri-forest-ladder-after-the-autosave) | 20.69 | [21.89](docs/research.md#updating-targets-only-for-related-memory-pools) | +1.20 |
 
 The room test includes movement and time standing still. The early run
-used a larger command budget and skipped 21 draws, now fixed. The recent room
-figure averages two runs. The forest figures average two early runs
-and three recent runs. Gains use unrounded measurements.
+used a larger command budget and skipped 21 draws, now fixed. Each recent
+figure averages two runs. The early forest figure also averages two runs.
+Gains use unrounded measurements.
 Both comparisons span several changes, including [worker placement](docs/research.md#separate-physical-cores-for-guest-workers)
 and [shorter GPU waits](docs/research.md#compute-writes-in-the-starting-room).
 The [GPU profiler](docs/research.md#timing-draws-across-submissions)
 adds overhead, so these figures use runs without per-command timestamps.
-With [raster settings reused across commands](docs/research.md#reusing-decoded-raster-settings),
-the latest runs averaged 22.90 FPS in the room and 21.84 FPS in the
-forest. Both are within the earlier range.
+Tracking [which memory pools back each render target](docs/research.md#updating-targets-only-for-related-memory-pools)
+cut index update time by 93–96%. The room ran faster, while the forest
+average barely changed. All 4,800 measured intervals exceeded 16.67 ms.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`

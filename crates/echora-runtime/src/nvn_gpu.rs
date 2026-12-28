@@ -215,8 +215,11 @@ struct TargetIndex {
     storage: HashMap<u64, Vec<u64>>,
     mips: HashMap<u64, Vec<TargetMip>>,
     by_target: HashMap<u64, (u64, Vec<u64>)>,
-    /// A target's pool handle and whether it can resolve through other pools.
-    pool_dependent: HashMap<u64, (u64, bool)>,
+    /// The storage pool named by each target, even while unbacked.
+    pool_dependent: HashMap<u64, u64>,
+    /// Physical handles mentioned by each virtual pool, including handles
+    /// temporarily missing during pool recreation and mappings of later mips.
+    virtual_sources: HashMap<u64, super::FastSet<u64>>,
     changed: super::FastSet<u64>,
 }
 
@@ -5179,11 +5182,21 @@ impl Nvn {
         if let Some(backend) = self.gpu.as_mut() {
             backend.draw_attachments = DrawAttachments::default();
             let index = &mut backend.target_index;
-            index.changed.extend(index.pool_dependent.iter().filter_map(
-                |(&key, &(storage_pool, virtual_pool))| {
-                    (storage_pool == pool || virtual_pool).then_some(key)
-                },
-            ));
+            // A remap changes this owner's dependencies. Refresh them
+            // when its targets are indexed again, after the remap commits.
+            index.virtual_sources.remove(&pool);
+            let aliases = index
+                .virtual_sources
+                .iter()
+                .filter_map(|(&owner, sources)| sources.contains(&pool).then_some(owner));
+            for owner in std::iter::once(pool).chain(aliases) {
+                index.changed.extend(
+                    index
+                        .pool_dependent
+                        .iter()
+                        .filter_map(|(&key, &storage_pool)| (storage_pool == owner).then_some(key)),
+                );
+            }
         }
     }
 
@@ -5208,12 +5221,25 @@ impl Nvn {
                     && let Some(storage) = object.builder.get("Storage")
                 {
                     let pool = storage.x[0];
-                    let virtual_pool = self
-                        .objects
-                        .get(&pool)
-                        .and_then(|object| object.builder.get("Storage"))
-                        .is_some_and(|storage| storage.x[0] == 0);
-                    index.pool_dependent.insert(key, (pool, virtual_pool));
+                    let virtual_pool = self.objects.get(&pool).filter(|object| {
+                        object
+                            .builder
+                            .get("Storage")
+                            .is_some_and(|storage| storage.x[0] == 0)
+                    });
+                    if let Some(owner) = virtual_pool {
+                        index.virtual_sources.entry(pool).or_insert_with(|| {
+                            owner
+                                .state
+                                .iter()
+                                .filter_map(|(name, mapping)| {
+                                    name.starts_with(super::VIRTUAL_MAPPING)
+                                        .then_some(mapping.x[0])
+                                })
+                                .collect()
+                        });
+                    }
+                    index.pool_dependent.insert(key, pool);
                 }
                 let Some(base) = self.texture_storage(key) else {
                     return;
@@ -5231,6 +5257,7 @@ impl Nvn {
             index.mips.values_mut().for_each(Vec::clear);
             index.by_target.clear();
             index.pool_dependent.clear();
+            index.virtual_sources.clear();
             index.changed.clear();
             for &key in renderer.target_keys_in_order() {
                 add_target(&mut index, key);
@@ -20260,6 +20287,96 @@ mod pool_tests {
         nvn.object_changed(2, "MemoryPool");
         assert_eq!(nvn.draw_color_attachment(1, 5, 0).unwrap(), (5, 0));
         assert_eq!(nvn.draw_color_attachment(1, 3, 0).unwrap(), (4, 0));
+    }
+
+    #[test]
+    fn target_index_follows_virtual_sources_through_recreation_and_remapping() {
+        use echora_guest::cpu::Cpu;
+        use echora_guest::memory::{Memory, READ, STATE_NORMAL, WRITE};
+        let Ok(Some(backend)) = Backend::create(None) else {
+            return;
+        };
+        let mut nvn = Nvn {
+            gpu: Some(backend),
+            gpu_checked: true,
+            ..Default::default()
+        };
+        let args = |x| Args {
+            x,
+            ..Default::default()
+        };
+        let pool = |base| BTreeMap::from([("Storage".into(), args([base, 0x1000, 0, 0]))]);
+        let (old, new, owner, image) = (1, 2, 3, 4);
+        nvn.initialize(old, "MemoryPool", pool(0x20000)).unwrap();
+        nvn.initialize(new, "MemoryPool", pool(0x30000)).unwrap();
+        nvn.initialize(owner, "MemoryPool", pool(0)).unwrap();
+        nvn.objects
+            .get_mut(&owner)
+            .unwrap()
+            .state
+            .insert("GpuAddress".into(), args([0x100000, 0, 0, 0]));
+        nvn.initialize(
+            image,
+            "Texture",
+            BTreeMap::from([
+                ("Storage".into(), args([owner, 0, 0, 0])),
+                ("Width".into(), args([16, 0, 0, 0])),
+                ("Height".into(), args([16, 0, 0, 0])),
+                ("Format".into(), args([37, 0, 0, 0])),
+            ]),
+        )
+        .unwrap();
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        memory
+            .map(0x10000, 0x1000, READ | WRITE, STATE_NORMAL, "mapping")
+            .unwrap();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let map = |nvn: &mut Nvn, guest: &mut Guest<'_>, source| {
+            for (i, word) in [source, 0, 0, 0x1000u64].into_iter().enumerate() {
+                guest
+                    .memory
+                    .write(0x10000 + 8 * i as u64, &word.to_le_bytes())
+                    .unwrap();
+            }
+            guest.cpu.regs[..3].copy_from_slice(&[owner, 1, 0x10000]);
+            assert!(nvn.call("nvnMemoryPoolMapVirtual", guest).unwrap());
+        };
+        map(&mut nvn, &mut guest, old);
+        nvn.ensure_render_target(image).unwrap();
+        nvn.refresh_target_index();
+        assert_eq!(
+            nvn.gpu.as_ref().unwrap().target_index.storage[&0x20000],
+            [image]
+        );
+        nvn.invalidate_target_pool(new);
+        assert!(nvn.target_index_current());
+
+        guest.cpu.regs[0] = old;
+        assert!(nvn.call("nvnMemoryPoolFinalize", &mut guest).unwrap());
+        assert!(!nvn.target_index_current());
+        nvn.refresh_target_index();
+        assert!(nvn.gpu.as_ref().unwrap().target_index.storage.is_empty());
+        nvn.initialize(old, "MemoryPool", pool(0x40000)).unwrap();
+        nvn.pool_epoch += 1; // As in nvnMemoryPoolInitialize after publishing the pool.
+        assert!(!nvn.target_index_current());
+        nvn.refresh_target_index();
+        assert_eq!(
+            nvn.gpu.as_ref().unwrap().target_index.storage[&0x40000],
+            [image]
+        );
+
+        map(&mut nvn, &mut guest, new);
+        nvn.ensure_render_target(image).unwrap();
+        nvn.refresh_target_index();
+        nvn.invalidate_target_pool(old);
+        assert!(nvn.target_index_current());
+        nvn.invalidate_target_pool(new);
+        assert!(!nvn.target_index_current());
     }
 
     #[test]
