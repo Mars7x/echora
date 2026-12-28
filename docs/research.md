@@ -1885,6 +1885,38 @@ All four runs used cached binaries throughout the measured windows
 and recorded zero skipped GPU operations, stale submissions or sync
 timeouts. Both checkpoints retained their checksums.
 
+### Grouping consecutive bindings during replay
+
+We intersected thread 6's `replay-observer` intervals with replay
+and guest execution in three earlier diagnostic timelines. We used
+the union of guest spans for threads 1 and 62–72 so simultaneous work
+only counts once. The percentages refer to time inside those observer
+intervals. Columns overlap and the traces include instrumentation costs.
+
+| Route and presents | Observer ms | Replay active | Thread 85 in guest code | No guest code on 1 or 62–72 |
+| --- | ---: | ---: | ---: | ---: |
+| Forest 3,850–3,920 | 1,962.6 | 98.3% | 85.0% | 85.9% |
+| Forest 3,900–3,930, separate run | 294.9 | 86.3% | 83.9% | 73.8% |
+| Room 4,600–4,630 | 235.2 | 79.3% | 85.1% | 77.1% |
+
+The [approach trace](#ladder-approach-trace) shows little overlap
+between these waits and the main thread's guest code. Threads can
+still be busy in host calls. We tested reducing queue lookups during
+replay by advancing a local cursor across adjacent texture, uniform
+and storage bindings. Each command still consumed its usual budget.
+
+| Route | FPS | p95 ms | Replay s | Pool wait s |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 21.965 | 64.376 | 23.407 | 7.669 |
+| Room | 23.297 | 49.932 | 33.276 | 8.687 |
+
+Both runs fell within the [earlier FPS ranges](#checking-global-shader-accesses).
+The forest reached 14.947 FPS on approach and 23.544 FPS thereafter.
+All 2,400 intervals exceeded 16.67 ms. Neither run skipped GPU work,
+submitted stale lists or timed out on sync. We removed the extra queue
+path and kept the regression test for resuming mixed bindings across
+two-command budgets.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

@@ -54,7 +54,9 @@ sped up setup in isolation. The forest held at 21.88 FPS and the room
 fell to 22.61 FPS, so we reverted the experiment.
 In [ten room runs](docs/research.md#why-the-starting-room-instruction-count-varies),
 longer waits to release GPU memory pools tracked slower frame rates.
-The profiler now excludes startup call stacks from the measured window.
+On the [ladder approach](docs/research.md#grouping-consecutive-bindings-during-replay),
+the replay thread was active during 98% of thread 6’s waits for replay.
+Grouping consecutive bindings left both routes within their earlier FPS ranges.
 [Sharing uniform uploads](docs/research.md#sharing-uniform-uploads-within-one-draw)
 saved about 600,000 copies per run without improving frame rates, so
 we kept the previous upload path.

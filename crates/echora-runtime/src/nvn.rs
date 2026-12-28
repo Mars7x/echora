@@ -14599,6 +14599,61 @@ mod tests {
     }
 
     #[test]
+    fn replay_resumes_mixed_bindings_and_scissor_in_order_across_budgets() {
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut nvn = Nvn::default();
+        let commands = [
+            "nvnCommandBufferBindTexture",
+            "BindUniformBuffer",
+            "BindTexture",
+            "nvnCommandBufferSetScissor",
+            "BindStorageBuffer",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| Command {
+            name,
+            x: [0, 1, 2, 30 + i as u64, 4, 0, 0, 0],
+            v: [0; 8],
+            captured: Vec::new(),
+            states: Default::default(),
+        })
+        .collect();
+        nvn.pending.insert(
+            1,
+            [QueueItem::List {
+                commands: std::sync::Arc::new(commands),
+                next: 0,
+                descriptor_epoch: 7,
+                submission: 3,
+            }]
+            .into(),
+        );
+        for (handle, scissor, paused) in [
+            (30, None, true),
+            (32, Some([1, 2, 33, 4]), true),
+            (32, Some([1, 2, 33, 4]), false),
+        ] {
+            nvn.replay_budget = Some(ReplayBudget::new(2, false));
+            nvn.pump_queues(&mut guest).unwrap();
+            assert_eq!(nvn.render.bound_textures.get(1, 2), Some(&[handle, 4, 0]));
+            assert_eq!(nvn.render.scissor, scissor);
+            assert_eq!(nvn.replay_paused(), paused);
+            assert_eq!(nvn.render.descriptor_epoch, Some(7));
+            assert!(nvn.render.bound_uniforms.get(1, 2).is_some());
+            assert_eq!(nvn.render.bound_storage.get(1, 2).is_none(), paused);
+        }
+        assert_eq!(nvn.stage_binds[&1], 2);
+        assert!(nvn.pending.is_empty());
+    }
+
+    #[test]
     fn replay_budget_counts_commands_across_empty_and_finished_lists() {
         let mut cpu = Cpu::default();
         let mut memory = Memory::new(1 << 39);
