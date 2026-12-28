@@ -855,6 +855,29 @@ a repeatable frame rate improvement. Even eliminating the entire
 texture check time in the first run would save at most about 1 ms
 per frame if all of that work delayed the next present.
 
+### Guest and replay overlap
+
+A separate run on the starting room route captured 30 presents with
+`ECHORA_TIMELINE_FROM=4600` and `ECHORA_TIMELINE_PRESENTS=30`. The
+recording covered 1.461 seconds. These spans measure wall time and
+include tracing overhead. The trace was written at present 4,630, so
+we excluded this run from speed comparisons.
+
+| Span | Mean ms per frame |
+| --- | ---: |
+| Thread 85 running guest code and inline host calls | 28.99 |
+| GPU replay thread running command batches | 23.47 |
+| Time inside both spans | 16.18 |
+| Time inside either span, counting overlap once | 36.28 |
+| Replay thread waiting for inputs outside batches | 3.85 |
+
+To reproduce the overlap calculation, merge the intervals marked
+`guest` on thread 85 and `replay` on thread 18446744073709551615.
+Subtract the merged duration from the sum of the two individual
+durations, then divide by 30. Guest thread IDs can change between
+runs. These are CPU-side intervals. The GPU can execute concurrently.
+Both threads individually exceed the 16.67 ms target here.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
