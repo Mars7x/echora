@@ -267,6 +267,12 @@ both replay and lock durations before rounding each total to whole
 microseconds. Earlier builds dropped fractional microseconds on every
 piece and lock attempt. The resulting undercount depends on chunk size.
 
+Texture checks include sampling and comparisons with cached data.
+The reported cost per check divides total check time by the number
+of checks. The current runtime rounds the total to whole microseconds.
+Reports before the [buffer reuse experiment](research.md#reusing-the-texture-sampling-buffer)
+rounded down each individual check.
+
 Each preset also reports the thread with the most elapsed time in guest
 execution, using the scheduler's `thread_time_us` and
 `thread_window_instructions`. This includes time descheduled during guest

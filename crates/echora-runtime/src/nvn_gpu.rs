@@ -624,6 +624,8 @@ pub struct Backend {
     pub(super) replay_time: std::time::Duration,
     pub(super) replay_lock_wait: std::time::Duration,
     pub(super) replay_pieces: u64,
+    texture_checks: u64,
+    texture_check_time: std::time::Duration,
     /// Draws described in ECHORA_GPU_LOG so far (the first few are).
     traced: u32,
     /// Draws probed (ECHORA_GPU_PROBE).
@@ -1081,6 +1083,8 @@ impl Backend {
             replay_time: Default::default(),
             replay_lock_wait: Default::default(),
             replay_pieces: 0,
+            texture_checks: 0,
+            texture_check_time: Default::default(),
             traced: 0,
             probed: 0,
             watched_pixels: PixelWatchHistory::default(),
@@ -1496,6 +1500,11 @@ impl Backend {
         *self.stats.entry(StatName(name)).or_default() += amount;
     }
 
+    fn note_texture_check(&mut self, elapsed: std::time::Duration) {
+        self.texture_checks += 1;
+        self.texture_check_time += elapsed;
+    }
+
     /// A counter's value (its name may be held at several addresses).
     pub(super) fn stat_value(&self, name: &str) -> u64 {
         self.stats
@@ -1508,6 +1517,13 @@ impl Backend {
     /// The notes with the stat counters added in.
     pub(super) fn notes_with_stats(&self) -> BTreeMap<String, u64> {
         let mut notes = self.notes.clone();
+        if self.texture_checks != 0 {
+            notes.insert("stat: texture checks".into(), self.texture_checks);
+            notes.insert(
+                "stat: texture check microseconds".into(),
+                self.texture_check_time.as_micros() as u64,
+            );
+        }
         if self.replay_pieces != 0 {
             notes.insert("stat: replay thread pieces".into(), self.replay_pieces);
             notes.insert(
@@ -2340,6 +2356,8 @@ impl Nvn {
             backend.replay_time = Default::default();
             backend.replay_lock_wait = Default::default();
             backend.replay_pieces = 0;
+            backend.texture_checks = 0;
+            backend.texture_check_time = Default::default();
             backend.renderer.restart_timing();
             backend.projection_counts.set([0; 4]);
             backend.shared_guest_index.get_mut().walks.set([0; 2]);
@@ -5960,7 +5978,7 @@ impl Nvn {
             .flatten();
         let sample = kept_sample
             .unwrap_or_else(|| backing.sample(core, format, [width, height, depth_or_layers]));
-        let check_micros = check_started.elapsed().as_micros() as u64;
+        let check_time = check_started.elapsed();
         // ECHORA_GPU_VERIFY_UPLOADS=1 (debugging): a cached upload whose
         // sample still matches is also checked against its whole storage.
         let stale = super::debug_var_os("ECHORA_GPU_VERIFY_UPLOADS").is_some() && {
@@ -5991,8 +6009,7 @@ impl Nvn {
                 } else {
                     backend.texture_checked.remove(&texture);
                 }
-                backend.stat("stat: texture checks", 1);
-                backend.stat("stat: texture check microseconds", check_micros);
+                backend.note_texture_check(check_time);
                 if shadowed {
                     backend.stat("stat: texture checks against a shadow", 1);
                 }
@@ -6511,8 +6528,7 @@ impl Nvn {
             );
             *backend.notes.entry(note).or_default() += 1;
         }
-        backend.stat("stat: texture checks", 1);
-        backend.stat("stat: texture check microseconds", check_micros);
+        backend.note_texture_check(check_time);
         if beyond_limit {
             backend.stat("stat: uploads beyond the host's image limit", 1);
         }
@@ -14672,8 +14688,6 @@ fn read_storage_into(core: &Guest, base: u64, mut bytes: &mut [u8]) {
     }
 }
 
-/// A texture storage's sample: its shape, and 256 evenly spaced 64-byte
-/// chunks of its `storage_size` bytes at `base` (see `guest_texture`).
 /// A render condition's counter words as compared on the GPU where it was
 /// set (`Nvn::gpu_word_condition`): its mode and counter address, the
 /// outcome word conditional rendering reads, and when it was compared
@@ -14689,7 +14703,11 @@ pub(super) struct WordOutcome {
 
 const SAMPLE_COUNT: usize = 256;
 const SAMPLE_BYTES: usize = 64;
+const SAMPLE_DATA: usize = SAMPLE_COUNT * SAMPLE_BYTES;
+type TextureSample = [u8; SAMPLE_DATA + SAMPLE_COUNT / 8];
 
+/// Hash the shape and either all the bytes of a small texture or 256
+/// evenly spaced chunks and their readability mask.
 pub(super) fn texture_sample(
     core: &Guest,
     base: u64,
@@ -14697,42 +14715,33 @@ pub(super) fn texture_sample(
     format: u32,
     dimensions: [u32; 3],
 ) -> u64 {
-    let sample = texture_sample_seed(format, dimensions);
-    // At this size the evenly spaced samples cover the entire texture.
-    // Read it once, without hashing overlapping chunks or touching bytes
-    // beyond the texture when it occupies less than one sample.
-    // Keep the small scratch buffer for single-page textures so a
-    // tiny upload doesn't pay to clear the entire 16 KiB sample.
-    const PAGE: usize = echora_shader_abi::PAGE_SIZE as usize;
-    const FULL_SAMPLE: usize = SAMPLE_COUNT * SAMPLE_BYTES;
-    if storage_size <= FULL_SAMPLE as u64 {
-        let size = storage_size as usize;
-        let read = |bytes: &mut [u8]| {
-            let bytes = &mut bytes[..size];
-            core.memory.read(base, bytes).ok()?;
-            Some((sample ^ hash_bytes(bytes)).wrapping_mul(0x9e37_79b9_7f4a_7c15))
-        };
-        let result = if size <= PAGE {
-            read(&mut [0; PAGE])
-        } else {
-            read(&mut [0; FULL_SAMPLE])
-        };
-        if let Some(value) = result {
-            return value;
-        }
+    // Each successful memory read fills its entire slice. Failed reads
+    // fall back to sampling, which clears every unreadable chunk.
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<TextureSample> =
+            const { std::cell::RefCell::new([0; size_of::<TextureSample>()]) };
     }
-    match &core.memory {
-        super::GuestMemory::Checked(memory) => {
-            sample_chunks(sample, base, storage_size, |address, bytes| {
-                memory.read(address, bytes).is_ok()
-            })
+    let seed = texture_sample_seed(format, dimensions);
+    SCRATCH.with_borrow_mut(|data| {
+        if storage_size <= SAMPLE_DATA as u64 {
+            let bytes = &mut data[..storage_size as usize];
+            if core.memory.read(base, bytes).is_ok() {
+                return (seed ^ hash_bytes(bytes)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
         }
-        super::GuestMemory::View(view) => {
-            sample_chunks(sample, base, storage_size, |address, bytes| {
-                view.read(address, bytes).is_ok()
-            })
+        match &core.memory {
+            super::GuestMemory::Checked(memory) => {
+                sample_into(data, seed, base, storage_size, |address, bytes| {
+                    memory.read(address, bytes).is_ok()
+                })
+            }
+            super::GuestMemory::View(view) => {
+                sample_into(data, seed, base, storage_size, |address, bytes| {
+                    view.read(address, bytes).is_ok()
+                })
+            }
         }
-    }
+    })
 }
 
 fn texture_sample_seed(format: u32, [width, height, depth_or_layers]: [u32; 3]) -> u64 {
@@ -14742,7 +14751,25 @@ fn texture_sample_seed(format: u32, [width, height, depth_or_layers]: [u32; 3]) 
         ^ u64::from(depth_or_layers) << 40
 }
 
+/// Segmented textures can fill just part of a chunk. Keep their
+/// untouched bytes zero, including the tail of a short final piece.
 fn sample_chunks(
+    sample: u64,
+    base: u64,
+    storage_size: u64,
+    read_chunk: impl Fn(u64, &mut [u8; SAMPLE_BYTES]) -> bool,
+) -> u64 {
+    sample_into(
+        &mut [0; size_of::<TextureSample>()],
+        sample,
+        base,
+        storage_size,
+        read_chunk,
+    )
+}
+
+fn sample_into(
+    data: &mut TextureSample,
     sample: u64,
     base: u64,
     storage_size: u64,
@@ -14750,8 +14777,7 @@ fn sample_chunks(
 ) -> u64 {
     // Gather the same chunks before hashing so their cache misses
     // overlap. A bitmap distinguishes unreadable chunks from zeroes.
-    let mut data = [0u8; SAMPLE_COUNT * SAMPLE_BYTES + SAMPLE_COUNT / 8];
-    let (chunks, read_mask) = data.split_at_mut(SAMPLE_COUNT * SAMPLE_BYTES);
+    let (chunks, read_mask) = data.split_at_mut(SAMPLE_DATA);
     read_mask.fill(u8::MAX);
     let span = storage_size.saturating_sub(SAMPLE_BYTES as u64);
     for (index, chunk) in chunks
@@ -14766,7 +14792,7 @@ fn sample_chunks(
             chunk.fill(0);
         }
     }
-    (sample ^ hash_bytes(&data)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    (sample ^ hash_bytes(data)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -20792,7 +20818,7 @@ mod pool_tests {
     }
 
     #[test]
-    fn replay_times_round_only_after_summing_the_measured_pieces() {
+    fn replay_and_texture_times_round_only_after_summing_the_measured_work() {
         let Ok(Some(backend)) = Backend::create(None) else {
             return;
         };
@@ -20801,17 +20827,29 @@ mod pool_tests {
             ..Nvn::default()
         };
         for _ in 0..3 {
+            nvn.gpu
+                .as_mut()
+                .unwrap()
+                .note_texture_check(std::time::Duration::from_nanos(800));
             nvn.note_replay_thread_wait(std::time::Duration::from_nanos(700));
             nvn.note_replay_thread(std::time::Duration::from_nanos(1_400));
         }
         let notes = nvn.gpu.as_ref().unwrap().notes_with_stats();
+        assert_eq!(notes["stat: texture checks"], 3);
+        assert_eq!(notes["stat: texture check microseconds"], 2);
         assert_eq!(notes["stat: replay thread pieces"], 3);
         assert_eq!(notes["stat: replay thread us"], 4);
         assert_eq!(notes["stat: replay thread us waiting for the lock"], 2);
         nvn.reset_gpu_stats();
+        nvn.gpu
+            .as_mut()
+            .unwrap()
+            .note_texture_check(std::time::Duration::from_nanos(900));
         nvn.note_replay_thread_wait(std::time::Duration::from_nanos(950));
         nvn.note_replay_thread(std::time::Duration::from_nanos(900));
         let notes = nvn.gpu.as_ref().unwrap().notes_with_stats();
+        assert_eq!(notes["stat: texture checks"], 1);
+        assert_eq!(notes["stat: texture check microseconds"], 0);
         assert_eq!(notes["stat: replay thread pieces"], 1);
         assert_eq!(notes["stat: replay thread us"], 0);
         assert_eq!(notes["stat: replay thread us waiting for the lock"], 0);
@@ -21066,6 +21104,37 @@ mod pool_tests {
         );
         core.memory.write(base + 8192, &[1]).unwrap();
         assert_ne!(partial(&core), missing);
+    }
+
+    #[test]
+    fn texture_scratch_discards_stale_chunks_and_resets_the_read_mask() {
+        use echora_guest::memory::{Memory, READ, STATE_NORMAL, WRITE};
+        let base = 0x10000;
+        let mut cpu = echora_guest::cpu::Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        memory
+            .map(base, 0x8000, READ | WRITE, STATE_NORMAL, "texture")
+            .unwrap();
+        memory.write(base, &[0xa5; 0x4000]).unwrap();
+        let core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let dims = [64, 64, 1];
+        let seed = super::texture_sample_seed(37, dims);
+        let sample = |at, size| super::texture_sample(&core, at, size, 37, dims);
+        let full = sample(base, 0x8000);
+        for _ in 0..2 {
+            // The small texture fills all the data bytes with 0xa5.
+            sample(base, 0x4000);
+            let partial = sample(base + 0x6000, 0x4000);
+            assert_eq!(
+                partial,
+                super::sample_chunks(seed, 0, 0x4000, |off, _| off < 0x2000)
+            );
+            assert_eq!(sample(base, 0x8000), full);
+        }
     }
 
     #[test]

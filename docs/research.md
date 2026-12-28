@@ -1353,6 +1353,74 @@ The starting checkpoint retained its checksum. The runner with the new
 emitter had SHA-256
 `8703862fdfab1bbd2bb0bd1ffdbe7c199146a3f0df118cfbfaf4470facd5106c`.
 
+### Reusing the texture sampling buffer
+
+On `ce9d3fe`, a host profile of presents 3,900–4,600 recorded 22.40
+FPS with 885,008 draws. Only eight shader stages were translated in
+that window. Texture sampling accounted for 4.43% of 6,095 samples on
+the replay thread. The two busiest translated functions on thread 85
+still accounted for 19.53% of its samples.
+
+For linear textures, each sampling thread now reuses 16,416 bytes of
+scratch space. A successful read replaces every byte it hashes.
+Larger textures still use all 256 sample positions. The runtime resets
+the readability mask and clears failed chunks, including partial reads.
+Segmented storage keeps its zero-filled buffer because a successful
+read there can fill only part of a chunk.
+
+A local optimized harness compared hashes on unaligned inputs across
+eight sizes and two address patterns. Timings below are nanoseconds
+per call over 12,000 calls in each pass. The fixed address stays hot.
+The rotating addresses advance by 256 KiB within a 64 MiB window.
+
+| Bytes | Address | Original | Reuse | Reuse | Original |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 256 | Fixed | 72 | 24 | 25 | 70 |
+| 4,096 | Fixed | 171 | 104 | 103 | 170 |
+| 16,384 | Fixed | 563 | 367 | 365 | 562 |
+| 16,385 | Fixed | 759 | 485 | 481 | 741 |
+| 65,536 | Rotating | 1,022 | 811 | 806 | 974 |
+| 262,144 | Rotating | 1,058 | 818 | 817 | 1,003 |
+| 1,048,576 | Rotating | 1,073 | 877 | 877 | 1,049 |
+| 8,388,608 | Rotating | 1,013 | 815 | 811 | 976 |
+
+The full forest preset includes the approach. The first three rows
+are the hash table runs above. The timer includes other texture checks
+and rounds each check down to whole microseconds.
+
+| Buffer | FPS | Checks | Check time s | Deferred uniform reads |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 21.488 | 447,996 | 1.163 | 1,096 |
+| Original | 20.796 | 449,561 | 1.144 | 1,212 |
+| Original | 21.906 | 444,934 | 1.174 | 746 |
+| Reuse | 20.995 | 451,823 | 1.150 | 935 |
+| Reuse | 21.900 | 449,925 | 1.128 | 758 |
+
+Dropping less than one microsecond from each of 450,000 checks
+can lose up to 0.45 seconds. We repeated the experiment with both
+versions summing durations before rounding. The per-check averages
+below include storage comparisons and the cost of the memory reads.
+
+| Buffer | FPS | Checks | Check time s | µs/check | Deferred uniform reads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 19.661 | 445,782 | 1.343 | 3.013 | 1,336 |
+| Original | 21.425 | 459,610 | 1.415 | 3.078 | 737 |
+| Reuse | 21.599 | 457,076 | 1.358 | 2.971 | 724 |
+| Reuse | 22.204 | 456,352 | 1.351 | 2.961 | 769 |
+
+Mean time per check fell about 2.6%. The two reuse runs averaged
+21.90 FPS, but other costs varied by more than the sampling savings.
+The first control spent 2.935 seconds reusing submission slots and
+ran 45.56 billion instructions on guest thread 85. The last run spent
+0.240 seconds on slot reuse and ran 35.84 billion instructions there.
+The overall FPS difference cannot be attributed to buffer reuse alone.
+
+All four runs passed replay checks and exceeded the frame budget on
+every interval. The forest checkpoint still matched its checksum.
+
+- Original with revised timer SHA-256 `947e2d983c464bbfe4768f8e5d709b66deadb67ad7d086df1c20ddb70051e2cb`
+- Reuse with revised timer SHA-256 `56c8cb459b1bc8cd9f846280c8bf0735fe94f266b5c8772bfa5edf72708d9cfb`
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

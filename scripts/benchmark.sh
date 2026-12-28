@@ -118,6 +118,10 @@ draws = notes.get("stat: draws")
 draw_time = notes.get("stat: draw microseconds")
 if draws and draw_time is not None:
     print(f"Draw calls {draws:,} at {draw_time / draws:.3f} µs/draw")
+checks = notes.get("stat: texture checks")
+check_time = notes.get("stat: texture check microseconds")
+if checks and check_time is not None:
+    print(f"Texture checks {checks:,} at {check_time / checks:.3f} µs/check")
 pieces = notes.get("stat: replay thread pieces")
 if pieces is not None:
     print(f"Replay pieces {pieces:,}")
@@ -126,7 +130,7 @@ for label, micros in [
     ("GPU replay", notes.get("stat: replay thread us")),
     ("Replay lock wait", notes.get("stat: replay thread us waiting for the lock")),
     ("Memory pool wait", notes.get("stat: replay finished us for nvnMemoryPoolFinalize")),
-    ("Texture checks", notes.get("stat: texture check microseconds")),
+    ("Texture checks", check_time),
     ("Worker lock waits combined", lock.get("wait_us")),
 ]:
     if micros is not None:

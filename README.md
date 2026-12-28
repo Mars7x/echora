@@ -37,8 +37,11 @@ A [recent starting room run](docs/research.md#looking-up-packed-gpu-buffers)
 reached 23.11 FPS. The [shader translator](docs/research.md#shader-translation-on-the-ladder-approach)
 took 36% less time on 7,679 stages with identical SPIR-V output. Across
 three runs per build, the ladder approach rose from 15.03 to 15.70 FPS.
-The full forest route fell from 21.92 to 21.40 FPS. The cause of the
-slowdown is still open.
+The full forest route fell from 21.92 to 21.40 FPS in that comparison.
+Two later runs [reusing the texture sampling buffer](docs/research.md#reusing-the-texture-sampling-buffer)
+averaged 21.90 FPS. Texture checks took 2.6% less time per call.
+The amount of guest code executed and time waiting for GPU submissions
+varied enough to make the overall FPS gain uncertain.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`
