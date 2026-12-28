@@ -80,22 +80,16 @@ pub(crate) const RESCALING_BYTES: u32 = 32;
 
 /// The rescaling push constants: bit `i` of the texture words set when
 /// texture binding `i` samples a scaled target.
-pub(crate) fn rescaling_constants(scaled_textures: &[bool], down_factor: f32) -> [u8; 32] {
-    let mut words = [0u32; 8];
-    for (bit, _) in scaled_textures
-        .iter()
-        .enumerate()
-        .filter(|(_, scaled)| **scaled)
-    {
-        if bit < 128 {
-            words[bit / 32] |= 1 << (bit % 32);
-        }
-    }
-    words[6] = down_factor.to_bits();
+pub(crate) fn rescaling_constants(
+    scaled_textures: impl Iterator<Item = bool>,
+    down_factor: f32,
+) -> [u8; 32] {
     let mut bytes = [0u8; 32];
-    for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
-        chunk.copy_from_slice(&word.to_le_bytes());
+    // The next 16 bytes are reserved for images, the factor and padding.
+    for (bit, scaled) in scaled_textures.take(128).enumerate() {
+        bytes[bit / 8] |= u8::from(scaled) << (bit % 8);
     }
+    bytes[24..28].copy_from_slice(&down_factor.to_le_bytes());
     bytes
 }
 
@@ -1791,16 +1785,12 @@ impl Renderer {
             blend_constants: fixed.blend_constants.map(f32::to_bits),
         };
         let rescaling = (!program.push_stages.is_empty()).then(|| {
-            let scaled: Vec<bool> = program
-                .texture_bits
-                .iter()
-                .map(|key| {
-                    draw.textures
-                        .get(key)
-                        .is_some_and(|(source, _)| self.samples_scaled(source))
-                })
-                .collect();
-            rescaling_constants(&scaled, 1.0 / factor)
+            let scaled = program.texture_bits.iter().map(|key| {
+                draw.textures
+                    .get(key)
+                    .is_some_and(|(source, _)| self.samples_scaled(source))
+            });
+            rescaling_constants(scaled, 1.0 / factor)
         });
         // The ABI block: the vertex fetch table (uploaded now, before
         // rendering is recorded), the resolution scale and the page table.
@@ -2267,6 +2257,27 @@ pub(crate) mod tests {
             push_fields: 0,
             texture_pool_bindings: 0,
         })
+    }
+
+    #[test]
+    fn rescaling_preserves_texture_word_boundaries_and_skips_excess_bindings() {
+        let mut bits = (0..130).map(|i| matches!(i, 0 | 31 | 32 | 63 | 64 | 127 | 128));
+        let bytes = super::rescaling_constants(&mut bits, 0.5);
+        assert_eq!(bits.next(), Some(true));
+        let mut expected = [0u8; 32];
+        for i in [0, 4, 8] {
+            expected[i] = 1;
+        }
+        for i in [3, 7, 15] {
+            expected[i] = 0x80;
+        }
+        expected[24..28].copy_from_slice(&0.5f32.to_le_bytes());
+        assert_eq!(bytes, expected);
+        expected[..16].fill(0);
+        assert_eq!(
+            super::rescaling_constants(std::iter::empty(), 0.5),
+            expected
+        );
     }
 
     #[test]

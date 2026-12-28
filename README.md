@@ -61,6 +61,11 @@ Grouping consecutive bindings left both routes within their earlier FPS ranges.
 saved about 600,000 copies per run without improving frame rates, so
 we kept the previous upload path.
 
+The [latest scaling flag change](docs/research.md#packing-texture-scaling-flags-directly)
+removed a temporary allocation. Single runs reached 22.16 FPS in the
+forest and 23.32 FPS in the room, within the earlier range. Replay alone
+averaged 29.2 ms and 20.6 ms per frame respectively.
+
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`
 to reach the next autosave and `--forest` to benchmark the ladder outside

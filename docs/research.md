@@ -1917,6 +1917,35 @@ submitted stale lists or timed out on sync. We removed the extra queue
 path and kept the regression test for resuming mixed bindings across
 two-command budgets.
 
+### Packing texture scaling flags directly
+
+Graphics and compute shaders read up to 128 texture scaling flags
+from the first 16 bytes of a 32-byte push constant block. We now
+write the bits directly as we visit each binding. This removes the
+temporary vector and stops texture lookups at the end of the mask.
+The regression test checks the word boundaries, the 128th flag,
+the untouched image bits, the scale factor at byte 24 and the first
+unused binding.
+
+| Saved route | FPS | p95 ms | Draws | Replay s | Pool wait s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 22.158 | 63.546 | 1,104,264 | 23.356 | 7.364 |
+| Room | 23.316 | 49.390 | 1,373,647 | 32.929 | 8.543 |
+
+These are single runs after removing the grouped binding experiment.
+Both are within the earlier range. The first 100 forest intervals
+averaged 15.783 FPS and the remaining 700 averaged 23.515 FPS.
+Both windows used cached shader binaries throughout. All 2,400
+intervals exceeded 16.67 ms. There were zero skipped GPU operations,
+stale submissions or sync timeouts. Both save checksums matched.
+
+The replay thread alone spent about 29.2 ms per forest interval and
+20.6 ms per room interval in replay pieces, including time waiting
+inside those pieces. At 60 FPS the entire 800-frame forest window
+would take 13.33 seconds and the 1,600-frame room window 26.67 seconds.
+Guest work overlaps replay, so adding pool waits to replay time would
+count some time twice.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

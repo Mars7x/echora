@@ -383,17 +383,13 @@ impl Renderer {
                     | vk::AccessFlags::MEMORY_WRITE,
             );
         let rescaling = (!program.push_stages.is_empty()).then(|| {
-            let scaled: Vec<bool> = program
-                .texture_bits
-                .iter()
-                .map(|(_, binding)| {
-                    dispatch
-                        .textures
-                        .get(binding)
-                        .is_some_and(|(source, _)| self.samples_scaled(source))
-                })
-                .collect();
-            crate::draw::rescaling_constants(&scaled, 1.0)
+            let scaled = program.texture_bits.iter().map(|(_, binding)| {
+                dispatch
+                    .textures
+                    .get(binding)
+                    .is_some_and(|(source, _)| self.samples_scaled(source))
+            });
+            crate::draw::rescaling_constants(scaled, 1.0)
         });
         self.time_item(true);
         if pool.is_some() {
