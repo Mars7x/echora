@@ -765,9 +765,9 @@ pub struct Nvn {
     /// invalidation rules and never enter this cache.
     #[serde(skip)]
     texture_properties: std::cell::RefCell<FastMap<u64, TextureProperties>>,
-    /// Texture sizes depend only on each initialized texture's builder.
+    /// The storage query and upload use the same immutable builder layout.
     #[serde(skip)]
-    size_memo: std::cell::RefCell<FastMap<u64, Option<u64>>>,
+    layout_memo: std::cell::RefCell<FastMap<u64, Option<gpu::StorageLayout>>>,
     /// Texture addresses also depend on the current memory pools and mappings.
     #[serde(skip)]
     storage_memo: std::cell::RefCell<FastMap<u64, Option<u64>>>,
@@ -8600,7 +8600,7 @@ impl Nvn {
                 self.target_shapes.1.remove(&address);
                 self.storage_memo.get_mut().remove(&address);
                 self.texture_properties.get_mut().remove(&address);
-                self.size_memo.get_mut().remove(&address);
+                self.layout_memo.get_mut().remove(&address);
                 self.invalidate_target_texture(address);
             }
             _ => {}

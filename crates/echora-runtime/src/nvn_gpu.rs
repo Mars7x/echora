@@ -359,6 +359,41 @@ fn has_large_texels(source: &TextureSource) -> bool {
     matches!(source, TextureSource::Upload { texels, .. } if texels.len() >= 1 << 16)
 }
 
+/// The layout depends on creation parameters and the packaged-layout
+/// debug switch. Pool mappings and texel data must still be checked live.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StorageLayout {
+    bytes: u64,
+    stride: u64,
+    layers: crate::nvn_format::Layers,
+    generation: u64,
+}
+
+impl StorageLayout {
+    fn from_builder(
+        builder: &BTreeMap<String, super::Args>,
+        info: crate::nvn_format::FormatInfo,
+        [width, height, depth]: [u32; 3],
+        layers: u32,
+        levels: u32,
+    ) -> Option<Self> {
+        let stride = texture_row_pitch(builder, info, width);
+        let layers =
+            super::texture_layout_layers(builder, info, [width, height, depth], layers, levels);
+        let bytes = if stride != 0 {
+            stride.checked_mul(u64::from(height.div_ceil(info.block_height)))?
+        } else {
+            crate::nvn_format::block_linear_size(info, width, height, depth, layers, levels).0
+        };
+        Some(Self {
+            bytes,
+            stride,
+            layers,
+            generation: super::debug_generation(),
+        })
+    }
+}
+
 fn texture_row_pitch(
     props: &BTreeMap<String, super::Args>,
     info: crate::nvn_format::FormatInfo,
@@ -4378,47 +4413,39 @@ impl Nvn {
 
     /// Bytes of a texture object's storage (all levels and layers).
     pub(super) fn texture_storage_size(&self, texture: u64) -> Option<u64> {
-        let mut memo = self.size_memo.borrow_mut();
-        if let Some(&size) = memo.get(&texture) {
-            return size;
-        }
-        let size = self.texture_storage_size_uncached(texture);
-        memo.insert(texture, size);
-        size
+        self.texture_storage_layout(texture)
+            .map(|layout| layout.bytes)
     }
 
-    fn texture_storage_size_uncached(&self, texture: u64) -> Option<u64> {
-        let object = self.objects.get(&texture).filter(|o| o.kind == "Texture")?;
-        let get = |key: &str| object.builder.get(key).map(|value| value.x[0] as u32);
-        let info = crate::nvn_format::info(get("Format")?)?;
-        let width = get("Width").unwrap_or(1);
-        let target = get("Target").unwrap_or(1);
-        let (height, depth) = texture_height_and_depth(
-            target,
-            get("Height").unwrap_or(1),
-            get("Depth").unwrap_or(1),
-        );
-        let stride = texture_row_pitch(&object.builder, info, width);
-        if stride != 0 {
-            return stride.checked_mul(u64::from(height.div_ceil(info.block_height)));
+    fn texture_storage_layout(&self, texture: u64) -> Option<StorageLayout> {
+        let mut memo = self.layout_memo.borrow_mut();
+        if let Some(&layout) = memo.get(&texture)
+            && layout.is_none_or(|l| l.generation == super::debug_generation())
+        {
+            return layout;
         }
-        let (depth, layers) = if target == 2 { (depth, 1) } else { (1, depth) };
-        Some(
-            crate::nvn_format::block_linear_size(
-                info,
-                width,
-                height,
-                depth,
-                super::texture_layout_layers(
-                    &object.builder,
-                    info,
-                    [width, height, depth],
-                    layers,
-                    get("Levels").unwrap_or(1),
-                ),
-                get("Levels").unwrap_or(1),
-            )
-            .0,
+        let layout = self.texture_storage_layout_uncached(texture);
+        memo.insert(texture, layout);
+        layout
+    }
+
+    fn texture_storage_layout_uncached(&self, texture: u64) -> Option<StorageLayout> {
+        let object = self.objects.get(&texture).filter(|o| o.kind == "Texture")?;
+        let props = self.texture_properties(texture).ok()?;
+        let info = crate::nvn_format::info(props.format? as u32)?;
+        let (height, depth) =
+            texture_height_and_depth(props.target, props.height.unwrap_or(1), props.depth);
+        let (depth, layers) = if props.target == 2 {
+            (depth, 1)
+        } else {
+            (1, depth)
+        };
+        StorageLayout::from_builder(
+            &object.builder,
+            info,
+            [props.width.unwrap_or(1), height, depth],
+            layers,
+            props.levels,
         )
     }
 
@@ -5817,7 +5844,6 @@ impl Nvn {
         // CPU_CACHED 4; the builder default 0x21 gives the CPU no access.
         let pool_flags = pool.builder.get("Flags").map_or(0x21, |value| value.x[0]);
         let uncached = pool_flags & 2 != 0 && pool_flags & 4 == 0;
-        let stride = texture_row_pitch(&object.builder, info, width);
         let block = info.bytes_per_block as usize;
         // Untiling and hashing whole textures on every draw costs more than
         // the draw: a sample of 256 evenly spaced 64-byte chunks of the raw
@@ -5846,18 +5872,27 @@ impl Nvn {
         };
         let (depth, layers) = (shape.depth(), shape.layers());
         let levels_set = properties.levels;
-        let layout = super::texture_layout_layers(
-            &object.builder,
-            info,
-            [width, height, depth],
-            layers,
-            levels_set,
-        );
-        let storage_size = if stride != 0 {
-            stride * u64::from(height.div_ceil(info.block_height))
-        } else {
-            crate::nvn_format::block_linear_size(info, width, height, depth, layout, levels_set).0
-        };
+        // A cube upload rounds the layer count to whole cubes. Other
+        // non-array uploads can ignore an extra depth field. Preserve
+        // the builder's original size for storage queries in those cases.
+        let StorageLayout {
+            bytes: storage_size,
+            layers: layout,
+            stride,
+            ..
+        } = self
+            .texture_storage_layout(texture)
+            .filter(|layout| layout.layers.count == layers)
+            .or_else(|| {
+                StorageLayout::from_builder(
+                    &object.builder,
+                    info,
+                    [width, height, depth],
+                    layers,
+                    levels_set,
+                )
+            })
+            .ok_or("texture storage size overflows")?;
         let backing = self.texture_backing_of(object, storage_size)?;
         let base = backing.pieces().first().map_or(0, |(_, range)| range.start);
         let check_started = std::time::Instant::now();
@@ -18798,6 +18833,52 @@ mod pool_tests {
     use crate::nvn::{Args, Command, Guest, GuestMemory};
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    #[test]
+    fn storage_layout_tracks_array_layers_and_reused_handles() {
+        let mut nvn = Nvn::default();
+        let texture = 0x2000;
+        let value = |n| Args {
+            x: [n, 0, 0, 0],
+            ..Default::default()
+        };
+        let builder = |target, stride| {
+            BTreeMap::from([
+                ("Target".into(), value(target)),
+                ("Width".into(), value(16)),
+                ("Height".into(), value(3)),
+                ("Depth".into(), value(5)),
+                ("Levels".into(), value(2)),
+                ("Stride".into(), value(stride)),
+                ("Format".into(), value(37)),
+            ])
+        };
+        assert!(nvn.texture_storage_size(texture).is_none());
+        for (target, layers, depth, height) in [(3, 3, 1, 1), (4, 5, 1, 3), (2, 1, 5, 3)] {
+            nvn.initialize(texture, "Texture", builder(target, 0))
+                .unwrap();
+            let expected = crate::nvn_format::block_linear_size(
+                crate::nvn_format::info(37).unwrap(),
+                16,
+                height,
+                depth,
+                layers,
+                2,
+            )
+            .0;
+            assert_eq!(nvn.texture_storage_size(texture), Some(expected));
+            let layout = nvn.texture_storage_layout(texture).unwrap();
+            assert_eq!(layout.layers.count, layers);
+            assert_eq!(layout.stride, 0);
+            nvn.forget_object(texture);
+        }
+        nvn.initialize(texture, "Texture", builder(1, 128)).unwrap();
+        assert_eq!(nvn.texture_storage_size(texture), Some(384));
+        nvn.forget_object(texture);
+        nvn.initialize(texture, "Texture", builder(1, u64::MAX))
+            .unwrap();
+        assert!(nvn.texture_storage_size(texture).is_none());
+    }
 
     #[test]
     fn default_null_texture_requires_a_bound_pool_and_unregistered_zero_slot() {

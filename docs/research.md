@@ -1104,6 +1104,47 @@ and 531,920 misses. The runtime checked texture contents 460,785 times.
 These totals include diagnostic overhead and do not isolate the cause
 of the slowest frame.
 
+### Reusing texture layouts during replay
+
+A separate ladder run with `ECHORA_HOST_PROFILE` recorded 56,379
+samples in the timed window. Guest thread 85 accounted for 15,161.
+Two translated functions together accounted for 21.1% of that thread's
+samples. On the replay thread, texture sampling alone accounted for
+4.05% of 7,679 samples. The [draw timings](#ladder-approach-trace)
+also showed substantial time in texture binding.
+
+A storage query used to cache the byte count alone. Checking an upload
+then repeated the row pitch, block shape and mip size calculations.
+Echora now keeps the row pitch and layer layout alongside the size.
+Reusing a texture address clears the cached layout. The upload computes
+a separate layout if its layer count differs, for example when rounding
+a cube to complete faces. Pool mappings, flushes and uncached writes
+still require live checks.
+
+A local optimized Rust harness cycled through 1,024 builders in steps
+of 31. It used 256 × 256 RGBA8 textures, every fourth with a 1,024-byte
+pitch. Across 15 passes of 100,000 calls, the median cost of calculating
+the layout was 94–95 ns for one level and 119 ns for eight. Reading a
+warm entry and checking the generation and layer count took about 3 ns
+in both cases. This measures the isolated lookup with warm data. It
+excludes texture sampling, cold entries and the rest of the draw.
+
+| Ladder run in order | FPS | p95 ms | Draws | µs per draw | Deferred uniform reads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cached layout | 21.270 | 67.488 | 1,101,202 | 12.439 | 811 |
+| Previous | 20.129 | 66.289 | 1,103,283 | 13.266 | 1,206 |
+| Cached layout | 21.612 | 67.566 | 1,103,369 | 12.356 | 692 |
+
+Divide `stat: draw microseconds` by `stat: draws` for each run. The
+first run captured present 3,500 before timing. All three used the same
+translated libraries and checkpoint and passed the replay checks.
+The intervening control had unusually many deferred reads. The two
+earlier runs of that same control averaged 21.45 FPS and measured
+12.831 and 12.515 µs per draw. The cached runs averaged 21.44 FPS.
+This establishes a cheaper layout lookup with no demonstrated overall
+FPS gain. The cached runner SHA-256 was
+`8236d625cdf7ebd2ba4598cd9275e024519cc5a23d7435937727d44aa54b0933`.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
