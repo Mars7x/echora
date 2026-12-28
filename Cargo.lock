@@ -1290,6 +1290,7 @@ dependencies = [
  "echora-shader-abi",
  "libc",
  "naga 30.0.1",
+ "smallvec",
  "tempfile",
  "zstd",
 ]

@@ -215,3 +215,19 @@ mode takes several minutes, so pass a mode to measure only that one.
 CI checks formatting, runs Clippy with warnings denied and runs the
 workspace tests on Linux x86-64. Game runs and hardware validation use
 separate local tests.
+
+## Rendering with gaps between attachments
+
+The renderer keeps up to eight color bindings, image views and Vulkan
+attachment descriptions inline. The sparse pass test checks that a gap
+at location 1 leaves location 2 intact, that the common render area
+matches the smaller image, and that rejecting an invalid mip leaves the
+previous pass usable. Run it with a Vulkan device.
+
+```sh
+cargo test -p echora-gpu --lib sparse_render_pass
+```
+
+An invalid mip report now includes the target dimensions, format, layer
+and level count. The saved-room run identified 21 skipped draws requesting
+level 8 from a 260 × 260 R8G8_UNORM attachment with eight levels.

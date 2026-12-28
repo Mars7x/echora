@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use crate::fast_map::{FastMap, FastSet};
 
 use ash::vk;
+use smallvec::SmallVec;
 
 use crate::compute::StorageImage;
 use crate::draw::ImageShape;
@@ -950,15 +951,19 @@ struct ColorAttachment {
     format: Option<vk::Format>,
 }
 
+// NVN has eight color slots. Keep their usual lists inline, including
+// empty slots, without imposing a new limit on other renderer callers.
+type ColorSlots<T> = SmallVec<[T; 8]>;
+
 struct OpenPass {
     /// Bindings of the last draw that used this pass. A target can be
     /// replaced under the same key while the pass is open.
     target_changes: u64,
-    colors: Vec<Option<ColorAttachment>>,
+    colors: ColorSlots<Option<ColorAttachment>>,
     depth: Option<(u64, u32, u32)>,
     /// The requested area only matters when there are no attachments.
     requested_area: Option<[i32; 4]>,
-    views: Vec<vk::ImageView>,
+    views: ColorSlots<vk::ImageView>,
     depth_view: Option<vk::ImageView>,
     area: [i32; 4],
 }
@@ -7141,8 +7146,8 @@ impl Renderer {
         let target = self.targets.get(&key).ok_or("no such target")?;
         if level >= target.levels {
             return Err(format!(
-                "mip level {level} of a {}-level attachment",
-                target.levels
+                "mip level {level} out of bounds (levels={}, extent={}x{}, format={:?}, layer={layer})",
+                target.levels, target.width, target.height, target.format
             ));
         }
         // A volume's attachment is one slice of the level (a 3D view is no
@@ -8410,7 +8415,7 @@ impl Renderer {
         }) {
             return Ok(());
         }
-        let mut views = Vec::with_capacity(colors.len());
+        let mut views = ColorSlots::with_capacity(colors.len());
         for binding in color_bindings.clone() {
             let Some(ColorAttachment {
                 target,
@@ -8462,23 +8467,23 @@ impl Renderer {
             return Ok(());
         }
         self.end_pass();
-        let present: Vec<u64> = colors
+        // Include the optional depth image in the same dependency check.
+        let mut attachments = SmallVec::<[vk::Image; 16]>::new();
+        for key in colors
             .iter()
             .copied()
             .filter(|key| *key != 0)
             .chain(depth.map(|(key, _, _)| key))
-            .collect();
-        for key in &present {
-            self.transition(*key, vk::ImageLayout::GENERAL)?;
+        {
+            self.transition(key, vk::ImageLayout::GENERAL)?;
+            attachments.push(self.targets[&key].image);
         }
         // Separate rendering passes need a memory dependency before
         // loading attachments that an earlier pass wrote.
-        let attachments: Vec<vk::Image> =
-            present.iter().map(|key| self.targets[key].image).collect();
         self.order_after_rendering(&attachments)?;
         self.written.extend(attachments.iter().copied());
         let commands = self.commands()?;
-        let attachments: Vec<_> = views
+        let attachments: ColorSlots<_> = views
             .iter()
             .map(|view| {
                 vk::RenderingAttachmentInfo::default()
@@ -12898,6 +12903,35 @@ mod tests {
                 [0, 0, 0, 255].repeat(512 * 512)
             );
         }
+    }
+
+    #[test]
+    fn sparse_render_pass_keeps_locations_and_rejects_missing_mips() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        let format = vk::Format::R8G8B8A8_UNORM;
+        renderer.target(1, 8, 4, format).unwrap();
+        renderer.target(2, 4, 4, format).unwrap();
+        let colors = [1, 0, 2];
+        let area = [0, 0, 4, 4];
+        renderer
+            .begin_rendering(&colors, &[], &[], &[], None, area)
+            .unwrap();
+        let pass = renderer.slot.open_pass.as_ref().unwrap();
+        assert!(!pass.views.spilled() && !pass.colors.spilled());
+        assert_eq!(pass.views[1], vk::ImageView::null());
+        assert_eq!(pass.views[2], renderer.targets[&2].view);
+        assert_eq!(pass.area, area);
+        let error = renderer
+            .begin_rendering(&colors, &[1], &[], &[], None, area)
+            .unwrap_err();
+        assert!(error.contains("mip level 1 out of bounds (levels=1, extent=8x4"));
+        renderer
+            .begin_rendering(&colors, &[], &[], &[], None, area)
+            .unwrap();
+        assert_eq!(renderer.counted("stat: render passes begun"), 1);
+        renderer.flush().unwrap();
     }
 
     #[test]

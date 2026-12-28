@@ -12,6 +12,7 @@ publish.workspace = true
 zstd.workspace = true
 tempfile.workspace = true
 ash = "0.38"
+smallvec = "1"
 echora-av1.workspace = true
 echora-shader.workspace = true
 echora-shader-abi.workspace = true

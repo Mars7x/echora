@@ -35,6 +35,7 @@ these separately; preserve their notices when redistributing builds.
 | `serde` | 1.0.229 | MIT OR Apache-2.0 |
 | `serde_json` | 1.0.154 | MIT OR Apache-2.0 |
 | `sha2` | 0.10.9 | MIT OR Apache-2.0 |
+| `smallvec` (Vulkan attachment lists) | 1.16.7 | MIT OR Apache-2.0 |
 | [`skaera`](https://github.com/Mars7x/skaera/blob/320217b8c00312e7fbe4ce351db9c66229cecc5b/docs/licensing.md) (Linux launcher) | 2026.12.27, `320217b8` | MIT OR Apache-2.0, GPUI-derived code Apache-2.0 |
 | `thiserror` | 2.0.21 | MIT OR Apache-2.0 |
 | `tiny-skia` | 0.11.4 | BSD-3-Clause |
