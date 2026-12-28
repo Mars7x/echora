@@ -2105,6 +2105,35 @@ was no measurable speedup. All 2,400 intervals exceeded 16.67 ms.
 Neither route recorded skipped GPU work, stale submissions, sync
 timeouts or unavailable pool views. Both save checksums matched.
 
+### Page mappings before submission
+
+A Radeon test recorded a page table read, then filled an unmapped slot
+before submission. The old path modified the same buffer, so an earlier
+draw could see the new allocation. The renderer now gives later commands
+a new table in this case. The test checks that the original slot stays
+zero and that an unchanged mapping still reuses the table.
+
+| Route | FPS | p95 ms | Tables copied for recorded reads | Replay s | Pool wait s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Room | 23.283 | 49.295 | 3 | 33.523 | 8.846 |
+| Forest | 21.889 | 65.951 | 115 | 23.610 | 7.779 |
+
+The forest averaged 14.983 FPS for the first 100 intervals and 23.432
+for the remaining 700. Present 3,893 took 99.171 ms. The earlier failed
+runs recorded zero and four in-place extensions respectively during
+their measured windows. The test confirms the mapping change but does
+not establish the cause of either fault. Both routes completed without
+skipped GPU operations, stale submissions, sync timeouts or missing
+texture views. Both save checksums matched.
+
+With `ECHORA_HANG_MARKERS` set to a file path on supported hardware,
+the first command failure now records marker context and the last
+completed submission even if the error arrives before a fence timeout.
+A test simulates a submission error followed by a teardown error and
+checks that the first report survives. Markers indicate GPU progress
+and cannot identify the faulting instruction. They were off for both
+timed runs.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

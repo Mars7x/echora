@@ -1867,7 +1867,7 @@ impl Renderer {
     /// A replacement buffer when mappings change (the old one lives until
     /// the work that may read it has completed). Programs get this value
     /// in their push constants. The flag reports new mappings added to
-    /// the existing table, which already-recorded programs can observe.
+    /// an idle table without replacing its buffer.
     pub fn set_page_table(
         &mut self,
         first_page: u32,
@@ -1958,7 +1958,13 @@ impl Renderer {
                 added.push((start + index * CHUNK, new));
             }
         }
-        if !replace && !added.is_empty() && table.submitted_read > self.completed_serial {
+        // Recorded work already contains the table's device address. A
+        // later pool must not become visible to those commands before
+        // submission, even when the previous entry was unmapped.
+        if !replace && !added.is_empty() && table.recorded_read {
+            replace = true;
+            self.stat("stat: page tables replaced with recorded readers", 1);
+        } else if !replace && !added.is_empty() && table.submitted_read > self.completed_serial {
             self.poll_completed()?;
             if self.page_table.as_ref().unwrap().submitted_read > self.completed_serial {
                 // Submitted shaders keep the table entries they can still read.
@@ -4540,7 +4546,17 @@ impl Renderer {
     fn note_command_failure(&mut self, error: &str) {
         // Later draws cannot safely reuse a slot after a command-buffer,
         // submission or fence error. Keep the first error for the caller.
-        self.fatal.get_or_insert_with(|| error.to_owned());
+        if self.fatal.is_none() {
+            // Device loss can reach submission or polling before a fence
+            // wait times out. Keep the first observation across teardown.
+            if let Some(hang) = &self.hang {
+                hang.report(&format!(
+                    "GPU command failed ({error}), last completed submission {}",
+                    self.completed_serial
+                ));
+            }
+            self.fatal = Some(error.to_owned());
+        }
     }
 
     fn retire_current(&mut self, fence_signaled: bool) -> Result<(), String> {
@@ -4574,7 +4590,10 @@ impl Renderer {
                     Ok(()) => break,
                     Err(vk::Result::TIMEOUT) if limit != u64::MAX => {
                         if let Some(hang) = &self.hang {
-                            hang.report(self.slot.serial);
+                            hang.report(&format!(
+                                "GPU stalled over 2 s in submission {}",
+                                self.slot.serial
+                            ));
                         }
                         if let Some(mesh_count) = &self.mesh_count {
                             mesh_count.report_pending("GPU stalled over 2 s");
@@ -10089,6 +10108,9 @@ impl Drop for Renderer {
             // may still own these resources after a submission failed.
             let _ = unsafe { self.gpu.device.device_wait_idle() };
         }
+        if let Some(hang) = self.hang.take() {
+            hang.buffer.destroy(&self.gpu.device);
+        }
         if let Some(occlusion) = self.occlusion.take() {
             occlusion.destroy(&self.gpu.device);
         }
@@ -11333,6 +11355,37 @@ mod tests {
             renderer.slot.retired_buffers,
             [(first_buffer, first_memory)]
         );
+    }
+
+    #[test]
+    fn recorded_page_table_read_keeps_unmapped_pages_until_submission() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        if !renderer.gpu.buffer_device_address {
+            return;
+        }
+        renderer.resident_buffer(7, 8192).unwrap();
+        let address = renderer.resident_address(7).unwrap();
+        let (original, _) = renderer.set_page_table(9, &[address, 0]).unwrap();
+        renderer.commands().unwrap();
+        renderer.record_page_table_read(original.address);
+        // No mapping changed, so a reader alone must not force a copy.
+        assert_eq!(
+            renderer.set_page_table(9, &[address, 0]).unwrap(),
+            (original, false)
+        );
+        let (replacement, extended) = renderer
+            .patch_page_table(9, 2, &[(1, &[address + 4096])])
+            .unwrap();
+        assert_ne!(replacement.address, original.address);
+        assert!(!extended);
+        assert_eq!(renderer.page_table_entries(), [address, address + 4096]);
+        assert_eq!(
+            renderer.slot.retired_page_tables[0].buffer.read_bytes(16),
+            [address.to_le_bytes(), [0; 8]].concat()
+        );
+        renderer.flush().unwrap();
     }
 
     #[test]
@@ -14202,14 +14255,11 @@ struct HangMarkers {
 impl HangMarkers {
     /// Write where the GPU stopped: the work after the last marker passed
     /// (the one it is in) and its neighbours.
-    fn report(&self, serial: u64) {
+    fn report(&self, reason: &str) {
         let passed = u32::from_le_bytes(self.buffer.read_bytes(4).try_into().unwrap_or([0; 4]));
-        let mut text = format!(
-            "GPU stalled over 2 s in submission {serial}: last marker passed {passed} of {}\n",
-            self.next
-        );
+        let mut text = format!("{reason}: last marker passed {passed} of {}\n", self.next);
         for (number, label) in &self.labels {
-            if number + 5 >= passed && *number <= passed + 20 {
+            if *number >= passed.saturating_sub(5) && *number <= passed.saturating_add(20) {
                 let mark = if *number == passed { "-> " } else { "   " };
                 text.push_str(&format!("{mark}{number} {label}\n"));
             }
@@ -14224,6 +14274,32 @@ impl HangMarkers {
 mod submission_timeline_tests {
     use super::{Gpu, Renderer, vk};
     use std::time::Duration;
+
+    #[test]
+    fn first_submission_failure_preserves_marker_context() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let mut renderer = Renderer::new(gpu).unwrap();
+        let buffer = renderer
+            .host_buffer(4, vk::BufferUsageFlags::TRANSFER_DST)
+            .unwrap();
+        buffer.write(0, &7u32.to_le_bytes());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("marker.log");
+        renderer.hang = Some(super::HangMarkers {
+            buffer,
+            next: 8,
+            labels: [(7, "draw".into()), (8, "dispatch".into())].into(),
+            path: path.clone().into_os_string(),
+        });
+        renderer.note_command_failure("vkQueueSubmit failed");
+        renderer.note_command_failure("later error");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("vkQueueSubmit failed"));
+        assert!(text.contains("last marker passed 7 of 8"));
+        assert!(text.contains("-> 7 draw"));
+        assert!(text.contains("8 dispatch"));
+        assert!(!text.contains("later error"));
+    }
 
     #[test]
     fn fence_poll_reports_device_loss() {
