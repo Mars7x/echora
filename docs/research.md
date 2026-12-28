@@ -789,6 +789,32 @@ establish a gain. The experimental options remain off by default.
 - Ordinary runner SHA-256 `d175589e9bb20dda0486a6b3e8c126ed5b9293b9eb76a80b28f00d1832971224`
 - Structured runner SHA-256 `fc325c61ef85a37b8a4929d850f559616f9290b1363eb876d02a8b0fa97e2a24`
 
+### Worker scheduling in the starting room
+
+We varied `ECHORA_PARALLEL_SLICE` on the restored runner above. The value
+limits guest instructions between scheduler checks. A pending timer can
+still force a check after 100,000 instructions, and service calls can
+return to the scheduler earlier.
+
+| Slice limit | FPS | p95 ms | Host boundaries | Worker lock waits s | Pool cleanup waits s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 200,000 | 20.841 | 55.860 | 1,577,558 | 18.68 | 15.26 |
+| 50,000 (default) | 21.167 | 55.886 | 2,409,552 | 20.36 | 12.22 |
+
+Both runs passed the room checks. All 1,600 intervals in each exceeded
+16.67 ms. The larger slice reduced host boundaries by 35% without a
+clear improvement in frame pacing. The default stays at 50,000.
+
+The host scheduler added little delay in these runs. We sampled
+[Linux scheduler counters](https://docs.kernel.org/scheduler/sched-stats.html)
+twice a second from each thread's `schedstat` file. Between the first
+sample tagged with present 4,000 and the last tagged with 5,500, each
+guest worker spent 25–41 ms runnable but waiting for a CPU. GPU replay
+spent 9.3 ms waiting with the larger slice and 6.9 ms with the default.
+These windows are approximate because the progress log advances by
+100 presents at a time. The counters exclude time asleep on locks.
+We did not sample the earlier 18.610 FPS run, so its cause remains open.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
