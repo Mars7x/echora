@@ -878,6 +878,73 @@ durations, then divide by 30. Guest thread IDs can change between
 runs. These are CPU-side intervals. The GPU can execute concurrently.
 Both threads individually exceed the 16.67 ms target here.
 
+### Allocating command lists
+
+A diagnostic build grouped finished lists by their first command,
+length and capacity over all 5,600 presents of the room route. The
+1,511,859 nonempty lists held 41,435,132 commands. The previous list
+on the same buffer was a poor predictor in a separate trace because
+most buffers had no history.
+
+| First command | Lists | Observed lengths | Initial slots |
+| --- | ---: | --- | ---: |
+| DrawElementsInstanced | 754,064 | Always one | 1 |
+| SetScissor | 247,302 | At least five | 8 |
+| CallCommands | 364,984 | 325,412 exceeded four | 8 |
+
+Other commands keep the allocator's default growth. The hints apply
+only at the first push. An empty list still allocates no command slots
+and a longer list can grow as needed. Calls that copy an array of
+handles also reserve space for the validated count before reading it.
+
+We replayed the histogram using Rust vectors of Echora's 176-byte
+`Command` type. The original capacities matched every recorded group.
+Counting expansions after the first allocation, the hints reduced
+growths from 1,534,402 to 961,688 (37%). The combined unused capacity
+at publication fell by 2,103,904 slots (353 MiB summed over all lists).
+This measures neither peak memory nor bytes physically copied, since
+allocations can grow in place. It excludes the separate handle arrays.
+
+| Room run in order | FPS | p95 ms | p99 ms |
+| --- | ---: | ---: | ---: |
+| Hints | 20.956 | 55.424 | 63.571 |
+| Original | 21.243 | 54.852 | 61.313 |
+| Original | 21.129 | 55.009 | 63.732 |
+| Hints | 21.048 | 54.704 | 61.703 |
+
+Both comparisons favored the original for average FPS. All four runs
+passed the room checks and missed the budget for every interval. We
+left the hints out. The original runner was `35c0225b`, the test runner
+`8a814f82`, with identical translated libraries.
+
+### Counting lists within the measured window
+
+Earlier parallel reports could include worker calls before the start
+of the profile. A present cleared the renderer's call table, while
+workers accumulated CPU hook and command list calls in a separate
+table that was merged later. The histogram above observed publication
+directly over the entire run. It does not use the affected counts.
+
+Echora now counts fast-path command list publications under the same
+lock that publishes the handle. Reset clears that counter. Calls made
+through the renderer are counted separately and added once at report
+time. Workers merge CPU hook counts before a present can reset them.
+This also removes the per-worker publication tally and the string
+lookup at machine lock boundaries. Present timestamps are unchanged.
+
+We checked two runs of the same input sequence with
+`ECHORA_PROFILE_FROM=4000` and different stop presents on runner
+`bc73ad79`. Both passed the GPU and synchronization checks.
+
+| Stop present | Present calls | EndRecording calls | Streaming decoder calls |
+| ---: | ---: | ---: | ---: |
+| 4,010 | 10 | 6,062 | 30 |
+| 5,600 | 1,600 | 998,559 | 4,803 |
+
+The longer run averaged 21.130 FPS with a 55.944 ms 95th percentile.
+All 1,600 intervals missed the 60 Hz budget. The ten-frame window
+checks accounting only.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

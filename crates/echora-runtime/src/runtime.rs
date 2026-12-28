@@ -2936,7 +2936,6 @@ impl Machine {
                         nvn_call_path: None,
                         lock_free_calls: 0,
                         recorded_calls: 0,
-                        published_lists: 0,
                         nvn_thunks: Vec::new(),
                         nvn_lock_micros: [0; 2],
                         quiet_yields_until: None,
@@ -5335,8 +5334,6 @@ struct Worker {
     lock_free_calls: u64,
     /// Of those, calls recorded without the NVN state's lock.
     recorded_calls: u64,
-    /// Successful EndRecording calls to add to the profile at this boundary.
-    published_lists: u64,
     /// Previously published thunks and their recorder routes.
     nvn_thunks: Vec<(&'static str, Option<crate::nvn::RecordedCall<'static>>)>,
     /// Their microseconds waiting for the NVN state's lock and holding it.
@@ -5671,16 +5668,6 @@ impl Worker {
                 machine.lock_free_nvn_calls += std::mem::take(&mut self.lock_free_calls);
                 machine.lock_free_yields += std::mem::take(&mut self.lock_free_yields);
                 machine.recorded_nvn_calls += std::mem::take(&mut self.recorded_calls);
-                if self.published_lists != 0 {
-                    let calls = &mut machine.nvn.calls;
-                    let total = match calls.get_mut("nvnCommandBufferEndRecording") {
-                        Some(total) => total,
-                        None => calls
-                            .entry("nvnCommandBufferEndRecording".into())
-                            .or_default(),
-                    };
-                    *total += std::mem::take(&mut self.published_lists);
-                }
                 let [nvn_waited, nvn_held] = std::mem::take(&mut self.nvn_lock_micros);
                 machine.nvn_lock_stats[0] += nvn_waited;
                 if nvn_waited != 0 {
@@ -5782,6 +5769,13 @@ impl Worker {
                         .and_then(|()| machine.finish_host_call())
                 } else if renderer_call {
                     let mut nvn = shared.lock_nvn();
+                    // A present can reset the call profile. Bring the CPU
+                    // hooks into that same window before swapping the tables.
+                    if matches!(&result, Err(Trap::MissingBlock { pc })
+                        if nvn.entry_is(*pc, "nvnQueuePresentTexture"))
+                    {
+                        merge_cpu_hook_counts(&mut machine.nvn, &mut nvn);
+                    }
                     std::mem::swap(&mut machine.nvn, &mut *nvn);
                     let outcome = machine.boundary(result);
                     std::mem::swap(&mut machine.nvn, &mut *nvn);
@@ -6049,7 +6043,6 @@ impl Worker {
                 self.core.cpu.pc = self.core.cpu.regs[30];
                 self.lock_free_calls += 1;
                 self.recorded_calls += 1;
-                self.published_lists += u64::from(publishing);
                 true
             }
             Ok(false) => false,
@@ -6517,7 +6510,6 @@ mod tests {
             nvn_call_path: None,
             lock_free_calls: 0,
             recorded_calls: 0,
-            published_lists: 0,
             nvn_thunks: Vec::new(),
             nvn_lock_micros: [0; 2],
             quiet_yields_until: None,

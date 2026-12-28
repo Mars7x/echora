@@ -354,6 +354,11 @@ impl Serialize for SharedCommandLists {
 
 #[derive(Debug, Default, Serialize)]
 struct CommandLists {
+    /// Successful EndRecording calls that bypassed the NVN call table.
+    /// Count under the publication lock so a profile reset splits them
+    /// at publication, even if a worker hasn't reached its next boundary.
+    #[serde(skip)]
+    recorder_publications: u64,
     /// Finished command lists by NVNcommandHandle, with the order of their
     /// last recording or submission.
     #[serde(skip)]
@@ -2118,7 +2123,7 @@ impl CommandBufferState<'_> {
         &self,
         this: u64,
         lists: &SharedCommandLists,
-        present: u64,
+        logged_present: Option<u64>,
     ) -> Result<(u64, std::sync::Arc<Vec<Command>>), String> {
         // Recording needs an initialized buffer (Finalize ends it).
         let buffer = self
@@ -2158,7 +2163,12 @@ impl CommandBufferState<'_> {
         } else {
             Some(control_chunk)
         };
-        Ok(lists.lock().publish(this, place, commands, present))
+        let mut lists = lists.lock();
+        // Only calls made through the NVN state supply a frame for logging.
+        if logged_present.is_none() {
+            lists.recorder_publications += 1;
+        }
+        Ok(lists.publish(this, place, commands, logged_present.unwrap_or(0)))
     }
 
     /// The command buffer at `address`, if initialized.
@@ -2640,7 +2650,7 @@ impl Recorder {
                 // only by list logging, which stays on the NVN path.
                 let (handle, _) = self
                     .command_buffer_state()
-                    .end_recording(this, &self.lists, 0)
+                    .end_recording(this, &self.lists, None)
                     .map_err(|message| Trap::InvalidState {
                         message: format!("{name}: {message}"),
                     })?;
@@ -3983,7 +3993,7 @@ impl Nvn {
             // EndRecording(cmd) -> NVNcommandHandle: a nonzero host handle.
             "nvnCommandBufferEndRecording" => {
                 let (handle, commands) = self.command_buffer_state().end_recording(
-                    this, &self.lists, self.presented_frames,
+                    this, &self.lists, Some(self.presented_frames),
                 ).map_err(invalid)?;
                 // Only in a sequenced present: lists are recorded by the
                 // dozen per frame.
@@ -8642,6 +8652,7 @@ impl Nvn {
     }
 
     pub(crate) fn reset_call_profile(&mut self) {
+        self.lists.lock().recorder_publications = 0;
         self.calls.clear();
         self.call_microseconds.clear();
     }
@@ -8651,13 +8662,19 @@ impl Nvn {
             + read_shared(&self.command_buffers).len()
             + read_shared(&self.registry).samplers.len();
         let lists = self.lists.lock();
+        let mut calls = self.calls.clone();
+        if lists.recorder_publications != 0 {
+            *calls
+                .entry("nvnCommandBufferEndRecording".into())
+                .or_default() += lists.recorder_publications;
+        }
         let mut report = serde_json::json!({
             "model": "host_nvn_entry_points",
             "objects": objects,
             "devices": self.objects.values().filter(|o| o.kind == "Device").collect::<Vec<_>>(),
             "hooked_exports": self.hooks.values().collect::<Vec<_>>(),
             "entry_points_looked_up": self.thunks.len(),
-            "calls": self.calls,
+            "calls": calls,
             "call_microseconds": self.call_microseconds,
             "replay_microseconds": self.replay_microseconds,
             "presented_frames": self.presented_frames,
@@ -13507,6 +13524,39 @@ mod tests {
         nvn.initialize(1, "TexturePool", BTreeMap::new()).unwrap();
         assert!(!nvn.descriptor_registered(1, u64::from(id)));
         assert!(!nvn.registration_unchanged(1, u64::from(id), 99, 0, true));
+    }
+
+    #[test]
+    fn recorder_counts_follow_profile_resets_without_waiting_for_worker_boundaries() {
+        let mut nvn = Nvn::default();
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let buffer = 0x2200;
+        nvn.initialize(buffer, "CommandBuffer", BTreeMap::new())
+            .unwrap();
+        let recorder = nvn.recorder();
+        let begin = "nvnCommandBufferBeginRecording";
+        let end = "nvnCommandBufferEndRecording";
+        made_free(&recorder, &mut guest, begin, &[buffer]).unwrap();
+        made_free(&recorder, &mut guest, end, &[buffer]).unwrap();
+        assert_eq!(nvn.report()["calls"][end], 1);
+        made_free(&recorder, &mut guest, begin, &[buffer]).unwrap();
+        nvn.reset_call_profile();
+        assert!(nvn.report()["calls"][end].is_null());
+        made_free(&recorder, &mut guest, end, &[buffer]).unwrap();
+        assert!(made_free(&recorder, &mut guest, end, &[buffer]).is_err());
+        // A call already counted by the renderer must not be counted twice.
+        nvn.calls.insert(end.into(), 1);
+        call(&mut nvn, &mut guest, begin, &[buffer]);
+        call(&mut nvn, &mut guest, end, &[buffer]);
+        for _ in 0..2 {
+            assert_eq!(nvn.report()["calls"][end], 2);
+        }
     }
 
     #[test]

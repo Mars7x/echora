@@ -33,7 +33,9 @@ for small images had little effect on overall frame times.
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. It reports frame
 times, GPU replay time and worker lock waits. It checks for skipped GPU
-work, stale submissions and sync timeouts.
+work, stale submissions and sync timeouts. See the
+[frame trace](docs/research.md#guest-and-replay-overlap) for how much
+time guest code and GPU replay spend running together.
 
 Water, fog and ground cover still differ from the console. Echora translates
 34,264 of 34,275 captured GPU programs. It skips and reports draws that
