@@ -815,6 +815,46 @@ These windows are approximate because the progress log advances by
 100 presents at a time. The counters exclude time asleep on locks.
 We did not sample the earlier 18.610 FPS run, so its cause remains open.
 
+### Sampling small textures
+
+The texture cache reads 256 chunks of 64 bytes when sampling large
+linear textures. Up to 16 KiB the chunks touch or overlap. A single
+read covers every byte in that range. The previous cutoff was 4 KiB.
+We kept a separate 4 KiB buffer for small reads because clearing a
+16 KiB buffer for a 256-byte texture doubled its cost. If a complete
+read fails, the chunk reader still records which chunks were readable.
+
+A local optimized harness called each version 50,000 times per size on
+the same flat guest mapping. The table gives nanoseconds per call in
+run order. It includes the copy and hash with the input already in cache.
+
+| Bytes | Original | Single read | Single read | Original |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 72 | 72 | 72 | 72 |
+| 4,096 | 174 | 171 | 172 | 172 |
+| 4,097 | 731 | 255 | 255 | 725 |
+| 8,192 | 725 | 352 | 350 | 726 |
+| 12,288 | 726 | 451 | 451 | 727 |
+| 16,384 | 729 | 554 | 553 | 730 |
+| 16,385 | 731 | 730 | 729 | 731 |
+| 65,536 | 779 | 776 | 775 | 781 |
+
+The room benchmark includes other texture checks such as comparisons
+with cached copies. The first row reuses the default slice run above.
+
+| Full read limit | Checks | Check time s | FPS | p95 ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 KiB | 668,446 | 1.670 | 21.167 | 55.886 |
+| 16 KiB | 629,992 | 1.615 | 20.586 | 55.756 |
+| 16 KiB | 629,100 | 1.629 | 21.161 | 55.628 |
+| 4 KiB | 637,474 | 1.644 | 21.099 | 55.789 |
+
+All four runs passed the room checks. Each missed the 60 Hz budget
+on all 1,600 intervals. The isolated savings did not translate into
+a repeatable frame rate improvement. Even eliminating the entire
+texture check time in the first run would save at most about 1 ms
+per frame if all of that work delayed the next present.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

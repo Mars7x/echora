@@ -14611,6 +14611,9 @@ pub(super) struct WordOutcome {
     made: u64,
 }
 
+const SAMPLE_COUNT: usize = 256;
+const SAMPLE_BYTES: usize = 64;
+
 pub(super) fn texture_sample(
     core: &Guest,
     base: u64,
@@ -14622,12 +14625,24 @@ pub(super) fn texture_sample(
     // At this size the evenly spaced samples cover the entire texture.
     // Read it once, without hashing overlapping chunks or touching bytes
     // beyond the texture when it occupies less than one sample.
-    const FULL_SAMPLE: usize = echora_shader_abi::PAGE_SIZE as usize;
+    // Keep the small scratch buffer for single-page textures so a
+    // tiny upload doesn't pay to clear the entire 16 KiB sample.
+    const PAGE: usize = echora_shader_abi::PAGE_SIZE as usize;
+    const FULL_SAMPLE: usize = SAMPLE_COUNT * SAMPLE_BYTES;
     if storage_size <= FULL_SAMPLE as u64 {
-        let mut bytes = [0; FULL_SAMPLE];
-        let bytes = &mut bytes[..storage_size as usize];
-        if core.memory.read(base, bytes).is_ok() {
-            return (sample ^ hash_bytes(bytes)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let size = storage_size as usize;
+        let read = |bytes: &mut [u8]| {
+            let bytes = &mut bytes[..size];
+            core.memory.read(base, bytes).ok()?;
+            Some((sample ^ hash_bytes(bytes)).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        };
+        let result = if size <= PAGE {
+            read(&mut [0; PAGE])
+        } else {
+            read(&mut [0; FULL_SAMPLE])
+        };
+        if let Some(value) = result {
+            return value;
         }
     }
     match &core.memory {
@@ -14655,23 +14670,21 @@ fn sample_chunks(
     sample: u64,
     base: u64,
     storage_size: u64,
-    read_chunk: impl Fn(u64, &mut [u8; 64]) -> bool,
+    read_chunk: impl Fn(u64, &mut [u8; SAMPLE_BYTES]) -> bool,
 ) -> u64 {
     // Gather the same chunks before hashing so their cache misses
     // overlap. A bitmap distinguishes unreadable chunks from zeroes.
-    const CHUNK_COUNT: usize = 256;
-    const CHUNK_BYTES: usize = 64;
-    let mut data = [0u8; CHUNK_COUNT * CHUNK_BYTES + CHUNK_COUNT / 8];
-    let (chunks, read_mask) = data.split_at_mut(CHUNK_COUNT * CHUNK_BYTES);
+    let mut data = [0u8; SAMPLE_COUNT * SAMPLE_BYTES + SAMPLE_COUNT / 8];
+    let (chunks, read_mask) = data.split_at_mut(SAMPLE_COUNT * SAMPLE_BYTES);
     read_mask.fill(u8::MAX);
-    let span = storage_size.saturating_sub(CHUNK_BYTES as u64);
+    let span = storage_size.saturating_sub(SAMPLE_BYTES as u64);
     for (index, chunk) in chunks
-        .as_chunks_mut::<CHUNK_BYTES>()
+        .as_chunks_mut::<SAMPLE_BYTES>()
         .0
         .iter_mut()
         .enumerate()
     {
-        let offset = span * index as u64 / (CHUNK_COUNT - 1) as u64;
+        let offset = span * index as u64 / (SAMPLE_COUNT - 1) as u64;
         if !read_chunk(base + offset, chunk) {
             read_mask[index / 8] &= !(1 << (index % 8));
             chunk.fill(0);
@@ -20820,6 +20833,50 @@ mod pool_tests {
         assert_eq!(data[..2], [1, 2]);
         assert!(data[2..0x1002].iter().all(|&byte| byte == 0));
         assert_eq!(data[0x1002..], [3, 4]);
+    }
+
+    #[test]
+    fn texture_samples_cover_four_pages_and_keep_gaps_distinct() {
+        use echora_guest::memory::{Memory, READ, STATE_NORMAL, WRITE};
+        let mut cpu = echora_guest::cpu::Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let base = 0x10000;
+        memory
+            .map(base, 0x4000, READ | WRITE, STATE_NORMAL, "texture")
+            .unwrap();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let seed = super::texture_sample_seed(37, [64, 64, 1]);
+        for size in [4097, 8192, 16383, 16384, 16385] {
+            let snapshot = |core: &Guest| super::texture_sample(core, base, size, 37, [64, 64, 1]);
+            let initial = snapshot(&core);
+            let expected = if size <= 16384 {
+                (seed ^ super::hash_bytes(&vec![0; size as usize]))
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            } else {
+                super::sample_chunks(seed, base, size, |address, _| address + 64 <= base + 16384)
+            };
+            assert_eq!(initial, expected);
+            let last = base + size - 1;
+            if size <= 16384 {
+                core.memory.write(last, &[1]).unwrap();
+                assert_ne!(snapshot(&core), initial);
+                core.memory.write(last, &[0]).unwrap();
+            }
+        }
+        // A failed full read must still sample readable chunks.
+        let partial =
+            |core: &Guest| super::texture_sample(core, base + 8192, 16384, 37, [64, 64, 1]);
+        let missing = partial(&core);
+        assert_eq!(
+            missing,
+            super::sample_chunks(seed, 0, 16384, |offset, _| offset < 8192)
+        );
+        core.memory.write(base + 8192, &[1]).unwrap();
+        assert_ne!(partial(&core), missing);
     }
 
     #[test]

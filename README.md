@@ -27,9 +27,8 @@ profile feedback.
 I'm working toward sustained 60 FPS in gameplay. That leaves 16.67 ms
 per frame. A [saved-game replay](docs/research.md#movement-in-the-starting-room)
 in the starting room averages about 21 FPS. Keeping all mip levels when
-scaling removed 21 skipped draws there. The latest
-[translation experiment](docs/research.md#structured-code-on-the-room-route)
-didn’t improve frame times consistently.
+scaling removed 21 skipped draws there. [Faster texture checks](docs/research.md#sampling-small-textures)
+for small images had little effect on overall frame times.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. It reports frame
