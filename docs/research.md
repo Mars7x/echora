@@ -1421,6 +1421,40 @@ every interval. The forest checkpoint still matched its checksum.
 - Original with revised timer SHA-256 `947e2d983c464bbfe4768f8e5d709b66deadb67ad7d086df1c20ddb70051e2cb`
 - Reuse with revised timer SHA-256 `56c8cb459b1bc8cd9f846280c8bf0735fe94f266b5c8772bfa5edf72708d9cfb`
 
+### Timing draws across submissions
+
+On the forest ladder route, draw preparation can submit a command buffer
+before the draw starts. The profiler used to lose shader labels when that
+submission cleared the debug log. It now keeps the next shader label until
+the timestamp starts. Restarting the file report also excludes earlier
+items from batches that finish after the restart.
+
+Two runs used `--forest`, `ECHORA_GPU_TIME=items` and a separate
+`ECHORA_GPU_TIME_REPORT` file each, covering presents 3,800–4,600.
+
+| Profiler | Named draws / runtime draws | Named dispatches / runtime dispatches | Missing labels | FPS with timing |
+| --- | ---: | ---: | ---: | ---: |
+| `fd4eba3` | 1,095,361 / 1,103,778 | 87,053 / 87,178 | 8,434 | 18.948 |
+| Revised | 1,097,548 / 1,097,548 | 87,054 / 87,054 | 0 | 20.022 |
+
+The old blank entries accounted for 400 ms. In the revised run, draws
+accounted for 11.57 ms per frame, dispatches 7.54 ms and memory barriers
+0.94 ms. The largest single dispatch program, `da6df3e54c716df2`, took
+0.92 ms per frame. These intervals include waits and profiling overhead.
+The workload changed between runs, so the difference in instrumented FPS
+does not measure a gameplay speedup.
+
+With GPU timing off, the revised runner averaged 21.424 FPS, with
+15.117 FPS over the first 100 intervals and 22.781 over the next 700.
+The 95th percentile was 64.964 ms. All 800 intervals exceeded 16.67 ms.
+Both revised runs had zero skipped GPU operations, stale submissions
+and sync timeouts. The forest checkpoint retained its checksum.
+
+Including the two preceding [texture buffer runs](#reusing-the-texture-sampling-buffer)
+at 21.599 and 22.204 FPS gives a mean of 21.742 FPS across two builds.
+The [early ladder runs](#kokiri-forest-ladder-after-the-autosave)
+averaged 20.686 FPS, a difference of 1.056 FPS (5.1%).
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

@@ -19,18 +19,23 @@ const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 const ITEMS: u32 = 1024;
 
 /// Per-item timing (ECHORA_GPU_TIME=items).
+#[derive(Default)]
 struct ItemTimes {
     pool: vk::QueryPool,
     /// Each slot's items in recording order: slot `i` owns queries from
     /// `i * 2 * ITEMS`, two per item.
-    names: [Vec<String>; crate::renderer::SLOTS],
+    labels: [Vec<(String, String)>; crate::renderer::SLOTS],
+    /// First item recorded after the last profile restart in each slot.
+    /// MAX excludes batches already in flight, including their tails.
+    report_from: [usize; crate::renderer::SLOTS],
+    /// Draw preparation can submit the previous command buffer, taking
+    /// the debug labels with it. Keep the upcoming item across that flush.
+    pending: Option<(u64, String, String)>,
     /// Whether an item is open (started, not ended) in each slot.
     open: [bool; crate::renderer::SLOTS],
     /// Items started inside the open one in each slot: timed as part of it.
     nested: [u32; crate::renderer::SLOTS],
     totals: std::collections::HashMap<String, (f64, u64)>,
-    /// Each slot's item keys for the report, parallel to `names`.
-    keys: [Vec<String>; crate::renderer::SLOTS],
     /// By key since the last restart: overlapping and non-overlapping
     /// nanoseconds, and items.
     report: std::collections::HashMap<String, [f64; 3]>,
@@ -40,6 +45,95 @@ struct ItemTimes {
 }
 
 impl ItemTimes {
+    fn restart(&mut self) {
+        self.report.clear();
+        self.presents = None;
+        self.report_from.fill(usize::MAX);
+    }
+
+    fn begin(&mut self, slot: usize) {
+        self.labels[slot].clear();
+        self.report_from[slot] = 0;
+        self.open[slot] = false;
+        self.nested[slot] = 0;
+    }
+
+    fn query(&mut self, slot: usize, span: Option<&str>, start: bool) -> Option<u32> {
+        let index = self.labels[slot].len();
+        if start {
+            if self.open[slot] {
+                self.nested[slot] += 1;
+                return None;
+            }
+            if index >= ITEMS as usize {
+                return None;
+            }
+            let label = if let Some(span) = span {
+                (span.to_owned(), span.to_owned())
+            } else if let Some((present, name, key)) = self.pending.take() {
+                self.presents = Some(self.presents.map_or((present, present), |(first, last)| {
+                    (first.min(present), last.max(present))
+                }));
+                (name, key)
+            } else {
+                ("unlabeled".into(), "unlabeled".into())
+            };
+            self.report_from[slot] = self.report_from[slot].min(index);
+            self.labels[slot].push(label);
+            self.open[slot] = true;
+            Some(index as u32 * 2)
+        } else if !self.open[slot] {
+            None
+        } else if self.nested[slot] > 0 {
+            self.nested[slot] -= 1;
+            None
+        } else {
+            self.open[slot] = false;
+            Some(index as u32 * 2 - 1)
+        }
+    }
+
+    fn record(
+        &mut self,
+        slot: usize,
+        ticks: &[u64],
+        batch: Option<[u64; 2]>,
+        mask: u64,
+        period: f64,
+    ) {
+        let first = self.report_from[slot];
+        let mut previous = batch.map(|batch| batch[0]);
+        for (index, ((name, key), pair)) in self.labels[slot]
+            .drain(..)
+            .zip(ticks.chunks_exact(2))
+            .enumerate()
+        {
+            let duration = (pair[1].wrapping_sub(pair[0]) & mask) as f64 * period;
+            let total = self.totals.entry(name).or_default();
+            total.0 += duration;
+            total.1 += 1;
+            // Keep the previous end across a restart so the first new item
+            // isn't charged for all work since the start of this batch.
+            let since = previous.map_or(0, |previous| exclusive_ticks(previous, pair[1], mask));
+            if previous.is_none() || since > 0 {
+                previous = Some(pair[1]);
+            }
+            if index >= first {
+                let entry = self.report.entry(key).or_default();
+                entry[0] += duration;
+                entry[1] += since as f64 * period;
+                entry[2] += 1.0;
+            }
+        }
+        if first < ticks.len() / 2
+            && let (Some(batch), Some(previous)) = (batch, previous)
+        {
+            let entry = self.report.entry("after items".into()).or_default();
+            entry[1] += exclusive_ticks(previous, batch[1], mask) as f64 * period;
+            entry[2] += 1.0;
+        }
+    }
+
     /// Write the report's totals (ECHORA_GPU_TIME_REPORT).
     fn write_report(&self) {
         if let Some(path) = &self.report_path {
@@ -151,14 +245,8 @@ impl GpuTimer {
             .flatten()
             .map(|pool| ItemTimes {
                 pool,
-                names: std::array::from_fn(|_| Vec::new()),
-                open: [false; crate::renderer::SLOTS],
-                nested: [0; crate::renderer::SLOTS],
-                totals: std::collections::HashMap::new(),
-                keys: std::array::from_fn(|_| Vec::new()),
-                report: std::collections::HashMap::new(),
-                presents: None,
                 report_path: std::env::var_os("ECHORA_GPU_TIME_REPORT").map(Into::into),
+                ..Default::default()
             });
         Some(Self {
             pool,
@@ -171,24 +259,39 @@ impl GpuTimer {
         })
     }
 
-    /// Whether draws and dispatches are timed one by one.
-    pub(crate) fn timing_items(&self) -> bool {
-        self.items.is_some()
+    pub(crate) fn next_draw(
+        &mut self,
+        present: u64,
+        shaders: (u64, u64),
+        colors: &[u64],
+        depth: Option<u64>,
+    ) {
+        if let Some(items) = &mut self.items {
+            let name = format!("draw {:016x}/{:016x}", shaders.0, shaders.1);
+            let key = format!("{name} colors {colors:x?} depth {depth:x?}");
+            items.pending = Some((present, name, key));
+        }
     }
 
-    /// Start (`start`) or end the timing of one draw or dispatch named
-    /// `name`, reported under `key` (both ignored when ending). Outside a
-    /// rendering pass, or inside one: timestamps may be written in either.
+    pub(crate) fn next_dispatch(&mut self, present: u64, shader: u64) {
+        if let Some(items) = &mut self.items {
+            let name = format!("dispatch {shader:016x}");
+            items.pending = Some((present, name.clone(), name));
+        }
+    }
+
+    /// A named span or, for None, the next draw or dispatch.
     pub(crate) fn item(
         &mut self,
         device: &ash::Device,
         commands: vk::CommandBuffer,
         fence: vk::Fence,
-        name: &str,
-        key: &str,
-        present: Option<u64>,
+        span: Option<&str>,
         start: bool,
     ) {
+        if self.items.is_none() {
+            return;
+        }
         let Some(first) = self.first_query(fence) else {
             return;
         };
@@ -196,33 +299,10 @@ impl GpuTimer {
         let Some(items) = self.items.as_mut() else {
             return;
         };
-        let index = items.names[slot].len() as u32;
-        if start {
-            if items.open[slot] {
-                items.nested[slot] += 1;
-                return;
-            }
-            if index >= ITEMS {
-                return;
-            }
-            items.names[slot].push(name.to_owned());
-            items.keys[slot].push(key.to_owned());
-            if let Some(present) = present {
-                items.presents =
-                    Some(items.presents.map_or((present, present), |(first, last)| {
-                        (first.min(present), last.max(present))
-                    }));
-            }
-            items.open[slot] = true;
-        } else if !items.open[slot] {
+        let Some(index) = items.query(slot, span, start) else {
             return;
-        } else if items.nested[slot] > 0 {
-            items.nested[slot] -= 1;
-            return;
-        } else {
-            items.open[slot] = false;
-        }
-        let query = slot as u32 * 2 * ITEMS + (index - u32::from(!start)) * 2 + u32::from(!start);
+        };
+        let query = slot as u32 * 2 * ITEMS + index;
         // SAFETY: recording; the query was reset when the slot began.
         unsafe {
             device.cmd_write_timestamp(
@@ -257,10 +337,7 @@ impl GpuTimer {
         };
         if let Some(items) = self.items.as_mut() {
             let slot = (first / 2) as usize;
-            items.names[slot].clear();
-            items.keys[slot].clear();
-            items.open[slot] = false;
-            items.nested[slot] = 0;
+            items.begin(slot);
             // SAFETY: recording, outside any rendering pass.
             unsafe {
                 device.cmd_reset_query_pool(
@@ -324,10 +401,7 @@ impl GpuTimer {
         self.batches.record(serial, read.ok().map(|()| ticks));
         if let Some(items) = self.items.as_mut() {
             let slot = (first / 2) as usize;
-            let names = std::mem::take(&mut items.names[slot]);
-            let keys = std::mem::take(&mut items.keys[slot]);
-            // An item left open (its end not recorded) is not counted.
-            let complete = names.len() - usize::from(items.open[slot]);
+            let complete = items.labels[slot].len() - usize::from(items.open[slot]);
             let batch = read.ok().map(|()| ticks);
             if complete > 0 {
                 let mut ticks = vec![0u64; complete * 2];
@@ -341,32 +415,11 @@ impl GpuTimer {
                     )
                 };
                 if read.is_ok() {
-                    let mask = self.batches.mask;
-                    // The previous end, from the batch's start.
-                    let mut previous = batch.map(|batch| batch[0]);
-                    for ((name, key), pair) in names.iter().zip(&keys).zip(ticks.chunks_exact(2)) {
-                        let total = items.totals.entry(name.clone()).or_default();
-                        let duration = pair[1].wrapping_sub(pair[0]) & mask;
-                        total.0 += duration as f64 * self.period;
-                        total.1 += 1;
-                        let since =
-                            previous.map_or(0, |previous| exclusive_ticks(previous, pair[1], mask));
-                        let entry = items.report.entry(key.clone()).or_default();
-                        entry[0] += duration as f64 * self.period;
-                        entry[1] += since as f64 * self.period;
-                        entry[2] += 1.0;
-                        previous = Some(previous.map_or(pair[1], |previous| {
-                            if since > 0 { pair[1] } else { previous }
-                        }));
-                    }
-                    if let (Some(batch), Some(previous)) = (batch, previous) {
-                        let tail = exclusive_ticks(previous, batch[1], mask);
-                        let entry = items.report.entry("after items".into()).or_default();
-                        entry[1] += tail as f64 * self.period;
-                        entry[2] += 1.0;
-                    }
+                    items.record(slot, &ticks, batch, self.batches.mask, self.period);
                 }
-            } else if let Some(batch) = batch {
+            } else if items.report_from[slot] == 0
+                && let Some(batch) = batch
+            {
                 let entry = items
                     .report
                     .entry("batch without items".into())
@@ -405,8 +458,7 @@ impl GpuTimer {
     /// Restart the report's totals (ECHORA_PROFILE_FROM).
     pub(crate) fn restart(&mut self) {
         if let Some(items) = self.items.as_mut() {
-            items.report.clear();
-            items.presents = None;
+            items.restart();
         }
     }
 
@@ -433,7 +485,66 @@ fn exclusive_ticks(previous: u64, end: u64, mask: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{BatchTimes, exclusive_ticks};
+    use super::{BatchTimes, GpuTimer, ItemTimes, exclusive_ticks};
+
+    #[test]
+    fn upcoming_shader_survives_submission_and_nested_spans() {
+        let mut timer = GpuTimer {
+            pool: Default::default(),
+            period: 1.0,
+            fences: Default::default(),
+            batches: BatchTimes::new(64),
+            since: std::time::Instant::now(),
+            waited_at_start: 0,
+            items: Some(ItemTimes::default()),
+        };
+        timer.next_draw(7, (0xaa, 0xbb), &[31], Some(2));
+        let items = timer.items.as_mut().unwrap();
+        assert_eq!(items.query(0, Some("submit: end pass"), true), Some(0));
+        assert_eq!(items.query(0, Some("submit: end pass"), false), Some(1));
+        items.begin(1);
+        assert_eq!(items.query(1, None, true), Some(0));
+        assert_eq!(items.query(1, Some("memory_barrier"), true), None);
+        assert_eq!(items.query(1, Some("memory_barrier"), false), None);
+        assert_eq!(items.query(1, None, false), Some(1));
+        assert_eq!(
+            items.labels[1][0].0,
+            "draw 00000000000000aa/00000000000000bb"
+        );
+        assert_eq!(
+            items.labels[1][0].1,
+            "draw 00000000000000aa/00000000000000bb colors [1f] depth Some(2)"
+        );
+        timer.next_dispatch(8, 0xcc);
+        let items = timer.items.as_mut().unwrap();
+        assert_eq!(items.query(1, None, true), Some(2));
+        assert_eq!(items.query(1, None, false), Some(3));
+        assert_eq!(items.labels[1][1].1, "dispatch 00000000000000cc");
+        assert_eq!(items.presents, Some((7, 8)));
+    }
+
+    #[test]
+    fn restart_excludes_pending_batches_and_the_old_part_of_an_open_slot() {
+        let mut items = ItemTimes::default();
+        for slot in 0..2 {
+            items.begin(slot);
+            assert_eq!(items.query(slot, Some("old"), true), Some(0));
+            assert_eq!(items.query(slot, Some("old"), false), Some(1));
+        }
+        items.restart();
+        assert_eq!(items.query(1, Some("new"), true), Some(2));
+        assert_eq!(items.query(1, Some("new"), false), Some(3));
+        items.record(1, &[2, 10, 11, 14], Some([1, 16]), 255, 1.0);
+        items.record(0, &[1, 8], Some([0, 9]), 255, 1.0);
+        assert!(!items.report.contains_key("old"));
+        assert_eq!(items.report["new"], [3.0, 4.0, 1.0]);
+        assert_eq!(items.report["after items"], [0.0, 2.0, 1.0]);
+        items.begin(0);
+        assert_eq!(items.query(0, Some("next"), true), Some(0));
+        assert_eq!(items.query(0, Some("next"), false), Some(1));
+        items.record(0, &[20, 23], Some([18, 24]), 255, 1.0);
+        assert_eq!(items.report["next"], [3.0, 5.0, 1.0]);
+    }
 
     #[test]
     fn exclusive_ticks_ignore_items_ending_earlier() {

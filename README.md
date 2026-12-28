@@ -24,24 +24,22 @@ averaged 28.5 FPS before the player gains control. On a longer
 5800X3D and Radeon RX 9070 XT averaged 14.96 FPS, or 17.14 FPS with
 profile feedback.
 
-I'm working toward sustained 60 FPS in gameplay. That leaves 16.67 ms
-per frame. On the same PC, the [starting room test](docs/research.md#movement-in-the-starting-room)
-averaged 20.83 FPS in an early run and 23.00 FPS across two recent runs.
-Giving each guest worker a [separate physical core](docs/research.md#separate-physical-cores-for-guest-workers)
-and [reducing GPU waits](docs/research.md#compute-writes-in-the-starting-room)
-both helped. Keeping all mip levels when scaling removed 21 skipped draws.
-The test includes movement and time standing still after the cutscene.
-On a separate [outdoor route by the ladder](docs/research.md#kokiri-forest-ladder-after-the-autosave),
-the same GPU changes raised the average from 20.69 to 21.45 FPS.
-A [recent starting room run](docs/research.md#looking-up-packed-gpu-buffers)
-reached 23.11 FPS. The [shader translator](docs/research.md#shader-translation-on-the-ladder-approach)
-took 36% less time on 7,679 stages with identical SPIR-V output. Across
-three runs per build, the ladder approach rose from 15.03 to 15.70 FPS.
-The full forest route fell from 21.92 to 21.40 FPS in that comparison.
-Two later runs [reusing the texture sampling buffer](docs/research.md#reusing-the-texture-sampling-buffer)
-averaged 21.90 FPS. Texture checks took 2.6% less time per call.
-The amount of guest code executed and time waiting for GPU submissions
-varied enough to make the overall FPS gain uncertain.
+I'm working toward sustained 60 FPS in gameplay, or 16.67 ms per frame.
+Here’s how two saved routes have changed on the same PC.
+
+| Gameplay at 1280 × 720 | Early FPS | Recent FPS | Gain |
+| --- | ---: | ---: | ---: |
+| [Starting room after the cutscene](docs/research.md#movement-in-the-starting-room) | 20.83 | [23.11](docs/research.md#looking-up-packed-gpu-buffers) | +2.28 |
+| [Kokiri Forest ladder after the autosave](docs/research.md#kokiri-forest-ladder-after-the-autosave) | 20.69 | [21.74](docs/research.md#timing-draws-across-submissions) | +1.06 |
+
+The room test includes movement and time standing still. The early run
+used a larger command budget and skipped 21 draws, now fixed. The forest
+figures average two early runs and three recent runs.
+Both comparisons span several changes,
+including [worker placement](docs/research.md#separate-physical-cores-for-guest-workers)
+and [shorter GPU waits](docs/research.md#compute-writes-in-the-starting-room).
+The [GPU profiler](docs/research.md#timing-draws-across-submissions)
+adds overhead, so these figures use runs without per-command timestamps.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`

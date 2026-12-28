@@ -6244,57 +6244,51 @@ impl Renderer {
                 || std::env::var_os("ECHORA_HANG_MARKERS").is_some()
                 || std::env::var_os("ECHORA_SLOW_SUBMITS").is_some()
                 || std::env::var_os("ECHORA_SUBMIT_LOG").is_some()
-                || std::env::var_os("ECHORA_GPU_TIME").is_some_and(|value| value == "items")
         })
     }
 
-    /// Debugging (ECHORA_GPU_TIME=items): time the draw or dispatch about
-    /// to be recorded (`start`), or end its timing; it is named by the
-    /// latest label without its present number.
-    pub(crate) fn time_item(&mut self, start: bool) {
-        let Some(timer) = self.timer.as_mut() else {
-            return;
-        };
-        if !timer.timing_items() {
-            return;
+    /// Identify the next timed draw even if its setup flushes a submission.
+    #[inline]
+    pub fn next_draw_timing(
+        &mut self,
+        present: u64,
+        shaders: (u64, u64),
+        colors: &[u64],
+        depth: Option<u64>,
+    ) {
+        if let Some(timer) = &mut self.timer {
+            timer.next_draw(present, shaders, colors, depth);
         }
-        let label = self.labels.last().map_or("", String::as_str);
-        let words: Vec<&str> = label.split_whitespace().collect();
-        // "present N dispatch HASH ..." or "present N draw A/B ...".
-        let name = words
-            .get(2..4)
-            .map_or(label.to_owned(), |kind| kind.join(" "));
-        let key = if start {
-            item_key(label)
-        } else {
-            String::new()
-        };
-        let present = words.get(1).and_then(|word| word.parse().ok());
-        timer.item(
-            &self.gpu.device,
-            self.slot.commands,
-            self.slot.fence,
-            &name,
-            &key,
-            present,
-            start,
-        );
     }
 
-    /// Debugging (ECHORA_GPU_TIME=items): time recorded work other than a
-    /// draw or dispatch under `key`, from `start` to its end (work inside
-    /// an item already timed counts as part of that item).
-    pub(crate) fn time_span(&mut self, key: &str, start: bool) {
-        if let Some(timer) = self.timer.as_mut()
-            && timer.timing_items()
-        {
+    /// Identify the next timed dispatch independently of submission logs.
+    #[inline]
+    pub fn next_dispatch_timing(&mut self, present: u64, shader: u64) {
+        if let Some(timer) = &mut self.timer {
+            timer.next_dispatch(present, shader);
+        }
+    }
+
+    pub(crate) fn time_item(&mut self, start: bool) {
+        if let Some(timer) = self.timer.as_mut() {
             timer.item(
                 &self.gpu.device,
                 self.slot.commands,
                 self.slot.fence,
-                key,
-                key,
                 None,
+                start,
+            );
+        }
+    }
+
+    /// Nested spans are charged to the enclosing item.
+    pub(crate) fn time_span(&mut self, key: &str, start: bool) {
+        if let Some(timer) = self.timer.as_mut() {
+            timer.item(
+                &self.gpu.device,
+                self.slot.commands,
+                self.slot.fence,
+                Some(key),
                 start,
             );
         }
@@ -10220,20 +10214,6 @@ mod tests {
             }
         }
         assert_eq!(group.offset(7, 16, u64::MAX), None);
-    }
-
-    #[test]
-    fn timing_keys_drop_frame_varying_words() {
-        assert_eq!(
-            item_key(
-                "present 7 draw 00aa/00bb count 6 instances 1 colors [1f] depth Some(2) reads [x y]"
-            ),
-            "draw 00aa/00bb colors [1f] depth Some(2)"
-        );
-        assert_eq!(
-            item_key("present 7 dispatch 00cc groups [1, 2, 3] reads [] writes []"),
-            "dispatch 00cc"
-        );
     }
 
     #[test]
@@ -14336,27 +14316,4 @@ mod submission_timeline_tests {
         drop(renderer);
         assert!(wait.wait(Duration::ZERO).unwrap());
     }
-}
-
-/// The timing report's key for a draw or dispatch label: its kind, shaders
-/// and targets, without the present, counts and sources that vary between
-/// frames.
-fn item_key(label: &str) -> String {
-    let mut words = label.split_whitespace().skip(2);
-    let mut key = Vec::new();
-    while let Some(word) = words.next() {
-        match word {
-            "dispatch" => {
-                return words
-                    .next()
-                    .map_or(word.into(), |hash| format!("{word} {hash}"));
-            }
-            "count" | "instances" => {
-                words.next();
-            }
-            "reads" => break,
-            _ => key.push(word),
-        }
-    }
-    key.join(" ")
 }

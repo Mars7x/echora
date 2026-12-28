@@ -8436,6 +8436,9 @@ impl Nvn {
             );
             backend.renderer.label(label);
         }
+        backend
+            .renderer
+            .next_dispatch_timing(self.presented_frames, code_key);
         let tokens: HashMap<u32, u64> = if let Some((range, shared)) = reduction
             && !super::debug_var("ECHORA_LOCAL_REDUCTIONS").is_ok_and(|v| v == "bounds")
             && backend.renderer.dispatch_local_reduction(
@@ -14172,6 +14175,9 @@ impl Nvn {
             backend.renderer.label(label);
         }
         let mut storage_results = 0;
+        backend
+            .renderer
+            .next_draw_timing(self.presented_frames, keys, draw.colors, draw.depth);
         let result = backend.renderer.draw(&draw);
         if !read_spans.is_empty() {
             backend.queue_reads.record(
