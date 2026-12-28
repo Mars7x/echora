@@ -28,6 +28,8 @@ I'm working toward sustained 60 FPS in gameplay. That leaves about
 16.67 ms for each frame. The renderer now skips a CPU copy when an
 [inactive image is reused](docs/research.md#cancelled-image-readbacks)
 before its readback finishes. The effect on gameplay FPS is still unknown.
+The [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
+can replay a copy of a save and report how many frames missed the budget.
 
 Water, fog and ground cover still differ from the console. Echora translates
 34,264 of 34,275 captured GPU programs. It skips and reports draws that

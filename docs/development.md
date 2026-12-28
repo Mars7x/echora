@@ -160,6 +160,39 @@ moving scene with image capture disabled.
 | `ECHORA_PC_STACKS=LO-HI` | Record the guest return chain of samples whose PC is in that range (`pc_stacks` in the report). |
 | `ECHORA_PC_SAMPLES_FROM=N` | Sample guest PCs only from presented frame N on. |
 
+## Repeatable gameplay benchmarks
+
+From the checkout root, prepare the game once and build the timing tool.
+Use the same cache for preparation and playback.
+
+```sh
+cargo build --release --locked -p echora
+target/release/echora prepare /path/to/game.nup
+cargo build --locked -p echora-runtime --example frame_times
+scripts/benchmark.sh /path/to/game.nup 10500 10700
+```
+
+The script runs headless for up to 30 minutes. It starts with an empty
+save directory, uses the opening inputs below and keeps the save, log,
+report and frame statistics together in a new private `work/trial-*`
+directory. It leaves your normal saves alone. The numbers are the first
+and last presents to measure. A short report fails the trial.
+
+For a checkpoint, let the game finish saving after the cutscene and exit
+the run. Keep that trial's entire `save` directory. Pass it as the fourth
+argument to copy it into each new trial. Check that Continue loads the
+expected scene and adjust the inputs and present range for that save.
+For example, to test an existing route with a capture before timing begins:
+
+```sh
+ECHORA_AUTO_KEYS=A,PLUS,A,PLUS,A,B,A ECHORA_CAPTURE_PRESENTS=3600 \
+  scripts/benchmark.sh /path/to/game.nup 3800 4655 work/trial-XXXXXXXX/save
+```
+
+Check the image in `frames/` before comparing results. Keep captures out
+of timed runs. Finishing a run alone does not guarantee a gameplay save.
+Run `scripts/test-benchmark.sh` to test isolation with synthetic data.
+
 For a before-and-after graphics measurement, use the same game data,
 driver, settings and warmed shader cache. Run each build through the same
 scene, alternating builds on the same boot. For the forest in the supported
