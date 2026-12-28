@@ -11,8 +11,7 @@ printf 'original\n' > "start save/progress"
 cat > target/release/echora <<'RUN'
 #!/bin/sh
 set -eu
-if [ "$ECHORA_PROFILE_FROM" = 4000 ]; then
-    test "$ECHORA_STOP_PRESENT" = 5600
+if [ "$ECHORA_PROFILE_FROM" != 1 ]; then
     test "$ECHORA_AUTO_PRESS" = 8
     grep -qx original "$ECHORA_SAVE_DIR/progress"
     echo 'report: synthetic report.json'
@@ -20,10 +19,27 @@ if [ "$ECHORA_PROFILE_FROM" = 4000 ]; then
 import json, os, sys
 
 keys = os.environ["ECHORA_AUTO_KEYS"].split(",")
-assert len(keys) == 800 and keys[449] == keys[565] == "NONE"
-assert keys[450:565] == ["STICK_L_DOWN"]*45 + ["STICK_L_UP"]*25 + ["STICK_L_RIGHT"]*45
+start = int(os.environ["ECHORA_PROFILE_FROM"])
+stop = int(os.environ["ECHORA_STOP_PRESENT"])
+assert stop == {4000: 5600, 6300: 7100, 3800: 4600}[start]
+assert keys[449] == "NONE"
+assert not {"ECHORA_AUTO_START", "ECHORA_AUTO_END", "ECHORA_AUTO_HOLD"} & os.environ.keys()
+if start == 4000:
+    assert keys[450:565] == ["STICK_L_DOWN"]*45 + ["STICK_L_UP"]*25 + ["STICK_L_RIGHT"]*45
+    assert keys[565:] == ["NONE"] * 235
+elif start == 6300:
+    assert keys[450:516] == ["STICK_L_DOWN"] * 65 + ["A"]
+    assert keys[550] == "PLUS" and keys[556:826:6] == ["A"] * 45
+    assert keys[826:856] == ["STICK_L_UP"] * 30
+    assert keys[856:] == ["NONE"] * 250
+    if sys.argv[1] == "clean":
+        with open(os.path.join(os.environ["ECHORA_SAVE_DIR"], "progress.sav"), "w") as f:
+            f.write("saved")
+else:
+    assert keys[475:505] == ["STICK_L_UP"] * 30
+    assert keys[505:] == ["NONE"] * 295
 case = sys.argv[1]
-nvn = dict(presented_frames=5600, present_timestamps_us=list(range(5600)),
+nvn = dict(presented_frames=stop, present_timestamps_us=list(range(stop)),
            gpu_notes={"draw skipped: mip": 21} if case == "skip" else {"draw": 50},
            stale_command_submissions=int(case == "stale"),
            sync_timeouts={"0x1": 1} if case == "timeout" else {})
@@ -31,6 +47,7 @@ with open("synthetic report.json", "w") as f:
     data = {"nvn": nvn}
     if case == "clean":
         nvn["gpu_notes"].update({
+            "stat: replay deferred mapped uniform reads": 1817,
             "stat: replay thread us": 34_500_000,
             "stat: replay finished us for nvnMemoryPoolFinalize": 0,
             "stat: texture check microseconds": 1_123_456,
@@ -66,9 +83,18 @@ grep -Fxq 'GPU replay 34.500 s over the measured window' output
 grep -Fxq 'Memory pool wait 0.000 s over the measured window' output
 grep -Fxq 'Texture checks 1.123 s over the measured window' output
 grep -Fxq 'Worker lock waits combined 20.000 s over the measured window' output
+ECHORA_AUTO_START=100 ECHORA_AUTO_END=200 ECHORA_AUTO_HOLD=1 \
+    "$benchmark" --forest clean "start save" > output
+grep -Fxq 'Deferred uniform reads 1817' output
+"$benchmark" --leave-room clean "start save" > output
+grep -q 'Updated progress' output
+if "$benchmark" --leave-room unchanged "start save" > output 2>&1; then exit 1; fi
+grep -q 'No changed progress save' output
 for case in skip stale timeout; do
     if "$benchmark" --room "$case" "start save" > output 2>&1; then exit 1; fi
     grep -q 'Room replay failed validation' output
+    if "$benchmark" --forest "$case" "start save" > output 2>&1; then exit 1; fi
+    grep -q 'Forest replay failed validation' output
 done
 ln -s "$PWD/start save/progress" "start save/link"
 if "$benchmark" resume 1 3 "start save"; then exit 1; fi

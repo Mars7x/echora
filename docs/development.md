@@ -205,18 +205,41 @@ relative to the script. Replace the final path with your own checkpoint.
 scripts/benchmark.sh --room /path/to/game.nup work/checkpoints/post-cutscene
 ```
 
-This preset requires Python 3. It measures presents 4,000–5,600 and
-exits unsuccessfully if the report contains skipped GPU operations,
-stale command submissions or sync timeouts. The pacing file and report
-remain available for diagnosis. The general range mode still accepts
-runs with these diagnostics.
+For an outdoor checkpoint, start from a copy of the same room save.
+The following run opens the door, advances dialogue and waits for
+the autosave after the Kokiri Forest introduction.
 
-When the counters are available, the room preset also prints total seconds
-spent on GPU replay, waiting for replay before freeing a memory pool,
-checking textures and waiting for the machine lock across all workers.
-Texture checks can run during replay, and several workers can wait at
-once. Compare each counter across runs of the same length. Adding them
-together would count some time more than once.
+```sh
+ECHORA_CAPTURE_PRESENTS=6300,7100 scripts/benchmark.sh --leave-room /path/to/game.nup work/checkpoints/post-cutscene
+```
+
+The script checks that a nonempty `progress.sav` was added or changed
+in the trial. Inspect the captures for the outdoor HUD and the deck by
+the ladder. Use the printed trial's `save` directory as the checkpoint
+for the next command. Keep the original room save.
+
+```sh
+scripts/benchmark.sh --forest /path/to/game.nup work/trial-XXXXXXXX/save
+```
+
+The forest preset measures presents 3,800–4,600. It moves toward the
+ladder, climbs back up and waits on the deck. Verify a new checkpoint
+in a separate run with `ECHORA_CAPTURE_PRESENTS=3500,3900,4600`.
+The route stays near the house. Loading times and earlier game progress
+can affect which save loads and where the inputs take the player.
+
+All three presets require Python 3 and set the input timing independently
+of inherited start, end and hold settings. They fail on skipped GPU
+operations, stale command submissions or sync timeouts. The pacing file
+and report remain available for diagnosis. The general range mode still
+accepts runs with these diagnostics.
+
+When the counters are available, the presets also print the number of
+deferred uniform reads and total seconds spent on GPU replay, waiting
+for replay before freeing a memory pool, checking textures and waiting
+for the machine lock across all workers. Texture checks can run during
+replay, and several workers can wait at once. Compare each counter across
+runs of the same length. Adding them would count some time more than once.
 
 For a before-and-after graphics measurement, use the same game data,
 driver, settings and warmed shader cache. Run each build through the same

@@ -3,22 +3,42 @@
 set -eu
 umask 077
 ulimit -c 0
-room=false
-if [ "${1:-}" = --room ]; then
+preset=
+case "${1:-}" in
+    --room|--leave-room|--forest) preset=${1#--} ;;
+esac
+if [ -n "$preset" ]; then
     if [ "$#" -ne 3 ]; then
-        echo "usage: $0 --room GAME CHECKPOINT_DIRECTORY" >&2
+        echo "usage: $0 $1 GAME CHECKPOINT_DIRECTORY" >&2
         exit 2
     fi
-    room=true
-    set -- "$2" 4000 5600 "$3"
-    keys=$(python3 - <<'PY'
+    case "$preset" in
+        room) set -- "$2" 4000 5600 "$3" ;;
+        leave-room) set -- "$2" 6300 7100 "$3" ;;
+        forest) set -- "$2" 3800 4600 "$3" ;;
+    esac
+    keys=$(python3 - "$preset" <<'PY'
+import sys
+
+preset = sys.argv[1]
 buttons = ["A", "PLUS", "A", "PLUS", "A", "B", "A"]
-keys = ["NONE"] * 450
-keys[::15] = buttons + ["A"] * (30 - len(buttons))
-keys += ["STICK_L_DOWN"] * 45 + ["STICK_L_UP"] * 25 + ["STICK_L_RIGHT"] * 45
-print(",".join(keys + ["NONE"] * 235))
+keys = ["NONE"] * (475 if preset == "forest" else 450)
+keys[::15] = buttons + ["A"] * (len(keys[::15]) - len(buttons))
+if preset == "room":
+    keys += ["STICK_L_DOWN"] * 45 + ["STICK_L_UP"] * 25 + ["STICK_L_RIGHT"] * 45
+elif preset == "leave-room":
+    # Walk to the door, open it, advance dialogue and allow the autosave.
+    keys += ["STICK_L_DOWN"] * 65 + ["A"] + ["NONE"] * 34 + ["PLUS"]
+    keys += ["A" if i % 6 == 5 else "NONE" for i in range(275)]
+    keys += ["STICK_L_UP"] * 30
+else:
+    keys += ["STICK_L_UP"] * 30
+# Past the last entry, the input driver defaults to pressing A.
+keys += ["NONE"] * ((1106 if preset == "leave-room" else 800) - len(keys))
+print(",".join(keys))
 PY
 )
+    unset ECHORA_AUTO_START ECHORA_AUTO_END ECHORA_AUTO_HOLD
     export ECHORA_AUTO_PRESS=8 ECHORA_AUTO_KEYS="$keys"
 fi
 if [ "$#" -ne 3 ] && [ "$#" -ne 4 ]; then
@@ -67,10 +87,11 @@ report=$(sed -n 's/^report: //p' "$trial/run.log" | head -1)
 cp -- "$report" "$trial/report.json"
 target/debug/examples/frame_times "$trial/report.json" "$2" "$3" > "$trial/pacing.txt"
 cat "$trial/pacing.txt"
-if [ "$room" = true ]; then
-    python3 - "$trial/report.json" <<'PY'
+if [ -n "$preset" ]; then
+    python3 - "$trial/report.json" "$preset" "$3" "$4" <<'PY'
 import json
 import sys
+from pathlib import Path
 
 with open(sys.argv[1]) as report:
     data = json.load(report)
@@ -86,11 +107,24 @@ for label, micros in [
 ]:
     if micros is not None:
         print(f"{label} {micros / 1_000_000:.3f} s over the measured window")
+reads = notes.get("stat: replay deferred mapped uniform reads")
+if reads is not None:
+    print(f"Deferred uniform reads {reads}")
 skips = sum(count for note, count in notes.items() if "skipped:" in note)
 stale = nvn["stale_command_submissions"]
 timeouts = sum(nvn["sync_timeouts"].values())
 print(f"Skipped GPU operations {skips}, stale submissions {stale}, sync timeouts {timeouts}")
-if skips or stale or timeouts or nvn["presented_frames"] != 5600:
-    sys.exit("Room replay failed validation")
+if skips or stale or timeouts or nvn["presented_frames"] != int(sys.argv[3]):
+    sys.exit(f"{sys.argv[2].capitalize()} replay failed validation")
+if sys.argv[2] == "leave-room":
+    source = Path(sys.argv[4])
+    save = Path(sys.argv[1]).parent / "save"
+    for progress in save.rglob("progress.sav"):
+        old = source / progress.relative_to(save)
+        if progress.stat().st_size and (not old.exists() or old.read_bytes() != progress.read_bytes()):
+            print(f"Updated progress in {progress.parent.name}. Verify the scene before reusing {save}")
+            break
+    else:
+        sys.exit("No changed progress save after leaving the room")
 PY
 fi

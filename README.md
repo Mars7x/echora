@@ -33,7 +33,9 @@ both helped. Keeping all mip levels when scaling removed 21 skipped draws.
 The test includes movement and time standing still after the cutscene.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
-with `--room` to replay a copy of a post-cutscene save. It reports frame
+with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`
+to reach the next autosave and `--forest` to benchmark the ladder outside
+Link’s house from that checkpoint. The script reports frame
 times, GPU replay time and worker lock waits. It checks for skipped GPU
 work, stale submissions and sync timeouts. See the
 [frame trace](docs/research.md#guest-and-replay-overlap) for how much
