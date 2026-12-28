@@ -65,7 +65,7 @@ Echora now [retries missing texture views](docs/research.md#retrying-unavailable
 when the image data arrives. The renderer also [counts only newly allocated
 descriptor sets](docs/research.md#counting-allocated-descriptor-sets) against
 Vulkan pool capacity. The latest single runs reached 22.10 FPS in the
-forest and 23.18 FPS in the room. Neither encountered a missing view.
+forest and 22.81 FPS in the room. Neither encountered a missing view.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`
@@ -74,11 +74,10 @@ Link’s house from that checkpoint. The forest report breaks out the first
 100 frames so you can see the slowdown on approach. The presets report
 guest instructions, draw cost, GPU replay time and worker lock waits.
 They check for skipped GPU work, stale submissions and sync timeouts.
-A [forest experiment](docs/research.md#replay-during-memory-pool-waits)
-hit a Radeon GPU memory fault at present 3,893. We reverted that change.
-The benchmark keeps failed run reports separate from FPS results.
-The shader translator now checks [global memory alignment](docs/research.md#checking-global-shader-accesses)
-on each access. The cause of the Radeon fault remains open.
+Two builds encountered a [Radeon GPU memory fault](docs/research.md#private-pool-page-bounds-and-the-second-forest-fault)
+at forest present 3,893. The cause remains open. The benchmark keeps
+failed reports separate from FPS results. The latest build completed
+both routes after a separate fix for short GPU memory allocations.
 See the
 [frame trace](docs/research.md#guest-and-replay-overlap) for how much
 time guest code and GPU replay spend running together.

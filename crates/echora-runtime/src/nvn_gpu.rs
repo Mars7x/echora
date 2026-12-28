@@ -11520,11 +11520,33 @@ impl Nvn {
             self.resolve_resident(core, Some(guest..guest + length))?;
         }
         let backend = self.gpu.as_mut().unwrap();
-        let (buffer, created) = backend.renderer.resident_buffer(base, size)?;
+        // A shader can address the whole final page of a private pool
+        // through its device address. Keep the guest bounds exact while
+        // providing storage for every byte advertised by map_pool_pages.
+        let capacity = if flags & 6 == 0 {
+            size.checked_next_multiple_of(echora_shader_abi::PAGE_SIZE)
+                .ok_or("resident pool page rounding overflows")?
+        } else {
+            size
+        };
+        let (buffer, created) = backend.renderer.resident_buffer(base, capacity)?;
         if created {
             backend.addressed_mirrors.remove(&base);
         }
-        let fresh = !backend.resident.contains_key(&base);
+        let refresh = created
+            || backend
+                .resident
+                .get(&base)
+                .is_none_or(|pool| pool.size != size);
+        if refresh && capacity > size {
+            // A shorter replacement may reuse the previous pool's last
+            // page. Keep the final guest bytes intact at unaligned ends.
+            let padding = capacity - size;
+            backend
+                .renderer
+                .upload_resident_with(base, size, padding, |_, bytes| bytes.fill(0))?;
+            backend.stat("stat: private pool padding bytes", padding);
+        }
         let pool = backend
             .resident
             .entry(base)
@@ -11538,7 +11560,7 @@ impl Nvn {
                 gpu_dirty: Vec::new(),
             });
         let mut dropped_dirty = false;
-        if created || fresh || pool.size != size {
+        if refresh {
             dropped_dirty = !pool.gpu_dirty.is_empty();
             *pool = ResidentPool {
                 base,
@@ -19521,6 +19543,10 @@ mod pool_tests {
                 "resident pool",
             )
             .unwrap();
+        // NVN also accepts a private pool shorter than a page. The GPU
+        // can address every byte of its page, but only the first 17 are
+        // guest data. Leave a distinct sentinel in the adjacent memory.
+        memory.write(resident, &[0x5a; PAGE_SIZE as usize]).unwrap();
         for (object, base, flags, gpu) in [
             (0x20_0000, resident, 0x21, 0x10_0000_0000),
             (
@@ -19538,7 +19564,10 @@ mod pool_tests {
                 object,
                 "MemoryPool",
                 BTreeMap::from([
-                    ("Storage".into(), args([base, PAGE_SIZE, 0, 0])),
+                    (
+                        "Storage".into(),
+                        args([base, if base == resident { 17 } else { PAGE_SIZE }, 0, 0]),
+                    ),
                     ("Flags".into(), args([flags, 0, 0, 0])),
                 ]),
             )
@@ -19567,6 +19596,16 @@ mod pool_tests {
             Some(&1)
         );
         assert!(!notes.contains_key("stat: page table pools partially mapped"));
+        let backend = nvn.gpu.as_mut().unwrap();
+        assert_eq!(backend.resident[&resident].size, 17);
+        let renderer = &mut backend.renderer;
+        let token = renderer.read_resident(resident, 0, PAGE_SIZE).unwrap();
+        renderer.flush().unwrap();
+        let result = renderer.take_reads(&[token]);
+        let bytes = &result[&token];
+        assert_eq!(bytes.len(), PAGE_SIZE as usize);
+        assert_eq!(&bytes[..17], &[0x5a; 17]);
+        assert!(bytes[17..].iter().all(|&byte| byte == 0));
     }
 
     #[test]

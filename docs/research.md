@@ -2050,6 +2050,61 @@ unavailable pool views, skipped GPU operations, stale submissions or
 sync timeouts. All 7,200 intervals exceeded 16.67 ms. Both checkpoint
 checksums matched.
 
+### Private pool page bounds and the second forest fault
+
+A diagnostic build of `d09c6c9` recorded memory pool lifetimes and
+address lookups during replay waits. It stopped at present 3,893
+on the ladder route with a Radeon GPU virtual memory read fault.
+The [previous failure](#replay-during-memory-pool-waits) occurred
+at the same present on a different build. The shader alignment checks
+were active in this run and the earlier program reuse experiment was
+absent. We stopped the series and excluded the failed run from FPS
+comparisons. The rebuilt control matched its previous SHA-256.
+
+| At device loss | First run | Second run |
+| --- | ---: | ---: |
+| Guest thread reporting the error | 1 | 62 |
+| Draws since present 3,800 | 198,650 | 199,578 |
+| Dispatches | 13,990 | 13,969 |
+| Submissions | 2,468 | 2,472 |
+| Page table pools mapped | 92 | 92 |
+| Page table pools unmapped | 91 | 89 |
+
+Both errors surfaced at queue submission. Neither report identifies
+the GPU command responsible. In 92 complete wait records from presents
+3,800 through 3,892 on the second run, each pool had 11,169,792 bytes,
+flags 0x24 and a lifetime of one present. We saw no direct address
+lookup through `pool_for` into those pools during the waits. This
+does not cover indirect shader accesses through the GPU page table,
+so the runtime still waits before retiring a pool.
+
+We separately reproduced a page size mismatch with a private pool.
+The shader page table exposes 4,096 bytes at a time. The renderer
+allocated only 32 bytes for a 17-byte pool. A bounded Radeon readback
+returned 32 bytes before the fix. We now round private GPU storage up
+to the next page boundary while keeping the guest allocation size.
+The same test reads 4,096 bytes with the first 17 intact and all
+remaining bytes zero, even when adjacent guest memory contains nonzero
+bytes. The host-visible pools observed during the waits are already
+page aligned and use a different path.
+
+After removing the diagnostic counters and fixing private pool sizes,
+the new runner completed both routes. The new `private pool padding bytes`
+counter recorded zero in both windows. The readback test demonstrates
+the fix, but the device loss remains unexplained.
+
+| Route | FPS | p95 ms | Draws | Replay s | Pool wait s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Room | 22.805 | 50.009 | 1,376,027 | 33.676 | 10.002 |
+| Forest | 22.101 | 64.201 | 1,098,812 | 23.410 | 7.747 |
+
+The forest reached 15.202 FPS over the first 100 intervals and 23.633
+over the last 700. The [previous room pass](#counting-allocated-descriptor-sets)
+averaged 23.181 FPS and recorded 9.095 seconds of pool waits. There
+was no measurable speedup. All 2,400 intervals exceeded 16.67 ms.
+Neither route recorded skipped GPU work, stale submissions, sync
+timeouts or unavailable pool views. Both save checksums matched.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
