@@ -2891,6 +2891,9 @@ impl Machine {
         let placement = replay_core
             .as_ref()
             .and_then(|_| crate::host_cores::reserved());
+        let worker_cores = placement
+            .as_ref()
+            .and_then(|p| crate::host_cores::worker_cores(p, workers));
         let worker_cpus = placement.as_ref().map(|p| p.others.as_slice());
         let replay_cpus = placement.as_ref().map(|p| p.kept.as_slice());
         self.nvn.archive_cpus = worker_cpus.map(<[usize]>::to_vec);
@@ -2927,6 +2930,10 @@ impl Machine {
                 .enumerate()
                 .map(|(index, core)| {
                     let shared = &shared;
+                    let cpus = worker_cores
+                        .as_ref()
+                        .map(|pairs| pairs[index].as_slice())
+                        .or(worker_cpus);
                     let worker = Worker {
                         core,
                         synced: global,
@@ -2946,7 +2953,7 @@ impl Machine {
                         .name(format!("guest-worker-{index}"))
                         .stack_size(64 << 20)
                         .spawn_scoped(scope, move || {
-                            crate::host_cores::run_on(worker_cpus);
+                            crate::host_cores::run_on(cpus);
                             worker.run(shared, dispatch)
                         })
                         .expect("spawn guest worker")

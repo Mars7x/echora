@@ -1,4 +1,4 @@
-//! Host CPU placement for the GPU replay thread.
+//! Host CPU placement for GPU replay and guest workers.
 //!
 //! The replay thread turns every submitted command list into Vulkan work
 //! and is the longest chain of a 3D frame. On a host with simultaneous
@@ -84,11 +84,77 @@ pub(crate) fn reserved() -> Option<Reserved> {
     {
         return None;
     }
-    choose(&allowed, |cpu| {
-        parse_list(&read(&format!(
+    choose(&allowed, siblings)
+}
+
+fn siblings(cpu: usize) -> Option<Vec<usize>> {
+    parse_list(
+        &std::fs::read_to_string(format!(
             "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
-        ))?)
-    })
+        ))
+        .ok()?,
+    )
+}
+
+/// Keep each worker on a different physical core in the replay core's
+/// cache domain. Leave the lowest numbered core available to helpers.
+/// Partial sibling sets, asymmetric topology or too few cores keep the
+/// original shared worker mask.
+fn worker_pairs(
+    placement: &Reserved,
+    workers: usize,
+    cache: &[usize],
+    siblings: impl Fn(usize) -> Option<Vec<usize>>,
+) -> Option<Vec<[usize; 2]>> {
+    if workers == 0
+        || placement.kept.len() != 2
+        || !placement.kept.iter().all(|c| cache.contains(c))
+    {
+        return None;
+    }
+    let mut pairs = Vec::new();
+    for &cpu in &placement.others {
+        if !cache.contains(&cpu) {
+            continue;
+        }
+        let mut pair: [usize; 2] = siblings(cpu)?.try_into().ok()?;
+        pair.sort_unstable();
+        let [a, b] = pair;
+        if a == b
+            || !pair.contains(&cpu)
+            || !pair
+                .iter()
+                .all(|c| cache.contains(c) && placement.others.contains(c))
+        {
+            return None;
+        }
+        if a == cpu {
+            if siblings(b)?.as_slice() != pair {
+                return None;
+            }
+            pairs.push(pair);
+        } else if !pairs.contains(&pair) {
+            return None;
+        }
+    }
+    (pairs.len() > workers).then(|| pairs[1..=workers].to_vec())
+}
+
+pub(crate) fn worker_cores(placement: &Reserved, workers: usize) -> Option<Vec<[usize; 2]>> {
+    if crate::nvn::debug_var_os("ECHORA_WORKER_CORES").is_some_and(|v| v == "0") {
+        return None;
+    }
+    let cpu = placement.kept.first()?;
+    let root = format!("/sys/devices/system/cpu/cpu{cpu}/cache/index3");
+    if std::fs::read_to_string(format!("{root}/level"))
+        .ok()?
+        .trim()
+        != "3"
+    {
+        return None;
+    }
+    let cache = parse_list(&std::fs::read_to_string(format!("{root}/shared_cpu_list")).ok()?)?;
+    worker_pairs(placement, workers, &cache, siblings)
 }
 
 /// Restrict the calling thread to `cpus` (threads it starts inherit that).
@@ -116,6 +182,60 @@ pub(crate) fn run_on(cpus: Option<&[usize]>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_worker_gets_a_distinct_core_away_from_replay_and_cpu_zero() {
+        let cpus: Vec<_> = (0..16).collect();
+        let smt = |cpu: usize| Some(vec![cpu % 8, cpu % 8 + 8]);
+        let placement = choose(&cpus, smt).unwrap();
+        assert_eq!(
+            worker_pairs(&placement, 6, &cpus, smt).unwrap(),
+            [[1, 9], [2, 10], [3, 11], [4, 12], [5, 13], [6, 14]]
+        );
+        assert_eq!(worker_pairs(&placement, 7, &cpus, smt), None);
+        assert_eq!(worker_pairs(&placement, 0, &cpus, smt), None);
+    }
+
+    #[test]
+    fn workers_stay_inside_the_allowed_cache_domain() {
+        let cpus: Vec<_> = (0..32).collect();
+        let cache: Vec<_> = (16..32).collect();
+        let smt = |cpu: usize| Some(vec![cpu & !1, cpu | 1]);
+        let placement = choose(&cpus, smt).unwrap();
+        assert_eq!(
+            worker_pairs(&placement, 6, &cache, smt).unwrap(),
+            [[18, 19], [20, 21], [22, 23], [24, 25], [26, 27], [28, 29]]
+        );
+        let limited = choose(&cpus[1..], smt).unwrap();
+        assert_eq!(worker_pairs(&limited, 6, &cpus, smt), None);
+        assert_eq!(worker_pairs(&placement, 6, &cache[2..], smt), None);
+        assert_eq!(worker_pairs(&placement, 2, &cpus[..16], smt), None);
+    }
+
+    #[test]
+    fn incomplete_or_asymmetric_sibling_information_keeps_the_shared_mask() {
+        let cpus: Vec<_> = (0..16).collect();
+        let smt = |cpu: usize| Some(vec![cpu & !1, cpu | 1]);
+        let placement = choose(&cpus, smt).unwrap();
+        for replacement in [
+            None,
+            Some(vec![3]),
+            Some(vec![3, 3]),
+            Some(vec![3, 5]),
+            Some(vec![4, 5]),
+        ] {
+            assert_eq!(
+                worker_pairs(&placement, 2, &cpus, |cpu| {
+                    if cpu == 3 {
+                        replacement.clone()
+                    } else {
+                        smt(cpu)
+                    }
+                }),
+                None
+            );
+        }
+    }
 
     #[test]
     fn sysfs_lists_parse() {

@@ -945,6 +945,69 @@ The longer run averaged 21.130 FPS with a 55.944 ms 95th percentile.
 All 1,600 intervals missed the 60 Hz budget. The ten-frame window
 checks accounting only.
 
+### Separate physical cores for guest workers
+
+On the Ryzen 7 5800X3D, the six workers previously shared a mask of
+14 logical CPUs. The replay thread kept CPUs 7 and 15. Restricting each
+worker to one pair of hardware threads on the same physical core after
+present 3,300 gave 22.505 FPS in a first room run. Its control reached
+20.902 FPS but spent unusually long waiting for CPU time. We repeated
+the comparison from startup using the same new binary for both settings.
+
+| Run in order | FPS | p50 ms | p95 ms | p99 ms | Worker migrations | Worker CPU s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared | 21.259 | 47.270 | 54.789 | 62.129 | 11,880 | 261.57 |
+| Separate | 22.094 | 45.168 | 52.325 | 59.158 | 1,214 | 243.50 |
+| Separate | 21.937 | 45.689 | 51.796 | 58.865 | 1,246 | 244.04 |
+| Shared | 21.234 | 47.121 | 55.290 | 62.800 | 12,061 | 265.23 |
+
+Mean frame rate rose from 21.25 to 22.02 FPS (+3.6%) on this route.
+Both pairs improved the median and the 95th and 99th percentiles. The
+longest interval in the second pair was worse with separate cores
+(80.50 versus 74.84 ms). All four runs passed the room checks. Every
+one of the 6,400 measured intervals exceeded the 60 Hz budget.
+
+Frame times cover presents 4,000–5,600. We sampled Linux thread
+`sched` and `schedstat` counters every half second, summing changes
+in migrations and CPU time across the six workers from the first sample
+tagged 4,000 to the last tagged 5,500. The progress log updates every
+100 presents. These approximate windows exclude the GPU replay thread.
+Migration between the two hardware threads on one core still counts.
+The separate masks were 1/9, 2/10, 3/11, 4/12, 5/13 and 6/14. Replay
+kept its original pair and the audio and archive threads retained
+access to all 14 other CPUs.
+
+Reproduce the shared runs with `ECHORA_WORKER_CORES=0` and the separate
+runs with the default settings on a qualifying host. All four used
+`scripts/benchmark.sh --room` and runner SHA-256
+`1fe063420d6072e4e93356d0553f9783657797eddbcebb44f1f320ed53c91996`.
+
+#### Opening forest cross-check
+
+Two fresh starts used the same executable, the default opening keys
+and one capture each at present 10,450. Both showed the opening forest,
+but the camera positions differed. The fixed window from 10,500 to
+11,100 averaged 27.253 FPS with the shared mask and 28.611 FPS on
+separate cores. The transition had occurred about 242 presents later
+on the second run.
+
+For an approximate alignment we searched from present 9,700 for the
+first 50 consecutive intervals longer than 20 ms. The first such
+interval ended at 9,976 and 10,218 respectively. We compared 350
+intervals starting 524 presents after each estimate. That keeps both
+captures outside the windows.
+
+| Worker placement | Presents | FPS | p95 ms | p99 ms |
+| --- | --- | ---: | ---: | ---: |
+| Shared | 10,500–10,850 | 27.339 | 42.659 | 47.018 |
+| Separate | 10,742–11,092 | 28.515 | 39.565 | 42.477 |
+
+Both reports had zero recorded GPU skips, stale submissions and sync
+timeouts. All 700 aligned intervals exceeded 16.67 ms. This single pair
+is a preliminary check. Timing alone cannot establish identical camera
+motion. The scene occurs before the player gains control and differs
+from the longer playable forest route.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

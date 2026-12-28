@@ -17,18 +17,18 @@ the village. **Expect slowdowns, rendering errors and occasional hangs or
 crashes.** A full playthrough is still unverified. Please hold off on
 reporting gameplay bugs for now.
 
-The opening movie reaches 60 pictures per second. The first 3D scene
-has run at about 23 FPS by default and 26 FPS with
-[experimental code generation](docs/codegen-speed.md). On a longer
+The opening movie reaches 60 pictures per second. A recent
+[opening forest test](docs/research.md#opening-forest-cross-check)
+averaged 28.5 FPS before the player gains control. On a longer
 [forest route](docs/limitations.md#direct-launch-on-wayland), a Ryzen 7
 5800X3D and Radeon RX 9070 XT averaged 14.96 FPS, or 17.14 FPS with
 profile feedback.
 
 I'm working toward sustained 60 FPS in gameplay. That leaves 16.67 ms
-per frame. A [saved-game replay](docs/research.md#movement-in-the-starting-room)
-in the starting room averages about 21 FPS. Keeping all mip levels when
-scaling removed 21 skipped draws there. [Faster texture checks](docs/research.md#sampling-small-textures)
-for small images had little effect on overall frame times.
+per frame. On the same PC, giving each guest worker a
+[separate physical core](docs/research.md#separate-physical-cores-for-guest-workers)
+raised the starting room average from 21.25 to 22.02 FPS. Keeping all
+mip levels when scaling removed 21 skipped draws on that route.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. It reports frame
