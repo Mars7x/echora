@@ -1046,6 +1046,42 @@ reported no skipped GPU work, stale submissions or sync timeouts.
 All 3,200 measured intervals missed the 60 Hz budget. Runner SHA-256
 `9455c875e05183b5a7994b4ba54f6c934e811374fbcbaed056f4d12f56a7b0e0`.
 
+### Kokiri Forest ladder after the autosave
+
+The [outdoor preset](development.md#repeatable-gameplay-benchmarks)
+starts from a private copy of the autosave created after opening the
+door and watching the Kokiri Forest introduction. In a capture run the
+door opened by present 4,200, the title appeared at 4,800 and the game
+was still showing the introduction at 5,300. A longer run showed the
+HUD and saving indicator at 6,300. Slot 01 appeared alongside slot 00.
+Reloading showed the deck at 3,500, Link on the ladder at 3,900 and
+the deck again at 4,200 and 4,600.
+
+We timed four headless reloads without captures on the 5800X3D and
+RX 9070 XT at 1280 × 720. All used the same six translated libraries,
+checkpoint and worker placement. The previous runner was `2c6efd7`
+and the current one was `72cc3aa`. Their hashes are recorded in the
+room tests above. Each row covers presents 3,800–4,600.
+
+| Runner in order | FPS | p50 ms | p95 ms | p99 ms | Worst ms | Deferred uniform reads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current | 21.619 | 44.070 | 65.213 | 74.484 | 108.980 | 746 |
+| Previous | 20.699 | 45.730 | 68.543 | 95.826 | 333.554 | 1,974 |
+| Previous | 20.673 | 45.755 | 70.719 | 86.973 | 118.955 | 1,858 |
+| Current | 21.289 | 44.094 | 71.989 | 89.697 | 103.956 | 729 |
+
+Mean throughput rose from 20.69 to 21.45 FPS (+3.7%). Deferred reads
+fell by 61.5%. Both pairs improved the median. The second pair regressed
+at p95 and p99. All four runs reported zero skipped GPU operations,
+stale submissions and sync timeouts. All 3,200 intervals missed 60 Hz.
+
+In the two current runs the first 100 intervals averaged 15.48 and
+13.86 FPS. The remaining 700 reached 22.92 and 23.05 FPS. The worst
+interval ended at present 3,885 in three runs and 3,892 in the fourth.
+Draw counts varied from 1.10 to 1.12 million per run. This short route
+includes time standing still. The [older windowed forest tests](limitations.md#direct-launch-on-wayland)
+used a different save, display settings and audio.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

@@ -31,6 +31,8 @@ Giving each guest worker a [separate physical core](docs/research.md#separate-ph
 and [reducing GPU waits](docs/research.md#compute-writes-in-the-starting-room)
 both helped. Keeping all mip levels when scaling removed 21 skipped draws.
 The test includes movement and time standing still after the cutscene.
+On a separate [outdoor route by the ladder](docs/research.md#kokiri-forest-ladder-after-the-autosave),
+the same GPU changes raised the average from 20.69 to 21.45 FPS.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`
