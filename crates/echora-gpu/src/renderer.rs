@@ -615,6 +615,7 @@ impl AddressedSpan {
 /// Discontiguous byte ranges packed back-to-back in the same imported buffer.
 struct PackedSpans {
     file: i32,
+    bounds: std::ops::Range<u64>,
     ranges: Vec<(u64, u64, u64)>,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
@@ -622,8 +623,23 @@ struct PackedSpans {
 }
 
 impl PackedSpans {
+    #[cfg(any(target_os = "linux", test))]
+    fn bounds(ranges: &[(u64, u64, u64)]) -> std::ops::Range<u64> {
+        // Sorted by start, but an earlier span can extend beyond the last.
+        ranges[0].0
+            ..ranges
+                .iter()
+                .map(|&(start, size, _)| start + size)
+                .max()
+                .unwrap()
+    }
+
     fn offset(&self, file: i32, start: u64, length: u64) -> Option<u64> {
-        if self.file != file {
+        // Reject unrelated groups without touching their range allocations.
+        if self.file != file
+            || start < self.bounds.start
+            || start.checked_add(length)? > self.bounds.end
+        {
             return None;
         }
         let after = self.ranges.partition_point(|&(known, ..)| known <= start);
@@ -5047,6 +5063,7 @@ impl Renderer {
                     if let Some(address) = self.buffer_address(buffer) {
                         Some(PackedSpans {
                             file,
+                            bounds: PackedSpans::bounds(&ranges),
                             ranges,
                             buffer,
                             memory,
@@ -10183,6 +10200,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_lookup_matches_reverse_search_across_gaps_and_overlaps() {
+        let ranges = vec![(8, 4, 0), (16, 24, 4), (20, 2, 28), (24, 4, 30)];
+        let group = PackedSpans {
+            file: 7,
+            bounds: PackedSpans::bounds(&ranges),
+            ranges,
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            address: 0,
+        };
+        for start in 0..48 {
+            for len in 0..32 {
+                let expected = group.ranges.iter().rev().find_map(|&(base, size, offset)| {
+                    (base <= start && start + len <= base + size).then(|| offset + (start - base))
+                });
+                assert_eq!(group.offset(7, start, len), expected, "{start} + {len}");
+                assert_eq!(group.offset(8, start, len), None);
+            }
+        }
+        assert_eq!(group.offset(7, 16, u64::MAX), None);
+    }
+
+    #[test]
     fn timing_keys_drop_frame_varying_words() {
         assert_eq!(
             item_key(
@@ -10796,6 +10836,10 @@ mod tests {
         use std::os::fd::{AsRawFd, FromRawFd};
 
         let Some(mut renderer) = renderer() else {
+            assert!(
+                std::env::var_os("ECHORA_REQUIRE_PACKED_DMA").is_none(),
+                "packed DMA test requires a Vulkan device"
+            );
             return;
         };
         let page = 4096;
@@ -10907,6 +10951,10 @@ mod tests {
         use std::os::fd::{AsRawFd, FromRawFd};
 
         let Some(mut renderer) = renderer() else {
+            assert!(
+                std::env::var_os("ECHORA_REQUIRE_PACKED_DMA").is_none(),
+                "packed DMA test requires a Vulkan device"
+            );
             return;
         };
         let page = 4096;

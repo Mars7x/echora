@@ -33,9 +33,10 @@ both helped. Keeping all mip levels when scaling removed 21 skipped draws.
 The test includes movement and time standing still after the cutscene.
 On a separate [outdoor route by the ladder](docs/research.md#kokiri-forest-ladder-after-the-autosave),
 the same GPU changes raised the average from 20.69 to 21.45 FPS.
-The latest [texture layout tests](docs/research.md#reusing-texture-layouts-during-replay)
-averaged 21.44 FPS on that route. Two [repeat runs](docs/research.md#selecting-the-last-byte-of-an-equal-word)
-with the original comparison code measured 19.81 and 21.11 FPS.
+Two recent [packed buffer runs](docs/research.md#looking-up-packed-gpu-buffers)
+averaged 21.79 FPS. The first 100 frames approaching the ladder ran at
+15.05 and 15.30 FPS. The amount of guest code executed varies between
+runs, so small changes in FPS are hard to attribute.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`

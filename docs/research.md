@@ -1181,6 +1181,50 @@ translated libraries and the shared guest library matched their initial
 hashes after restoration. The rebuilt runner's executable section
 matched too, though its full file hash changed.
 
+### Looking up packed GPU buffers
+
+The forest profile attributed 1.26% of replay samples to
+`Renderer::import_file`. It searches the packed groups before checking
+individual buffers. Each group now stores its lowest file offset and
+highest end so unrelated requests can skip the group's binary search.
+An earlier range can extend beyond the last. Overlapping ranges and
+holes inside those bounds still use the original search order.
+
+An isolated release build ran 200,000 lookups of 64 bytes each. Each
+group held 64 half-MiB ranges spaced 1 MiB apart. The requests were
+distributed across the full file, including gaps. Both versions gave
+the same sum of offsets.
+
+| Groups | Original ns/lookup | With bounds ns/lookup |
+| ---: | ---: | ---: |
+| 1 | 23.0 | 22.1 |
+| 8 | 78.8 | 24.5 |
+| 32 | 189.5 | 41.5 |
+| 128 | 763.9 | 79.8 |
+
+The ladder runs below cover presents 3,800–4,600. The first two are
+the restored runs above. We also tried lowering the submission limit
+from 100 to 80 on the original build.
+
+| Lookup | Items | FPS | Submissions | µs/draw | Replay s | Slot reuse s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 100 | 19.807 | 15,203 | 13.242 | 26.156 | 1.803 |
+| Original | 100 | 21.105 | 15,152 | 12.499 | 25.384 | 0.326 |
+| Original | 80 | 21.623 | 17,152 | 12.487 | 24.346 | 0.443 |
+| With bounds | 100 | 21.611 | 14,986 | 12.302 | 24.193 | 0.325 |
+| With bounds | 100 | 21.974 | 14,813 | 12.074 | 23.847 | 0.270 |
+
+Both runs with bounds passed the replay checks and exceeded 16.67 ms
+on all 800 intervals. Thread 85 executed 40.41 and 36.76 billion guest
+instructions. That variation makes it hard to isolate a gameplay gain.
+We kept the cheaper lookup and left the limit at 100. The single run
+at 80 required more submissions and fell within the range of earlier
+100-item runs. The forest checkpoint still matched its checksum.
+
+The [packed buffer tests](development.md#testing-packed-gpu-buffers)
+passed on the Radeon. The measured runner's SHA-256 was
+`69746297b99647246ec37378d404adee8a2fe5426f5e7fa4a7f93aba61085dc9`.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

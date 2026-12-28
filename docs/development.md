@@ -162,6 +162,19 @@ moving scene with image capture disabled.
 | `ECHORA_PC_STACKS=LO-HI` | Record the guest return chain of samples whose PC is in that range (`pc_stacks` in the report). |
 | `ECHORA_PC_SAMPLES_FROM=N` | Sample guest PCs only from presented frame N on. |
 
+## Testing packed GPU buffers
+
+On Linux, run the two DMA tests on a Vulkan device with access to
+`/dev/udmabuf`. The flag makes missing device or import support fail
+the tests. They check that a GPU write reaches the backing file and
+that packed ranges retain their offsets until release.
+
+```sh
+ECHORA_REQUIRE_PACKED_DMA=1 cargo test -p echora-gpu --lib dma_spans
+```
+
+The `packed_lookup_matches_reverse_search` test also runs without a GPU.
+
 ## Repeatable gameplay benchmarks
 
 From the checkout root, prepare the game once and build the timing tool.
