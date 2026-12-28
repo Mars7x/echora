@@ -403,6 +403,7 @@ impl Renderer {
         let mut wanted: Vec<(u32, u32, u64)> = Vec::new();
         let mut kinds = Vec::new();
         let mut targets = Vec::new();
+        let mut complete = true;
         for entry in entries.iter() {
             if entry.texture >= TEXTURE_POOL_CAPACITY || entry.sampler >= SAMPLER_POOL_CAPACITY {
                 self.stat("stat: texture pool entries past capacity", 1);
@@ -447,12 +448,18 @@ impl Renderer {
                 ));
                 self.stat("stat: texture pool integer entries", 1);
             }
+            let mut resolved_all = true;
             let mut view_mask = 0;
             for (kind, array) in arrays(shape, integer) {
-                // A type the texture has no view of stays null.
+                // Leave an unavailable view null for this bind. A later
+                // bind can provide missing texels with the same revision,
+                // so neither cache may retain a partial result.
                 let Ok(view) =
                     self.texture_view_swizzled(&entry.source, kind, &entry.sampler_state)
                 else {
+                    self.stat("stat: texture pool views unavailable", 1);
+                    resolved_all = false;
+                    complete = false;
                     continue;
                 };
                 self.check_sampler_view(&entry.sampler_state, view)?;
@@ -460,7 +467,7 @@ impl Renderer {
                 view_mask |= 1 << array;
             }
             kinds.push((entry.texture, numeric, view_mask));
-            if let Some(upload) = identity {
+            if resolved_all && let Some(upload) = identity {
                 let resolved = ResolvedEntry {
                     upload: upload.retained(),
                     texture_epoch: self.texture_epoch,
@@ -597,6 +604,10 @@ impl Renderer {
             }
         }
         pool.write_entries(&self.gpu.device, &changed);
+        if !complete {
+            self.pool_cache = None;
+            return Ok(set);
+        }
         let mut identities = self
             .pool_cache
             .take()
@@ -974,7 +985,29 @@ mod tests {
                 .into(),
             },
         };
+        // A reference without its original texels cannot build a view
+        // on a cold renderer. The same revision can arrive with data later.
+        renderer
+            .bind_pool(&vec![entry(Arc::default())].into())
+            .unwrap();
+        assert!(
+            !renderer
+                .texture_pool
+                .as_ref()
+                .unwrap()
+                .written
+                .contains_key(&(binding::SAMPLED_2D, 1))
+        );
+        assert_eq!(renderer.counted("stat: texture pool views unavailable"), 2);
         renderer.bind_pool(&vec![entry(texels)].into()).unwrap();
+        assert!(
+            renderer
+                .texture_pool
+                .as_ref()
+                .unwrap()
+                .written
+                .contains_key(&(binding::SAMPLED_2D, 1))
+        );
         assert!(
             released.upgrade().is_none(),
             "an old pool entry retained texels after upload"

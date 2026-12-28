@@ -1974,6 +1974,36 @@ Neither run skipped GPU work, submitted stale lists or timed out on
 sync. All 2,400 intervals exceeded 16.67 ms. One pair cannot establish
 a gameplay speedup.
 
+### Retrying unavailable texture pool views
+
+Texture pool cache keys include the image revision and layout. They
+deliberately omit the upload bytes so the host can release them once
+Vulkan has the image. On a cold renderer a reference with released
+texels could leave both the 2D and array views null. The pool cached
+that incomplete descriptor list and the corresponding entry. Supplying
+the same revision with its bytes then left the 2D descriptor missing.
+
+We reproduced this sequence on Radeon in
+`resolved_pool_entry_reuses_descriptors_without_retaining_host_texels`.
+After the fix it counts two initial failures, creates the missing 2D
+descriptor on the next bind and still releases the host bytes. Neither
+cache stores an incomplete result. Other fully resolved entries remain
+eligible for reuse. The initial bind still leaves unavailable views null.
+
+| Route | FPS | p95 ms | Replay s | Entries reused | Views unavailable |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 22.280 | 63.829 | 23.073 | 977,643 | 0 |
+| Room | 23.495 | 49.453 | 32.440 | 1,012,460 | 0 |
+
+These single runs used cached shader binaries in both windows. The
+forest ran at 15.647 FPS on approach and 23.717 FPS thereafter. Across
+2,479,925 draws neither window hit the failure tracked by
+`stat: texture pool views unavailable`. The test establishes the
+correction, but the routes show no evidence linking this failure to
+the reported foliage defects. All 2,400 intervals exceeded 16.67 ms.
+Neither route skipped GPU work, submitted stale lists or timed out on
+sync. Both checkpoint checksums matched.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

@@ -156,6 +156,9 @@ synthetic fixtures and runs without the game files.
   an explicit mapping on the view. Rebinding a bindless texture slot clears
   image views left by the previous texture’s shape or numeric type. A Vulkan
   regression checks a float-to-integer replacement and the neighboring slot.
+  [Unavailable pool views](research.md#retrying-unavailable-texture-pool-views)
+  stay null for the current bind. The next bind retries them even if
+  the image revision is unchanged.
   A reset sampler builder uses linear minification and magnification, repeat
   addressing and LOD limits of 0 to 1000. The guest getters and registered
   Vulkan samplers share defaults verified against the guest SDK. Float and
