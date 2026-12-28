@@ -73,8 +73,20 @@ import json
 import sys
 
 with open(sys.argv[1]) as report:
-    nvn = json.load(report)["nvn"]
-skips = sum(count for note, count in nvn["gpu_notes"].items() if "skipped:" in note)
+    data = json.load(report)
+nvn = data["nvn"]
+notes = nvn["gpu_notes"]
+lock = data.get("thread_model", {}).get("scheduler", {}).get("parallel_lock", {})
+# These timers overlap across threads. Keep them separate from frame times.
+for label, micros in [
+    ("GPU replay", notes.get("stat: replay thread us")),
+    ("Memory pool wait", notes.get("stat: replay finished us for nvnMemoryPoolFinalize")),
+    ("Texture checks", notes.get("stat: texture check microseconds")),
+    ("Worker lock waits combined", lock.get("wait_us")),
+]:
+    if micros is not None:
+        print(f"{label} {micros / 1_000_000:.3f} s over the measured window")
+skips = sum(count for note, count in notes.items() if "skipped:" in note)
 stale = nvn["stale_command_submissions"]
 timeouts = sum(nvn["sync_timeouts"].values())
 print(f"Skipped GPU operations {skips}, stale submissions {stale}, sync timeouts {timeouts}")

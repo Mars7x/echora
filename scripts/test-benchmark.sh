@@ -28,7 +28,15 @@ nvn = dict(presented_frames=5600, present_timestamps_us=list(range(5600)),
            stale_command_submissions=int(case == "stale"),
            sync_timeouts={"0x1": 1} if case == "timeout" else {})
 with open("synthetic report.json", "w") as f:
-    json.dump({"nvn": nvn}, f)
+    data = {"nvn": nvn}
+    if case == "clean":
+        nvn["gpu_notes"].update({
+            "stat: replay thread us": 34_500_000,
+            "stat: replay finished us for nvnMemoryPoolFinalize": 0,
+            "stat: texture check microseconds": 1_123_456,
+        })
+        data["thread_model"] = {"scheduler": {"parallel_lock": {"wait_us": 20_000_000}}}
+    json.dump(data, f)
 PY
     exit 0
 fi
@@ -53,7 +61,11 @@ benchmark="$root/scripts/benchmark.sh"
 grep -qx original "start save/progress"
 test "$(find work -name pacing.txt -size +0c | wc -l)" -eq 2
 test "$(find work -name progress | wc -l)" -eq 2
-"$benchmark" --room clean "start save"
+"$benchmark" --room clean "start save" > output
+grep -Fxq 'GPU replay 34.500 s over the measured window' output
+grep -Fxq 'Memory pool wait 0.000 s over the measured window' output
+grep -Fxq 'Texture checks 1.123 s over the measured window' output
+grep -Fxq 'Worker lock waits combined 20.000 s over the measured window' output
 for case in skip stale timeout; do
     if "$benchmark" --room "$case" "start save" > output 2>&1; then exit 1; fi
     grep -q 'Room replay failed validation' output

@@ -210,6 +210,13 @@ stale command submissions or sync timeouts. The pacing file and report
 remain available for diagnosis. The general range mode still accepts
 runs with these diagnostics.
 
+When the counters are available, the room preset also prints total seconds
+spent on GPU replay, waiting for replay before freeing a memory pool,
+checking textures and waiting for the machine lock across all workers.
+Texture checks can run during replay, and several workers can wait at
+once. Compare each counter across runs of the same length. Adding them
+together would count some time more than once.
+
 For a before-and-after graphics measurement, use the same game data,
 driver, settings and warmed shader cache. Run each build through the same
 scene, alternating builds on the same boot. For the forest in the supported
