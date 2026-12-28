@@ -588,6 +588,27 @@ and did not recur on the shorter run. Its cause is unresolved. Across
 all four runs, none of the 800 village intervals from 3,800 to 4,600
 met the 16.67 ms budget. These measurements support keeping the ring.
 
+### Preserving newer CPU writes
+
+When a GPU write through the page table might overlap a resident buffer,
+the runtime excludes bytes the CPU has changed since the last upload.
+Previously it repeatedly split temporary vectors for every newer write.
+The runtime now searches the sorted write list for the first possible
+overlap, then yields the remaining gaps in order without allocating.
+
+The `uncovered_ranges_keep_exactly_the_bytes_without_newer_writes` test
+checks all 256 write masks over eight bytes and all 45 ordered subranges,
+including empty requests, against a byte-by-byte reference.
+
+A local optimized Rust test compared the old and new functions in
+alternating order over ten rounds during compilation. Each write occupied
+the first 16 bytes of a 32-byte stride. The request covered all strides
+and 16 more bytes. Both functions produced the same gaps. With 16 writes,
+the upper median time per operation fell from 5,642 ns to 30 ns. With
+64 writes it fell from 70,051 ns to 106 ns. These synthetic timings
+exclude GPU waits and guest memory transfers. The frequency of this
+pattern in gameplay remains unmeasured.
+
 ### Cancelled image readbacks
 
 When a target is reused or discarded, the renderer cancels its pending

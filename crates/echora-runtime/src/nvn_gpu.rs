@@ -9226,19 +9226,8 @@ impl Nvn {
                     // Ranges the CPU wrote since (flushed, not yet uploaded)
                     // are newer in guest memory: the mirror's bytes there
                     // are older and stay on the GPU.
-                    let mut pieces = vec![piece];
-                    for newer in &pool.guest_dirty {
-                        pieces = pieces
-                            .into_iter()
-                            .flat_map(|piece| {
-                                let mut left = vec![piece.clone()];
-                                remove_range(&mut left, newer.clone());
-                                left
-                            })
-                            .collect();
-                    }
-                    for piece in pieces {
-                        pool.forget_reports(piece.clone());
+                    for piece in uncovered_ranges(piece, &pool.guest_dirty) {
+                        ResidentPool::invalidate_reports(&mut pool.reports, piece.clone());
                         add_range(&mut pool.gpu_dirty, piece.clone());
                         add_range(&mut backend.dirty_index.get_mut().1, piece);
                     }
@@ -14405,15 +14394,21 @@ impl ResidentPool {
     /// Any overlapping write breaks the proof, even an unaligned one.
     /// No cost proportional to pool size on a large flush.
     fn forget_reports(&mut self, bytes: std::ops::Range<u64>) {
-        if self.reports.is_empty() || bytes.is_empty() {
+        Self::invalidate_reports(&mut self.reports, bytes);
+    }
+
+    fn invalidate_reports(
+        reports: &mut super::FastMap<u64, (echora_gpu::SampleReport, u64)>,
+        bytes: std::ops::Range<u64>,
+    ) {
+        if reports.is_empty() || bytes.is_empty() {
             return;
         }
         if bytes.end - bytes.start > 4096 {
-            self.reports
-                .retain(|&at, _| at >= bytes.end || at + 16 <= bytes.start);
+            reports.retain(|&at, _| at >= bytes.end || at + 16 <= bytes.start);
         } else {
             for at in (bytes.start & !15..bytes.end).step_by(16) {
-                self.reports.remove(&at);
+                reports.remove(&at);
             }
         }
     }
@@ -14537,6 +14532,30 @@ fn remove_range(ranges: &mut Vec<std::ops::Range<u64>>, range: std::ops::Range<u
     let end = remaining.len() - usize::from(remaining[1].is_empty());
     ranges.splice(low..high, remaining[first..end].iter().cloned());
     true
+}
+
+/// Return the gaps in a sorted, disjoint list, clipped to the request.
+/// Skip earlier writes, then visit each overlapping write at most once.
+fn uncovered_ranges(
+    mut request: std::ops::Range<u64>,
+    writes: &[std::ops::Range<u64>],
+) -> impl Iterator<Item = std::ops::Range<u64>> + '_ {
+    let first = writes.partition_point(|write| write.end <= request.start);
+    let mut pending = writes[first..].iter();
+    std::iter::from_fn(move || {
+        while !request.is_empty() {
+            let start = request.start;
+            let Some(write) = pending.next().filter(|write| write.start < request.end) else {
+                request.start = request.end;
+                return Some(start..request.end);
+            };
+            request.start = write.end;
+            if start < write.start {
+                return Some(start..write.start);
+            }
+        }
+        None
+    })
 }
 
 /// The parts of a sorted list of disjoint ranges inside `range`.
@@ -14792,6 +14811,27 @@ mod range_tests {
         assert_eq!(dispatch_word(&bytes, 0, true), Some(0xabab_abab));
         assert_eq!(dispatch_word(&bytes, 16, true), Some(0xabab_abab));
         assert_eq!(dispatch_word(&bytes, 20, true), None);
+    }
+
+    #[test]
+    fn uncovered_ranges_keep_exactly_the_bytes_without_newer_writes() {
+        for mask in 0u32..256 {
+            let mut writes = Vec::new();
+            for at in 0..8 {
+                if mask & (1 << at) != 0 {
+                    add_range(&mut writes, at..at + 1);
+                }
+            }
+            for start in 0..=8 {
+                for end in start..=8 {
+                    let gaps: Vec<_> = super::uncovered_ranges(start..end, &writes).collect();
+                    assert!(gaps.iter().all(|gap| !gap.is_empty()));
+                    assert!(gaps.windows(2).all(|pair| pair[0].end < pair[1].start));
+                    let expected = (start..end).filter(|at| mask & (1 << at) == 0);
+                    assert!(gaps.into_iter().flatten().eq(expected));
+                }
+            }
+        }
     }
 
     #[test]
