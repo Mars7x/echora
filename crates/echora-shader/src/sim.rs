@@ -11650,6 +11650,92 @@ mod tests {
     }
 
     #[test]
+    fn global_alignment_guards_the_last_guest_page_even_on_cache_hits() {
+        use echora_shader_abi::PUSH_PAGE_TABLE_OFFSET;
+
+        // Map one guest page. The following device bytes belong to
+        // another allocation and must never be read or overwritten.
+        let (table, page) = (0x2000_0000u64, 0x3000_0000u64);
+        let mut push = vec![0u8; 128];
+        let at = PUSH_PAGE_TABLE_OFFSET as usize;
+        push[at..at + 8].copy_from_slice(&table.to_le_bytes());
+        push[at + 8..at + 12].copy_from_slice(&0x10u32.to_le_bytes());
+        push[at + 12..at + 16].copy_from_slice(&1u32.to_le_bytes());
+        let mut bytes = vec![0x55; 4096 + 16];
+        bytes[4096..].fill(0xaa);
+        let inputs = Inputs {
+            workgroup_count: [1, 1, 1],
+            push,
+            memory: BTreeMap::from([(table, page.to_le_bytes().to_vec()), (page, bytes)]),
+            ..Inputs::default()
+        };
+
+        for (size, width) in [(6, 16), (5, 8), (4, 4), (2, 2)] {
+            let load = |dst, offset| {
+                word(&[
+                    (0, 12, 0x381),
+                    (16, 8, dst),
+                    (24, 8, 4),
+                    (40, 24, offset),
+                    (72, 1, 1),
+                    (73, 3, size),
+                ])
+            };
+            let store = |offset| {
+                word(&[
+                    (0, 12, 0x386),
+                    (24, 8, 4),
+                    (32, 8, 8),
+                    (40, 24, offset),
+                    (72, 1, 1),
+                    (73, 3, size),
+                ])
+            };
+            let last = 4096 - width;
+            let bad = 4096 - width / 2;
+            let program = [
+                mov(4, 0x10000),
+                mov(5, 0),
+                mov(8, 1),
+                mov(9, 2),
+                mov(10, 3),
+                mov(11, 4),
+                // A separate base used only once exercises an uncached atomic.
+                mov(6, 0x10ffe),
+                mov(7, 0),
+                word(&[
+                    (0, 12, 0x3a8),
+                    (16, 8, 20),
+                    (24, 8, 6),
+                    (32, 8, 8),
+                    (72, 1, 1),
+                ]),
+                load(12, last),
+                load(16, bad),
+                store(bad),
+                store(0),
+                EXIT,
+            ];
+            let code: Vec<_> = program.into_iter().map(decode).collect();
+            let (translated, registers, _) =
+                translate_with_registers(&code, &Layout::workgroup([1, 1, 1])).unwrap();
+            assert_eq!(crate::spirv::tests::validate(&translated.spirv), None);
+            let report = Machine::new(&translated.spirv).simulate(&inputs);
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            let reg = |r| report.invocations[0][&registers[&r]][0] as u32;
+            assert_eq!(reg(20), 0, "misaligned atomic");
+            for lane in 0..width.div_ceil(4) as u8 {
+                assert_eq!(reg(12 + lane), if width == 2 { 0x5555 } else { 0x55555555 });
+                assert_eq!(reg(16 + lane), 0, "width {width}, word {lane}");
+            }
+            let mut expected = inputs.memory[&page].clone();
+            let values: Vec<_> = (1..=4u32).flat_map(u32::to_le_bytes).collect();
+            expected[..width as usize].copy_from_slice(&values[..width as usize]);
+            assert!(report.memory[&page] == expected, "store width {width}");
+        }
+    }
+
+    #[test]
     fn loads_relative_to_a_register_base_reuse_the_last_page_s_lookup_exactly() {
         use echora_shader_abi::{PAGE_SHIFT, PUSH_PAGE_TABLE_OFFSET};
         // MOV R4, base (0x10 pages up); MOV R5, 0; then LDG.E.64-address

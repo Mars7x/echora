@@ -1776,6 +1776,58 @@ matched the original SHA-256
 The experimental runner SHA-256 was
 `314dbf0be85a23d0b87263a15754401b3650e86518ccdbcc2a27248259816b40`.
 
+### Checking global shader accesses
+
+While investigating the [forest device loss](#replay-during-memory-pool-waits),
+we reproduced a separate problem in the shader simulator. A 16-byte
+global load starting eight bytes before the end of a mapped guest page
+could read into the next device allocation. A half-word access starting
+at the final byte could also request a bit field past the end of a word.
+The failed game report contains no instruction trace linking these
+cases to the Radeon fault.
+
+The simulator test places distinct bytes beyond the mapped page. It
+compares a valid load ending at the page boundary with a misaligned
+load and store for each width from two through sixteen bytes. It also
+checks an uncached atomic and a valid store. The translator checks the
+address on every access, including hits in the page cache. Misaligned
+loads and atomics return zero and leave memory unchanged. The shader
+still uses aligned word reads for individual bytes.
+
+Run `cargo test -p echora-shader --lib global_alignment` to repeat the
+test. The generated modules passed `spirv-val` for Vulkan 1.3. A local
+survey translated all 7,679 captured stages, including 131 mesh and six
+task stages. The survey checks translation coverage only.
+
+We alternated the forest and room presets three times on the same
+runner. The first pair populated the shader cache after the SPIR-V
+change. The files column counts shader binary files with modification
+times during the entire run, including startup. It gives an indication
+of cache activity without attributing any particular hitch to a compile.
+
+| Route | Pass | FPS | p95 ms | Max ms | Replay s | Pool wait s | Files |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | First | 16.981 | 72.655 | 1,086.615 | 33.514 | 17.507 | 640 |
+| Room | First | 23.084 | 50.400 | 125.385 | 32.960 | 9.920 | 38 |
+| Forest | Repeat 1 | 22.548 | 62.374 | 95.248 | 22.912 | 6.798 | 0 |
+| Room | Repeat 1 | 23.148 | 49.874 | 64.445 | 33.117 | 9.529 | 0 |
+| Forest | Repeat 2 | 21.854 | 65.744 | 381.710 | 23.725 | 7.634 | 5 |
+| Room | Repeat 2 | 23.438 | 49.228 | 66.738 | 32.451 | 8.670 | 0 |
+
+The two repeats averaged 22.20 FPS in the forest and 23.29 FPS in the
+room. Compared with the [previous averages](#updating-targets-only-for-related-memory-pools),
+the forest rose 0.31 FPS and the room fell 0.25 FPS. These small changes
+do not establish a speedup from the guard. Over the first 100 forest
+intervals the three runs averaged 6.241, 16.473 and 13.979 FPS
+respectively. Over the last 700 they reached 22.516, 23.801 and
+23.767 FPS.
+
+All six trials finished with zero skipped GPU operations, stale
+submissions or sync timeouts. All 7,200 intervals missed 16.67 ms.
+Both checkpoint checksums matched. The device loss did not recur in
+these runs. Its cause remains unresolved. Runner SHA-256 was
+`a97da5a4beb4e0f7121987367e1c774ea9efba0c63e8bae76c757945293dd86d`.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

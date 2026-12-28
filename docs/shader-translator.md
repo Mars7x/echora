@@ -65,10 +65,14 @@ That makes three goals first-class, next to correctness:
   table's address, `va_base >> 12` and the page count in bytes 112-128 of
   the push-constant block. A global access reads
   `table[(va >> 12) - base] + (va & 0xfff)`
-  through PhysicalStorageBuffer64. Accesses are naturally aligned (a
-  misaligned global access faults on the hardware) and at most 16 bytes, so
-  none crosses a page: the first byte's page decides. An unmapped or
-  out-of-range page reads 0 and drops writes.
+  through PhysicalStorageBuffer64. The built-in translator checks
+  natural alignment on global loads, stores and atomics, including
+  cached lookups and 16-byte copies to shared memory. With 4 KiB pages
+  and access widths of 1, 2, 4, 8 or 16 bytes, an aligned access stays
+  within the starting page. Echora treats a misaligned address like an
+  unmapped page. Reads return zero and writes have no effect. This
+  models a guest fault conservatively without raising an exception.
+  See the [page boundary test](research.md#checking-global-shader-accesses).
 - **Vertex pulling**: a vertex program fetches its generic inputs from
   guest memory itself, through the page table, so one translation serves
   every attribute format. Bytes 80-96 of the push-constant block

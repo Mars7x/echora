@@ -5,8 +5,8 @@
 //! give (`echora_shader_abi::PageTable`): its page's entry is the device
 //! address of that page, 0 for an unmapped one. An access outside the
 //! table or on an unmapped page reads zero and writes nothing. Shared and
-//! local accesses outside their array do the same. Accesses are naturally
-//! aligned and at most 16 bytes, so none crosses a page.
+//! local accesses outside their array do the same. Require natural alignment
+//! before issuing a global access so even a bad address stays on its page.
 
 use echora_shader_abi::{
     PAGE_SHIFT, PAGE_SIZE, PUSH_PAGE_TABLE, PUSH_PAGE_TABLE_OFFSET, PUSH_RESOLUTION_SCALE_OFFSET,
@@ -178,7 +178,7 @@ impl Emitter {
             uniform: None,
             offset: global_offset,
         };
-        let (values, _) = self.global_load(source, 4, enable, false)?;
+        let (values, _) = self.global_load(source, 16, enable, false)?;
         let target = Address {
             reg: Reg(shared),
             wide: false,
@@ -215,7 +215,14 @@ impl Emitter {
     ) -> Result<(), Unsupported> {
         let count = words(size).ok_or_else(|| unsupported(index, format!("load size {size}")))?;
         let (values, low_bits) = match space {
-            Space::Global => self.global_load(address, count, condition, strong)?,
+            Space::Global => {
+                let width = match size {
+                    0 | 1 => 1,
+                    2 | 3 => 2,
+                    _ => count * 4,
+                };
+                self.global_load(address, width, condition, strong)?
+            }
             Space::Shared | Space::Local => {
                 if !condition.is_true() {
                     return Err(unsupported(index, "predicated shared or local load"));
@@ -312,7 +319,8 @@ impl Emitter {
                 let not_three = self.constant64(!3);
                 let aligned = self.value(op::BITWISE_AND, u64, &[va, not_three]);
                 let scope = self.constant(SCOPE_DEVICE);
-                self.mapped(aligned, None, |e, device| {
+                let valid = self.global_alignment(va, if size < 2 { 1 } else { 2 }, None);
+                self.mapped(aligned, valid, |e, device| {
                     let (pointer, _) = e.device_pointer(device, 1);
                     update(e, pointer, scope, keep, bits);
                     Ok(())
@@ -420,7 +428,8 @@ impl Emitter {
         match space {
             Space::Global => {
                 let va = self.global_address(address);
-                self.mapped(va, None, |e, device| {
+                let valid = self.global_alignment(va, 4, None);
+                self.mapped(va, valid, |e, device| {
                     let pointer = if float {
                         let pointer = e.module.pointer(storage::PHYSICAL_STORAGE_BUFFER, e.f32);
                         e.value(op::CONVERT_U_TO_PTR, pointer, &[device])
@@ -779,6 +788,24 @@ impl Emitter {
         (page, base)
     }
 
+    /// A physical load or store promises its natural alignment to Vulkan.
+    /// Guard each access, even if the page lookup is cached. A misaligned
+    /// vector at a page edge could otherwise reach an unrelated allocation.
+    fn global_alignment(&mut self, va: u32, width: u32, enabled: Option<u32>) -> Option<u32> {
+        if width == 1 {
+            return enabled;
+        }
+        let low = self.value(op::U_CONVERT, self.u32, &[va]);
+        let mask = self.constant(width - 1);
+        let bits = self.value(op::BITWISE_AND, self.u32, &[low, mask]);
+        let zero = self.constant(0);
+        let aligned = self.value(op::I_EQUAL, self.bool, &[bits, zero]);
+        Some(match enabled {
+            Some(pred) => self.value(op::LOGICAL_AND, self.bool, &[pred, aligned]),
+            None => aligned,
+        })
+    }
+
     /// Looks up global address `va` and, where it is mapped and `extra`
     /// holds, runs `access` with the device address of `va`.
     pub(super) fn mapped(
@@ -916,18 +943,20 @@ impl Emitter {
     fn global_load(
         &mut self,
         address: Address,
-        count: u32,
+        width: u32,
         condition: Pred,
         strong: bool,
     ) -> Result<(Vec<u32>, u32), Unsupported> {
         let operands = access(strong);
         let va = self.global_address(address);
         let extra = (!condition.is_true()).then(|| self.read_predicate(condition));
+        let extra = self.global_alignment(va, width, extra);
+        let count = width.div_ceil(4);
         let results = self.result_variables(count);
         let u64 = self.u64();
         self.mapped(va, extra, |e, device| {
             // A sub-word load reads the aligned word that holds it.
-            let device = if count == 1 {
+            let device = if width < 4 {
                 let mask = e.constant64(!3);
                 e.value(op::BITWISE_AND, u64, &[device, mask])
             } else {
@@ -950,8 +979,9 @@ impl Emitter {
             .map(|result| self.value(op::LOAD, self.u32, &[result]))
             .collect();
         let low = self.value(op::U_CONVERT, self.u32, &[va]);
-        let three = self.constant(3);
-        let low_bits = self.value(op::BITWISE_AND, self.u32, &[low, three]);
+        // Even a suppressed half-word load must have a legal extraction shift.
+        let mask = self.constant(if width == 2 { 2 } else { 3 });
+        let low_bits = self.value(op::BITWISE_AND, self.u32, &[low, mask]);
         Ok((values, low_bits))
     }
 
@@ -966,7 +996,8 @@ impl Emitter {
         let operands = access(strong);
         let va = self.global_address(address);
         let count = values.len() as u32;
-        self.mapped(va, None, |e, device| {
+        let valid = self.global_alignment(va, count * 4, None);
+        self.mapped(va, valid, |e, device| {
             let (pointer, ty) = e.device_pointer(device, count);
             let value = if count == 1 {
                 values[0]

@@ -29,14 +29,16 @@ Here’s how two saved routes have changed on the same PC.
 
 | Gameplay at 1280 × 720 | Early FPS | Recent FPS | Gain |
 | --- | ---: | ---: | ---: |
-| [Starting room after the cutscene](docs/research.md#movement-in-the-starting-room) | 20.83 | [23.55](docs/research.md#updating-targets-only-for-related-memory-pools) | +2.71 |
-| [Kokiri Forest ladder after the autosave](docs/research.md#kokiri-forest-ladder-after-the-autosave) | 20.69 | [21.89](docs/research.md#updating-targets-only-for-related-memory-pools) | +1.20 |
+| [Starting room after the cutscene](docs/research.md#movement-in-the-starting-room) | 20.83 | [23.29](docs/research.md#checking-global-shader-accesses) | +2.46 |
+| [Kokiri Forest ladder after the autosave](docs/research.md#kokiri-forest-ladder-after-the-autosave) | 20.69 | [22.20](docs/research.md#checking-global-shader-accesses) | +1.51 |
 
 The room test includes movement and time standing still. The early run
 used a larger command budget and skipped 21 draws, now fixed. Each recent
-figure averages two runs. The early forest figure also averages two runs.
-Gains use unrounded measurements.
-Both comparisons span several changes, including [worker placement](docs/research.md#separate-physical-cores-for-guest-workers)
+figure averages two repeats after a first pass on each route.
+The early forest figure also averages two runs.
+The first forest pass averaged 16.98 FPS while the driver cache filled.
+Both repeats averaged about 23.8 FPS after the first 100 frames.
+These comparisons span several changes, including [worker placement](docs/research.md#separate-physical-cores-for-guest-workers)
 and [shorter GPU waits](docs/research.md#compute-writes-in-the-starting-room).
 The [GPU profiler](docs/research.md#timing-draws-across-submissions)
 adds overhead, so these figures use runs without per-command timestamps.
@@ -46,7 +48,7 @@ average barely changed. All 4,800 measured intervals exceeded 16.67 ms.
 
 A later [vertex input experiment](docs/research.md#reusing-vertex-input-tables)
 sped up setup in isolation. The forest held at 21.88 FPS and the room
-fell to 22.61 FPS, so we kept the build shown above.
+fell to 22.61 FPS, so we reverted the experiment.
 In [ten room runs](docs/research.md#why-the-starting-room-instruction-count-varies),
 longer waits to release GPU memory pools tracked slower frame rates.
 The profiler now excludes startup call stacks from the measured window.
@@ -61,6 +63,8 @@ They check for skipped GPU work, stale submissions and sync timeouts.
 A [forest experiment](docs/research.md#replay-during-memory-pool-waits)
 hit a Radeon GPU memory fault at present 3,893. We reverted that change.
 The benchmark keeps failed run reports separate from FPS results.
+The shader translator now checks [global memory alignment](docs/research.md#checking-global-shader-accesses)
+on each access. The cause of the Radeon fault remains open.
 See the
 [frame trace](docs/research.md#guest-and-replay-overlap) for how much
 time guest code and GPU replay spend running together.
