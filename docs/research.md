@@ -1554,6 +1554,57 @@ The experimental runner SHA-256 was
 After restoration all generated region sources, six translated libraries,
 the shared guest library and the runner matched their original hashes.
 
+### Reusing decoded raster settings
+
+On the first room control above, 1,523 of 1,604 memory pool
+finalizations waited for pending replay. The waits totaled 9.34 s,
+overlapping replay. Removing a pool can invalidate memory needed by
+queued commands. We kept that ordering and looked for repeated work
+in the commands themselves.
+
+Each queue already stores the latest raster commands and their decoded
+settings. When a command binds the same immutable snapshot to the same
+key again, replay now updates the recorded arguments and keeps the
+decoded fields. The command name, scalar and vector arguments and
+captured data still follow the latest call. Each blend target has its
+own key. Color enables and channel masks remain independent of the
+blend factors.
+
+Temporary counters sampled every 100,000 raster binds on the forest
+route. Between the first sample after present 3,800 and the last before
+4,600, 733,066 of 1.4 million binds (52.4%) reused the current snapshot.
+
+A local optimized Rust harness ran the two binding implementations over
+1,000 passes of 256 groups of six commands. Each group bound color,
+channel mask, depth/stencil, blend, polygon and multisample settings.
+The table shows nanoseconds per bind in run order. Distinct snapshots
+held equal values so only the shared allocation could trigger reuse.
+
+| Consecutive copies per group | Original | Reuse | Reuse | Original |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 113.24 | 106.78 | 105.56 | 107.57 |
+| 2 | 102.73 | 63.37 | 63.43 | 106.56 |
+| 256 | 96.59 | 18.51 | 18.57 | 96.61 |
+
+With counters removed, the two presets gave the following results.
+The controls are the previous layout runs above.
+
+| Route | Binding | FPS | p95 ms | Replay s | Pool wait s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Original | 21.679 | 65.111 | 23.920 | 7.531 |
+| Forest | Reuse | 21.842 | 67.556 | 23.245 | 7.839 |
+| Room | Original | 23.140 | 49.616 | 33.906 | 9.342 |
+| Room | Original | 22.894 | 50.569 | 34.262 | 9.915 |
+| Room | Reuse | 22.902 | 50.380 | 34.134 | 9.889 |
+
+The forest run spent less time in replay but had a higher 95th
+percentile frame time. The room results overlap. We saw a cheaper
+repeated bind without a clear change in overall gameplay speed.
+Both new runs missed the frame budget on every interval and reported
+zero skipped GPU operations, stale submissions and sync timeouts.
+Both checkpoints retained their checksums. The runner SHA-256 was
+`fdfcc7a0cdd1ba179c2acec7f3ae55fe05d494eadbc1f7d35f7436d2acdd78b6`.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

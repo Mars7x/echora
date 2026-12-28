@@ -7074,7 +7074,12 @@ impl Nvn {
                         | "BindMultisampleState"
                         | "BindColorState"
                         | "BindChannelMaskState"
-                        | "BindBlendState" => self.render.raster.bind(rest, command),
+                        | "BindBlendState" => {
+                            self.render
+                                .raster
+                                .bind(rest, command, &mut self.render.state);
+                            return Ok(());
+                        }
                         // BindProgram(cmd, program, stage bits): a program
                         // replaces the stages its bits name (inferred).
                         "BindProgram" => {

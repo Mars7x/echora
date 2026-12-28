@@ -40,8 +40,9 @@ Both comparisons span several changes, including [worker placement](docs/researc
 and [shorter GPU waits](docs/research.md#compute-writes-in-the-starting-room).
 The [GPU profiler](docs/research.md#timing-draws-across-submissions)
 adds overhead, so these figures use runs without per-command timestamps.
-A later run with [faster checks for pending GPU writes](docs/research.md#checking-for-pending-gpu-writes)
-averaged 21.68 FPS in the forest, within the earlier range.
+With [raster settings reused across commands](docs/research.md#reusing-decoded-raster-settings),
+the latest runs averaged 22.90 FPS in the room and 21.84 FPS in the
+forest. Both are within the earlier range.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`

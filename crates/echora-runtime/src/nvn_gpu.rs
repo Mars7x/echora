@@ -2133,7 +2133,13 @@ impl RasterBindings {
         })
     }
 
-    pub(super) fn bind(&mut self, kind: &'static str, command: &Command) -> &'static str {
+    pub(super) fn bind(
+        &mut self,
+        kind: &'static str,
+        command: &Command,
+        state: &mut super::FastMap<&'static str, Command>,
+    ) {
+        use std::collections::hash_map::Entry;
         static EMPTY: BTreeMap<String, super::Args> = BTreeMap::new();
         let props = command.states.first().unwrap_or(&EMPTY);
         let value = |name: &str, default| props.get(name).map_or(default, |args| args.x[0]);
@@ -2141,6 +2147,36 @@ impl RasterBindings {
             ($name:literal, $($slot:literal),*) => {
                 [$(concat!($name, "/", $slot)),*]
             };
+        }
+        let (key, slot) = if kind == "BindBlendState" {
+            let slot = value("BlendTarget", 0);
+            let key = if slot < MAX_COLOR_TARGETS as u64 {
+                keys!("BindBlendState", 0, 1, 2, 3, 4, 5, 6, 7)[slot as usize]
+            } else {
+                bind_key(kind, None, slot)
+            };
+            (key, slot)
+        } else {
+            (kind, 0)
+        };
+        // Each key owns disjoint raster fields, including blend factors,
+        // enables and channel masks. Rebinding the same immutable snapshot
+        // only changes the arguments visible in diagnostic command dumps.
+        match state.entry(key) {
+            Entry::Occupied(mut entry) if entry.get().states.ptr_eq(&command.states) => {
+                let previous = entry.get_mut();
+                previous.name = command.name;
+                previous.x = command.x;
+                previous.v = command.v;
+                previous.captured.clone_from(&command.captured);
+                return;
+            }
+            Entry::Occupied(mut entry) => {
+                entry.insert(command.clone());
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(command.clone());
+            }
         }
         match kind {
             "BindPolygonState" => {
@@ -2175,15 +2211,12 @@ impl RasterBindings {
                 }
             }
             "BindBlendState" => {
-                let slot = value("BlendTarget", 0);
                 if slot < MAX_COLOR_TARGETS as u64 {
                     self.bind_blend(slot as usize, props);
                 }
-                return bind_key(kind, None, slot);
             }
             _ => unreachable!(),
         }
-        kind
     }
 
     /// A blend bind replaces only the selected target's factors and equations.
@@ -18036,6 +18069,59 @@ mod target_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn repeated_raster_snapshots_keep_latest_arguments_and_separate_blend_slots() {
+        let mut raster = super::RasterBindings::default();
+        let mut state = Default::default();
+        let blend = |slot, src| {
+            let mut cmd = Command {
+                name: "nvnCommandBufferBindBlendState",
+                x: [0; 8],
+                v: [0; 8],
+                captured: Vec::new(),
+                states: Default::default(),
+            };
+            cmd.states = vec![BTreeMap::from([
+                (
+                    "BlendTarget".into(),
+                    Args {
+                        x: [slot, 0, 0, 0],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "BlendFunc".into(),
+                    Args {
+                        x: [src, 6, 2, 1],
+                        ..Default::default()
+                    },
+                ),
+            ])]
+            .into();
+            cmd
+        };
+        let mut first = blend(3, 5);
+        let kind = "BindBlendState";
+        raster.bind(kind, &first, &mut state);
+        let saved = raster.blends[3];
+        raster.bind(kind, &blend(1, 16), &mut state);
+        first.x[1] = 42;
+        first.v[2] = 17;
+        first.captured.push(11);
+        raster.bind(kind, &first, &mut state);
+        let latest = &state["BindBlendState/3"];
+        assert_eq!(latest.x, first.x);
+        assert_eq!(latest.v, first.v);
+        assert_eq!(latest.captured, first.captured);
+        assert_eq!(raster.blends[3], saved);
+        assert_eq!(raster.unknown_factors, [(1, [16, 6, 2, 1])]);
+        raster.bind(kind, &blend(3, 16), &mut state);
+        assert_ne!(raster.blends[3], saved);
+        raster.bind(kind, &first, &mut state);
+        assert_eq!(raster.blends[3], saved);
+        assert_eq!(raster.unknown_factors, [(1, [16, 6, 2, 1])]);
     }
 
     #[test]
