@@ -9755,6 +9755,13 @@ impl Nvn {
             );
             self.new_pools.extend(unshared);
         }
+        let private_aliases = self.indexed_pool_ranges().private_aliases;
+        if private_aliases != 0 {
+            self.gpu.as_mut().unwrap().stat(
+                "stat: private pool mappings sharing larger buffers",
+                private_aliases as u64,
+            );
+        }
         let mut pools: Vec<_> = self
             .indexed_pool_ranges()
             .page_pools
@@ -10067,7 +10074,15 @@ impl Nvn {
                     None => None,
                 }
             } else {
-                self.resident_pool_binding(core, base, backing_size)?;
+                // Use this allocation's exact key. A covering pool found
+                // by guest address can have a different resident buffer.
+                self.bind_resident_allocation(
+                    core,
+                    base,
+                    backing_size,
+                    false,
+                    (base, backing_size, flags),
+                )?;
                 let backend = self.gpu.as_mut().unwrap();
                 if let Some(pool) = backend.resident.get_mut(&base) {
                     pool.reports.clear();
@@ -11495,6 +11510,18 @@ impl Nvn {
         }) else {
             return Ok(None);
         };
+        self.bind_resident_allocation(core, guest, length, overwritten, (base, size, flags))
+            .map(Some)
+    }
+
+    fn bind_resident_allocation(
+        &mut self,
+        core: &mut Guest,
+        guest: u64,
+        length: u64,
+        overwritten: bool,
+        (base, size, flags): (u64, u64, u64),
+    ) -> Result<(vk::Buffer, u64), String> {
         // A CPU-uncached pool is coherent on the console: the CPU writes it
         // without flushing (a list it builds for a GPU pass to walk). Its
         // copy here takes the CPU's bytes for the bound range before each
@@ -11614,7 +11641,7 @@ impl Nvn {
                 },
             )?;
         }
-        Ok(Some((buffer, guest - base)))
+        Ok((buffer, guest - base))
     }
 
     /// ResetCounter(SAMPLES_PASSED) on the GPU (`Renderer::samples_reset`).
@@ -19515,6 +19542,69 @@ mod pool_tests {
             ]
         );
         assert!(carry_page_mappings(&old, &mut [], 10, 1).0.is_empty());
+    }
+
+    #[test]
+    fn private_aliases_keep_the_same_live_buffer_when_the_larger_pool_is_mapped_last() {
+        let Ok(Some(backend)) = Backend::create(None) else {
+            return;
+        };
+        if !backend.renderer.gpu.buffer_device_address {
+            return;
+        }
+        use echora_guest::memory::{Memory, READ, STATE_NORMAL, WRITE};
+        use echora_shader_abi::PAGE_SIZE;
+        let mut nvn = Nvn {
+            gpu: Some(backend),
+            gpu_checked: true,
+            ..Nvn::default()
+        };
+        let mut memory = Memory::new(1 << 39);
+        let resident = 0x10_0000;
+        memory
+            .map(
+                resident,
+                2 * PAGE_SIZE,
+                READ | WRITE,
+                STATE_NORMAL,
+                "resident pool",
+            )
+            .unwrap();
+        for (object, size, gpu) in [
+            (0x20_0000, PAGE_SIZE, 0x10_0000_0000),
+            (0x20_0100, 2 * PAGE_SIZE, 0x10_0000_0000 + PAGE_SIZE),
+        ] {
+            let args = |x| Args {
+                x,
+                ..Default::default()
+            };
+            nvn.initialize(
+                object,
+                "MemoryPool",
+                BTreeMap::from([
+                    ("Storage".into(), args([resident, size, 0, 0])),
+                    ("Flags".into(), args([0x21, 0, 0, 0])),
+                ]),
+            )
+            .unwrap();
+            nvn.objects
+                .get_mut(&object)
+                .unwrap()
+                .state
+                .insert("GpuAddress".into(), args([gpu, 0, 0, 0]));
+        }
+        let mut cpu = echora_guest::cpu::Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: Some(0),
+        };
+        nvn.page_table(&mut guest).unwrap();
+        let backend = nvn.gpu.as_ref().unwrap();
+        let entries = backend.renderer.page_table_entries();
+        let live = backend.renderer.resident_address(resident).unwrap();
+        // Inspect addresses only. Never dispatch through a retired buffer.
+        assert_eq!(&entries[..3], &[live, live, live + PAGE_SIZE]);
     }
 
     #[test]

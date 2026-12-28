@@ -1172,6 +1172,8 @@ struct PoolRanges {
     epoch: Option<u64>,
     entries: Vec<PoolRange>,
     page_pools: Vec<PagePool>,
+    private_sizes: FastMap<u64, u64>,
+    private_aliases: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -8451,6 +8453,26 @@ impl Nvn {
                         size,
                         flags: backing.flags,
                     });
+                }
+            }
+        }
+        // Resident buffers are keyed by storage base. Choose their size
+        // before emitting any device addresses, including virtual aliases.
+        // Changing the common size also invalidates carried page mappings.
+        index.private_sizes.clear();
+        index.private_aliases = 0;
+        for pool in &index.page_pools {
+            if pool.flags & 6 == 0 {
+                let size = index.private_sizes.entry(pool.base).or_default();
+                *size = (*size).max(pool.backing_size);
+            }
+        }
+        for pool in &mut index.page_pools {
+            if pool.flags & 6 == 0 {
+                let size = index.private_sizes[&pool.base];
+                if size > pool.backing_size {
+                    pool.backing_size = size;
+                    index.private_aliases += 1;
                 }
             }
         }

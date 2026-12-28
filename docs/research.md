@@ -2134,6 +2134,62 @@ checks that the first report survives. Markers indicate GPU progress
 and cannot identify the faulting instruction. They were off for both
 timed runs.
 
+### Reusing draw input checks
+
+We tried caching the newest submission that might write each draw input.
+The cache held 32 exact guest ranges. Mapping changes discarded all
+entries, and every new write invalidated the answers even within one
+submission. The baseline was `8afcb74`. Each repeat used the same
+experimental binary as the preceding cached run.
+
+| Route | Build | FPS | p95 ms | Replay s | Cache hits | Shared span lookups |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Room | Baseline | 23.283 | 49.295 | 33.523 | 0 | 17,952,495 |
+| Room | Cached | 22.914 | 50.266 | 34.105 | 10,826,409 | 7,232,985 |
+| Room | Repeat | 23.209 | 50.567 | 32.888 | 10,762,702 | 7,218,216 |
+| Forest | Baseline | 21.889 | 65.951 | 23.610 | 0 | 14,634,829 |
+| Forest | Cached | 22.186 | 63.806 | 23.321 | 8,964,183 | 5,626,581 |
+| Forest | Repeat | 21.668 | 70.757 | 23.757 | 9,133,813 | 5,597,233 |
+
+The first cached forest run spent 85 ms compiling one program from
+SPIR-V. The repeat compiled none and still ran slower than the baseline.
+The room repeat saved 0.635 seconds of replay time but ended slightly
+below baseline FPS. Both routes avoided about 60% of shared span
+lookups without a consistent frame time improvement. We removed the
+cache. All four experimental runs finished without skipped GPU work,
+stale submissions, sync timeouts or missing texture views.
+
+### Private pools sharing a storage base
+
+A Radeon regression test maps one page followed by two pages from the
+same guest storage at different GPU addresses. Mapping the second pool
+retired the first buffer. The first entry in the new table still pointed
+at that retired buffer. The test inspects the addresses without running
+a shader through them.
+
+The pool index now chooses the largest private backing size at each
+storage base before emitting any addresses. Each direct or virtual
+mapping retains its own length. When the common size changes, the
+affected mappings are rebuilt. The page table now binds the allocation
+by its own base instead of searching for any pool covering those bytes.
+The test confirms that both mappings start at the live buffer and the
+second page follows it by 4,096 bytes.
+
+| Route | FPS | p95 ms | Draws | Replay s | Pool wait s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Room | 23.178 | 49.718 | 1,371,270 | 32.960 | 9.321 |
+| Forest | 22.022 | 65.107 | 1,096,511 | 23.192 | 7.820 |
+
+Neither measured window recorded a private mapping sharing a larger
+buffer. This leaves the Radeon fault at present 3,893 unresolved.
+The forest reached 15.124 FPS on approach and 23.557 afterward. Its
+slowest frame took 108.117 ms at present 3,890. All 2,400 intervals
+exceeded 16.67 ms. Replay alone averaged 20.60 ms per room frame and
+28.99 ms per forest frame. Pool waits overlap replay and cannot be
+added to those times. Neither run recorded skipped GPU work, stale
+submissions, sync timeouts, missing views or SPIR-V compilations.
+Both save checksums matched.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

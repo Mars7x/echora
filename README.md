@@ -60,12 +60,15 @@ Grouping consecutive bindings left both routes within their earlier FPS ranges.
 [Sharing uniform uploads](docs/research.md#sharing-uniform-uploads-within-one-draw)
 saved about 600,000 copies per run without improving frame rates, so
 we kept the previous upload path.
+[Caching draw input checks](docs/research.md#reusing-draw-input-checks)
+eliminated about 60% of shared memory lookups. Neither route showed
+a repeatable FPS gain, so we removed the cache.
 
 Echora now [retries missing texture views](docs/research.md#retrying-unavailable-texture-pool-views)
 when the image data arrives. The renderer also [counts only newly allocated
 descriptor sets](docs/research.md#counting-allocated-descriptor-sets) against
-Vulkan pool capacity. The latest single runs reached 21.89 FPS in the
-forest and 23.28 FPS in the room. Neither encountered a missing view.
+Vulkan pool capacity. The latest single runs reached 22.02 FPS in the
+forest and 23.18 FPS in the room. Neither encountered a missing view.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`
@@ -78,7 +81,9 @@ Two builds encountered a [Radeon GPU memory fault](docs/research.md#private-pool
 at forest present 3,893. The cause remains open. The benchmark keeps
 failed reports separate from FPS results. Both routes completed with
 [stable page mappings for recorded draws](docs/research.md#page-mappings-before-submission).
-The slowest forest frame still took 99 ms at present 3,893.
+A Radeon test also caught a [retired buffer address](docs/research.md#private-pools-sharing-a-storage-base)
+when two private pools shared storage. Neither timed route used that
+layout. The forest averaged 15.12 FPS on approach and 23.56 afterward.
 See the
 [frame trace](docs/research.md#guest-and-replay-overlap) for how much
 time guest code and GPU replay spend running together.
