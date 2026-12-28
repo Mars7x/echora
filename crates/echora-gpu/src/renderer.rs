@@ -5958,8 +5958,26 @@ impl Renderer {
     }
 
     fn cancel_target_archive(&mut self, key: u64) {
-        if let Some(read) = self.pending_archives.get_mut(&key) {
-            read.image = None;
+        let Some(archive) = self.pending_archives.get_mut(&key) else {
+            return;
+        };
+        if archive.image.take().is_none() {
+            return;
+        }
+        let Some(token) = archive.read else {
+            return; // Already handed to the compression worker.
+        };
+        // Keep the token and budget until the fence retires. The GPU still
+        // writes the full range, but the host only needs a completion marker.
+        for slot in std::iter::once(&mut self.slot).chain(&mut self.spares) {
+            if let Some((_, _, length)) = slot.pending_reads.iter_mut().find(|r| r.0 == token) {
+                let saved = std::mem::take(length);
+                self.stat(
+                    "stat: cancelled archive host copy bytes avoided",
+                    saved as u64,
+                );
+                break;
+            }
         }
     }
 
@@ -12770,6 +12788,48 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_a_submitted_archive_preserves_other_reads() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        let key = 7;
+        renderer
+            .target(key, 512, 512, vk::Format::R8G8B8A8_UNORM)
+            .unwrap();
+        renderer.defined(key);
+        renderer
+            .clear_color(
+                key,
+                None,
+                vk::ClearColorValue {
+                    float32: [1.0, 0.0, 0.0, 1.0],
+                },
+            )
+            .unwrap();
+        renderer.flush().unwrap();
+        let other = renderer.queue_target_archive_read(key).unwrap();
+        assert_eq!(
+            renderer.queue_target_archive(key).unwrap(),
+            ArchiveRequest::Queued
+        );
+        renderer.flush_async().unwrap();
+        renderer.discard_target(key);
+        assert!(renderer.reads_pending());
+        renderer.flush().unwrap();
+        renderer.finish_target_archives().unwrap();
+        assert_eq!(renderer.pending_archive_bytes, 0);
+        assert_eq!(
+            renderer.counted("stat: cancelled archive host copy bytes avoided"),
+            512 * 512 * 4
+        );
+        assert_eq!(
+            renderer.take_reads(&[other])[&other],
+            [255, 0, 0, 255].repeat(512 * 512)
+        );
+        assert!(renderer.completed_reads.is_empty());
+    }
+
+    #[test]
     fn reusing_a_target_cancels_its_pending_archive() {
         let Some(mut renderer) = renderer() else {
             return;
@@ -12796,10 +12856,17 @@ mod tests {
             renderer.queue_target_archive(key).unwrap(),
             ArchiveRequest::Queued
         );
+        let token = renderer.pending_archives[&key].read.unwrap();
         clear(&mut renderer, 1.0);
+        assert_eq!(renderer.pending_archive_bytes, 512 * 512 * 4);
         renderer.flush().unwrap();
+        assert_eq!(renderer.completed_reads, [(token, Vec::new())]);
         renderer.finish_target_archives().unwrap();
         assert!(renderer.archived_targets.is_empty());
+        assert_eq!(
+            renderer.counted("stat: cancelled archive host copy bytes avoided"),
+            512 * 512 * 4
+        );
         let stats = renderer.take_stats();
         assert_eq!(stats["stat: target archive readback bytes"], 512 * 512 * 4);
         assert_eq!(stats["stat: ring readback bytes"], 512 * 512 * 4);

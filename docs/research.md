@@ -588,6 +588,24 @@ and did not recur on the shorter run. Its cause is unresolved. Across
 all four runs, none of the 800 village intervals from 3,800 to 4,600
 met the 16.67 ms budget. These measurements support keeping the ring.
 
+### Cancelled image readbacks
+
+When a target is reused or discarded, the renderer cancels its pending
+archive. If the read is still in the recording slot or a submitted slot,
+the renderer now sets the host copy length to zero. The GPU transfer,
+fence, token and reserved byte count stay intact. After the fence signals,
+the empty result lets the archive release its budget normally. Cancellation
+after the host copy receives no credit for bytes saved.
+
+Run `cargo test -p echora-gpu --lib archive` with a Vulkan device. On
+Radeon, both cancellation tests avoided a 1 MiB host copy. The submitted
+case also read the same image through a separate token and checked every
+byte. All 137 GPU library tests passed. To measure how often this helps,
+divide `stat: cancelled archive host copy bytes avoided` in the GPU notes
+by the number of profiled intervals. The existing ring and archive counters
+still include queued transfers. Gameplay timings remain unmeasured for
+this change.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
