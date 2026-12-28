@@ -2,9 +2,12 @@
 
 ## Project source
 
-Echora is licensed under GPL-3.0-or-later; see [LICENSE](LICENSE). The
-repository contains original source, tests and documentation. Game files and
-anything generated from them are not part of it.
+Copyright 2026 Mars7x. Echora's original code, tests and documentation
+are available under the [MIT License](LICENSE-MIT) or the
+[Apache License 2.0](LICENSE-APACHE), at your choice. Third-party material
+retains its own terms, including the test vectors, fonts and adapted
+script listed below. Game files and generated game code stay outside the
+repository.
 
 ## Direct Rust dependencies
 
@@ -63,6 +66,11 @@ revisions are the ones the source comments cite.
 | [Lichii](https://github.com/zortos293/Lichii) `c215653`, `src/shader_recompiler/frontend/ampere` | Ampere instruction encodings and semantics | GPL-3.0-or-later |
 | Mesa's NAK `979c6d1`, `src/nouveau/compiler/nak/sm70_encode.rs` | Ampere bit layouts (cross-checks) | MIT |
 | [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere) `6b0c077` | Kernel behaviour: memory mapping checks, IPC and synchronization | GPL-2.0 |
+
+The console resampling coefficients in
+[`audio_tables.rs`](crates/echora-runtime/src/audio_tables.rs) follow the
+yuzu reference listed above. The project license grants no additional
+rights in third-party material.
 
 ## Test data
 

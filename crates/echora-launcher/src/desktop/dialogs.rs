@@ -190,7 +190,7 @@ impl Launcher {
                         ["a55uka/nup", "Switchbrew, libnx and Atmosphère"],
                     ),
                 ])
-                .legal("Free software under the GNU GPL, version 3 or later.")
+                .legal("Available under the MIT or Apache 2.0 license, at your choice.")
                 .sheet(phone)
                 .phase(phase)
                 .focus_ring(ring)

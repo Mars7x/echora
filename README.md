@@ -122,5 +122,6 @@ and documentation. It does not include or download game files, keys or
 firmware, so please do not open issues or pull requests that contain them or
 code generated from them. Translated game code stays on your machine.
 
-Echora is licensed under the GNU General Public License, version 3 or later.
-See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+You can use Echora's original code and documentation under either the
+[MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE).
+See [NOTICE.md](NOTICE.md) for third-party material.
