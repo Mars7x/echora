@@ -231,3 +231,10 @@ cargo test -p echora-gpu --lib sparse_render_pass
 An invalid mip report now includes the target dimensions, format, layer
 and level count. The saved-room run identified 21 skipped draws requesting
 level 8 from a 260 × 260 R8G8_UNORM attachment with eight levels.
+
+At two-thirds scale, a 260-pixel side shrinks below 256 and can no
+longer hold nine levels. The renderer keeps guest dimensions in that
+case. Run `cargo test -p echora-gpu downscaling_keeps_the_last_guest_mip`
+on a Vulkan device to cover both initial allocation and extending a
+shorter chain with existing pixels. Replay the [movement test](development.md#repeatable-gameplay-benchmarks)
+and check the entire report for skipped draws. The corrected run had none.

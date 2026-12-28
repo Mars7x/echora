@@ -151,6 +151,7 @@ moving scene with image capture disabled.
 | `ECHORA_GPU_TIME=1` | Compare time covered by GPU submission intervals with wall time and CPU fence waits. Include per-phase draw recording timings in the run report. |
 | `ECHORA_GPU_TIME=items` | Also rank draw and dispatch timestamp intervals. Intervals can overlap and include waits for earlier commands. Each item is also charged the time from the previous item's end to its own, which does not overlap and sums to the submission's time. |
 | `ECHORA_GPU_TIME_REPORT=file` | With `ECHORA_GPU_TIME=items`, write those totals every few seconds by draw shaders and targets or dispatch program, with the presents covered; recorded layout transitions (`transition`), full barriers (`memory_barrier`) and each submission's end (`submit: ...`) have keys of their own, and `after items` is what remains after a submission's last item. `ECHORA_PROFILE_FROM` restarts them. |
+| `ECHORA_COMMAND_LIMIT=N` | Set the replay cache budget in commands, from 1 to 1,600,000. The default is 400,000. Restoring old lists can temporarily use twice the budget. Reports record the active budget in `nvn.command_limit`. |
 | `ECHORA_PROFILE_FROM=N` | Reset runtime and GPU statistics at present N to measure a specific part of a run. |
 | `ECHORA_PROFILE_CORE_QUERY=1` | In parallel runs, report each guest thread’s GetCurrentProcessorNumber calls, preemption requests pending at entry, scheduler handoffs, worker parks and machine-lock time in nanoseconds under `thread_model.scheduler.processor_queries`. `ECHORA_PROFILE_FROM` restarts these counts. |
 | `ECHORA_ZSTD_CACHE=0` | Decode repeated streams from scratch. By default one completed sequence of matching inputs and outputs can be reused. |
@@ -192,6 +193,25 @@ ECHORA_AUTO_KEYS=A,PLUS,A,PLUS,A,B,A ECHORA_CAPTURE_PRESENTS=3600 \
 Check the image in `frames/` before comparing results. Keep captures out
 of timed runs. Finishing a run alone does not guarantee a gameplay save.
 Run `scripts/test-benchmark.sh` to test isolation with synthetic data.
+
+For a repeatable movement test from the starting room, use the same
+sample spacing and input sequence on each copy. The first 450 groups
+reproduce the opening menu inputs once every 120 samples. Movement starts
+at sample 3,600 and ends at 4,520. Loading times can shift the picture
+relative to the script. Replace the final path with your own checkpoint.
+
+```sh
+keys=$(python3 - <<'PY'
+buttons = ["A", "PLUS", "A", "PLUS", "A", "B", "A"]
+keys = ["NONE"] * 450
+keys[::15] = buttons + ["A"] * (30 - len(buttons))
+keys += ["STICK_L_DOWN"] * 45 + ["STICK_L_UP"] * 25 + ["STICK_L_RIGHT"] * 45
+print(",".join(keys + ["NONE"] * 235))
+PY
+)
+ECHORA_AUTO_PRESS=8 ECHORA_AUTO_KEYS="$keys" scripts/benchmark.sh \
+  /path/to/game.nup 4000 5600 work/checkpoints/post-cutscene
+```
 
 For a before-and-after graphics measurement, use the same game data,
 driver, settings and warmed shader cache. Run each build through the same

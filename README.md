@@ -29,9 +29,9 @@ I'm working toward sustained 60 FPS in gameplay. That leaves about
 [inactive image is reused](docs/research.md#cancelled-image-readbacks)
 before its readback finishes. When the CPU and GPU write to the same
 buffer, Echora now [checks which bytes to keep](docs/research.md#preserving-newer-cpu-writes)
-without allocating temporary lists. A [saved-game test](docs/research.md#from-a-fresh-game-to-a-repeatable-checkpoint)
-averaged 23.43 FPS in the starting room. That run didn’t isolate the
-effect of either change.
+without allocating temporary lists. A [saved-game replay](docs/research.md#movement-in-the-starting-room)
+averaged 21.0 FPS with movement in the starting room. Keeping all mip
+levels when scaling removed 21 skipped draws on that route.
 The [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 can replay a copy of a save and report how many frames missed the budget.
 

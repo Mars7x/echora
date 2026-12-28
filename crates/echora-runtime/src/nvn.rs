@@ -1667,7 +1667,7 @@ impl CommandLists {
         let commands = list.commands.clone();
         self.command_lists.insert(handle, list);
         self.note_command_list_use(handle, small);
-        self.trim_command_lists(COMMAND_LIST_LIMIT, COMMAND_LIMIT, present);
+        self.trim_command_lists(COMMAND_LIST_LIMIT, command_limit(), present);
         (handle, commands)
     }
 
@@ -1678,14 +1678,13 @@ impl CommandLists {
         handle: u64,
         present: u64,
     ) -> Option<std::sync::Arc<Vec<Command>>> {
-        let restored = !self.command_lists.contains_key(&handle);
-        let list = match self.command_lists.entry(handle) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        let (list, restored) = match self.command_lists.entry(handle) {
+            std::collections::hash_map::Entry::Occupied(entry) => (entry.into_mut(), false),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let commands = self.archived_lists.remove(&handle)?.unpack();
                 self.command_list_commands += commands.len();
                 self.restored_command_lists += 1;
-                entry.insert(CommandList::new(commands, 0))
+                (entry.insert(CommandList::new(commands, 0)), true)
             }
         };
         list.submissions = list.submissions.saturating_add(1);
@@ -1700,7 +1699,7 @@ impl CommandLists {
         // the one just used is the newest and stays (the caller holds its
         // commands either way).
         if restored {
-            self.trim_command_lists(2 * COMMAND_LIST_LIMIT, 2 * COMMAND_LIMIT, present);
+            self.trim_command_lists(2 * COMMAND_LIST_LIMIT, 2 * command_limit(), present);
         }
         Some(commands)
     }
@@ -1875,6 +1874,25 @@ fn is_work_command(rest: &str) -> bool {
 /// this cache retain their captured state in a compact representation.
 const COMMAND_LIST_LIMIT: usize = 262_144;
 const COMMAND_LIMIT: usize = 400_000;
+
+fn command_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        parse_command_limit(
+            debug_env()
+                .get("ECHORA_COMMAND_LIMIT")
+                .and_then(|value| value.to_str()),
+        )
+    })
+}
+
+fn parse_command_limit(value: Option<&str>) -> usize {
+    value
+        .and_then(|value| value.parse().ok())
+        .filter(|count| (1..=1_600_000).contains(count))
+        .unwrap_or(COMMAND_LIMIT)
+}
+
 /// Lists of at most this many commands are not dropped for the command cap.
 const SMALL_COMMAND_LIST: usize = 16;
 
@@ -8651,6 +8669,7 @@ impl Nvn {
             "restored_command_lists": lists.restored_command_lists,
             "kept_command_lists": lists.command_lists.len(),
             "kept_commands": lists.command_list_commands,
+            "command_limit": command_limit(),
             "kept_lists_by_buffer": lists.kept_lists_by_buffer(),
             "skipped_work": self.skipped_work,
             "forced_waits": self.forced_waits,
@@ -15006,6 +15025,14 @@ mod tests {
         assert_eq!(nvn.pop_oldest_command_list_use(false), Some(1));
         assert_eq!(nvn.pop_oldest_command_list_use(false), Some(2));
         assert_eq!(nvn.pop_oldest_command_list_use(false), None);
+    }
+
+    #[test]
+    fn command_cache_override_is_bounded() {
+        for value in [None, Some("0"), Some("unlimited"), Some("1600001")] {
+            assert_eq!(super::parse_command_limit(value), super::COMMAND_LIMIT);
+        }
+        assert_eq!(super::parse_command_limit(Some("1200000")), 1_200_000);
     }
 
     #[test]

@@ -200,6 +200,12 @@ impl Scale {
         resolution.or_else(factor)
     }
 
+    // A smaller Vulkan image can have fewer mip levels than its guest
+    // target. Keep the guest dimensions if even one level would be lost.
+    fn fits_mips(self, width: u32, height: u32, levels: u32) -> bool {
+        levels <= u32::BITS - self.apply(width.max(height)).leading_zeros()
+    }
+
     pub fn is_one(self) -> bool {
         self == Self::ONE
     }
@@ -5671,6 +5677,17 @@ impl Renderer {
             // (retired with this batch), not after a wait for it all.
             self.target_changes += 1;
             self.changed_targets.push(key);
+            // A same-width replacement copies retained levels directly.
+            // Convert them first if the longer chain requires guest size.
+            let previous = &self.targets[&key];
+            if previous.width == width
+                && previous.format == format
+                && previous.shape == (ImageShape::D2 { layers: 1 })
+                && previous.shape == shape
+                && !previous.scale.fits_mips(width, height, levels)
+            {
+                self.keep_unscaled(key)?;
+            }
             let old = self.remove_target(key).unwrap();
             // The same memory taller or shorter, as the application
             // re-initializes a texture over it (a shadow map 2048 wide and
@@ -6578,6 +6595,7 @@ impl Renderer {
         let scalable = could_scale(key, description)
             && !self.pending_unscaled.contains(&key)
             && !self.unscaled.contains(&(key, description))
+            && self.scale.fits_mips(width, height, description.levels)
             && self.scale.apply(width.max(height)) <= self.max_image_extent();
         if scalable { self.scale } else { Scale::ONE }
     }
@@ -13820,6 +13838,50 @@ mod rescaling_tests {
             pixels
                 .chunks_exact(4)
                 .all(|texel| texel == [255, 0, 0, 255])
+        );
+    }
+
+    #[test]
+    fn downscaling_keeps_the_last_guest_mip_on_creation_and_extension() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let mut renderer = Renderer::new(gpu).unwrap();
+        renderer.set_resolution_scale(Scale::new(2, 3).unwrap());
+        let format = vk::Format::R8G8_UNORM;
+        let red = vk::ClearColorValue {
+            float32: [1., 0., 0., 1.],
+        };
+        let green = vk::ClearColorValue {
+            float32: [0., 1., 0., 1.],
+        };
+        let short = renderer.target_with_levels(1, 260, 260, format, 8).unwrap();
+        assert!(!short.scale.is_one());
+        renderer.clear_color_level(1, 0, 0, None, red).unwrap();
+        for key in [1, 2] {
+            let target = renderer
+                .target_with_levels(key, 260, 260, format, 9)
+                .unwrap();
+            assert_eq!(target.levels, 9);
+            assert_eq!(target.extent(8), (1, 1));
+            let image = target.image;
+            renderer.clear_color_level(key, 8, 0, None, green).unwrap();
+            assert_eq!(
+                renderer
+                    .target_with_levels(key, 260, 260, format, 9)
+                    .unwrap()
+                    .image,
+                image
+            );
+            assert_eq!(
+                renderer.read_target_level(key, 8).unwrap(),
+                [[0., 1., 0., 1.]]
+            );
+        }
+        assert!(
+            renderer
+                .read_target_level(1, 0)
+                .unwrap()
+                .iter()
+                .all(|p| *p == [1., 0., 0., 1.])
         );
     }
 

@@ -658,6 +658,26 @@ attachment. The fresh run reported 29 and the reload reported 21.
 Neither reported an avoided archive copy. The runner SHA-256 was
 `c756baec99eb4ccfa00126cc2bc0c56e5413440aa9655ba308ea93d13c95a7a9`.
 
+### Movement in the starting room
+
+The [movement script](development.md#repeatable-gameplay-benchmarks)
+loads the private post-cutscene save, moves down, up and right, then
+waits. The measured window covers presents 4,000–5,600 including the
+stationary tail. A separate capture run confirmed movement.
+
+| Run | FPS | p95 ms | Skipped draws |
+| --- | ---: | ---: | ---: |
+| Capture check | 20.671 | 56.405 | 21 |
+| 1,200,000 command budget, no captures | 20.834 | 55.477 | 21 |
+| Full mip chain, default budget, no captures | 20.999 | 55.569 | 0 |
+
+The capture run restored five lists. Both uncaptured runs restored none,
+so the default remains 400,000 commands. The different capture settings
+and builds prevent attributing a speed change to either adjustment.
+The last run had no stale submissions or sync timeouts. All 1,600
+intervals exceeded 16.67 ms. Its runner SHA-256 was
+`f12efb38fe8c69aadba16f0ad23672ade3a7fb0fec77c7396bae39f54ecc6c7f`.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
