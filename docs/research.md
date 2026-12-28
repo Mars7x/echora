@@ -627,6 +627,37 @@ by the number of profiled intervals. The existing ring and archive counters
 still include queued transfers. Gameplay timings remain unmeasured for
 this change.
 
+### From a fresh game to a repeatable checkpoint
+
+The December 28 Linux run used update 1.1.1 at 1280 × 720 with the
+default code generator. With the scripted opening inputs in
+[development](development.md#repeatable-gameplay-benchmarks), the first
+16,000 presents ended during the cutscene. In a longer run, the HUD and
+movement prompt were visible at 18,500. The game saved progress in slot
+00. All four files matched the copy made during play when that run exited
+normally at 26,000. A fresh copy loaded into the same room by present
+3,500 with a different camera direction.
+
+These are diagnostic runs with captures, including loading and shader
+compilation where applicable. The first two rows use the same run.
+The third includes host sampling. The last used the copied save.
+
+| Presents | Scene | FPS | p95 ms | Worst ms | Intervals over 16,667 µs |
+|---|---|---:|---:|---:|---:|
+| 10,500–10,700 | Opening forest | 24.81 | 47.20 | 157.95 | 200/200 |
+| 10,500–16,000 | Forest through bedroom cutscene | 20.46 | 55.63 | 3,389.95 | 5,500/5,500 |
+| 20,000–24,000 | Standing in the room | 16.25 | 67.59 | 89.74 | 4,000/4,000 |
+| 3,800–4,600 | Room after reload | 23.43 | 51.09 | 61.64 | 800/800 |
+
+The two room views have different workloads. Across 839,573 host samples
+from present 16,500, 55.6% landed in translated bundles and 20.4% in
+the host executable. The run restored 891,380 command lists. The shorter
+reload restored none. Neither report counted stale submissions or sync
+timeouts. Both reported skipped draws for mip 8 on an eight-level
+attachment. The fresh run reported 29 and the reload reported 21.
+Neither reported an avoided archive copy. The runner SHA-256 was
+`c756baec99eb4ccfa00126cc2bc0c56e5413440aa9655ba308ea93d13c95a7a9`.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
