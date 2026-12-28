@@ -55,6 +55,9 @@ fell to 22.61 FPS, so we reverted the experiment.
 In [ten room runs](docs/research.md#why-the-starting-room-instruction-count-varies),
 longer waits to release GPU memory pools tracked slower frame rates.
 The profiler now excludes startup call stacks from the measured window.
+[Sharing uniform uploads](docs/research.md#sharing-uniform-uploads-within-one-draw)
+saved about 600,000 copies per run without improving frame rates, so
+we kept the previous upload path.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`

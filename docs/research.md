@@ -1855,6 +1855,36 @@ sync timeouts. Both saves retained their checksums. All 3,200 measured
 intervals exceeded 16.67 ms. Runner SHA-256 was
 `c5f9f9cf02bd38af99c6c0d4681301c808fb575f02371592c8a72ed4e9096679`.
 
+### Sharing uniform uploads within one draw
+
+A diagnostic forest run counted 4,281,738 requests for 9,701,666,356
+bytes of guest uniforms. Exact duplicate bindings accounted for
+98,824,216 bytes. Another 458,671,204 bytes came from shorter bindings
+that started at the same address as a longer one.
+
+We tested one upload per identical range in a draw. A shorter binding
+could share the longer upload only if the shorter length was a positive
+multiple of 16. Otherwise the shader could see data where it expected
+zero padding. The test on the Radeon changed the uniform between draws
+and checked the pixel color and number of guest reads.
+
+| Route | FPS | p95 ms | Uploads avoided | Total ring uploads | Ring bytes per draw |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 22.052 | 65.258 | 607,554 | 6,302,479 | 10,465 |
+| Forest repeat | 22.082 | 63.571 | 618,552 | 6,353,346 | 10,502 |
+| Room | 23.174 | 49.513 | 593,145 | 7,001,463 | 9,304 |
+| Room repeat | 23.335 | 49.608 | 582,081 | 6,950,653 | 9,248 |
+
+The [earlier repeats](#checking-global-shader-accesses) averaged
+10,656 ring bytes per draw in the forest and 9,365 in the room. Ring
+totals include other uploads. Most avoided copies were small. The new
+averages of 22.07 and 23.25 FPS trailed the previous 22.20 and 23.29.
+We restored the previous implementation because the additional work
+to plan shared uploads did not produce a measurable gameplay gain.
+All four runs used cached binaries throughout the measured windows
+and recorded zero skipped GPU operations, stale submissions or sync
+timeouts. Both checkpoints retained their checksums.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
