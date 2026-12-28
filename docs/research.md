@@ -727,6 +727,32 @@ stale submissions or sync timeouts. The checkpoint checksum held.
 The runner SHA-256 was
 `8d623eb7384bdecd768e7069823cb8be2ce8b6aab4942dc452d918094da656f4`.
 
+### Higher optimization on frequently executed regions
+
+The room profile selected 18 of 1,111 source regions at 50% coverage
+with [hot-regions](codegen-speed.md#select-regions-from-a-local-run).
+A local Cargo profile set `opt-level = 3` for just those 18 packages.
+The build took 125 seconds. The first replay averaged 21.127 FPS, but
+changing the compiler settings changed symbol names. The most sampled
+function had moved out of the ordered prefix. We took a fresh host
+profile, regenerated the order and size files and relinked in 7.39 s.
+Frame 4,400 of the profiling run showed the same room, position and HUD
+as the control capture.
+
+| Saved-room replay | FPS | Median ms | p95 ms |
+| --- | ---: | ---: | ---: |
+| Level 1 before, last per-library run above | 21.525 | 46.388 | 55.247 |
+| Level 3 on 18 regions, refreshed layout | 21.386 | 46.962 | 53.911 |
+| Level 3 repeat | 21.606 | 46.175 | 54.867 |
+| Level 1 restored | 21.161 | 47.180 | 55.281 |
+
+The level 3 runner SHA-256 was
+`6a2befa3190019588c5108b24d0988cdabb55720b415c4ff71688e2de190e381`.
+The restored runner and all six bundle hashes matched the original
+control. All four timed runs passed the room replay checks and missed
+the 60 Hz budget on every interval. The results overlap and the layouts
+were trained separately. The default region optimization stays at level 1.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

@@ -90,7 +90,8 @@ For optional optimizations on your machine, see
 [code layout on Linux](docs/codegen-speed.md#profile-guided-code-layout)
 and [profile-guided host builds](docs/codegen-speed.md#profile-guided-host-builds).
 Sizing code copies per library [saved 552 MiB of startup copying](docs/research.md#sizing-the-code-copied-onto-huge-pages)
-in the room test. Gameplay stayed near 21 FPS.
+in the room test. Gameplay stayed near 21 FPS, including when we
+[tested higher optimization on 18 regions](docs/research.md#higher-optimization-on-frequently-executed-regions).
 
 See [Status](#status) for how far a run gets.
 
