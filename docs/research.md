@@ -1647,6 +1647,56 @@ skipped GPU operations, stale submissions and sync timeouts. Both
 checkpoints retained their checksums. The new runner SHA-256 was
 `90b813da03db8a810815b9213f4b862c310b341993467c4859f62ed27e4f7739`.
 
+### Reusing vertex input tables
+
+In a diagnostic forest run starting at present 3,800, 942,157 of the
+first million draws reaching vertex setup built a nonempty fetch table.
+The shader needed 2,769,290 attributes across 6,696,076 slots, including
+gaps. Both input snapshots repeated on 630,554 draws.
+
+The experiment kept the table allocation and cleared its entries between
+draws. It decoded attribute formats when the attribute snapshot changed
+and updated stream strides and divisors independently. Each draw still
+read the current buffer address and size. All 567 runtime tests passed,
+including tests for changing one snapshot, rebinding a buffer and
+clearing leftover entries.
+
+A local benchmark cycled through eight layouts with seven attributes
+and one bound stream. It fetched locations 0, 3 and 6 for 500,000 draws
+per pass. The checksums for format, stride and address matched. These
+timings cover setup alone and exclude vertex memory reads and rendering.
+
+| Layout change | Previous ns/draw, two passes | Revised ns/draw, two passes |
+| --- | ---: | ---: |
+| Every draw | 274.57, 266.48 | 260.39, 259.35 |
+| Every third draw | 170.45, 170.58 | 134.13, 134.18 |
+| Unchanged | 117.73, 118.29 | 72.15, 71.73 |
+
+The saved routes gave a different picture. The controls are the two
+runs per route on `d8eccad` in the preceding section. All runs here had
+the diagnostic counters disabled.
+
+| Route | Build | FPS | p95 ms | Replay s | Pool wait s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Control mean | 21.886 | 65.993 | 23.614 | 7.736 |
+| Forest | Experiment | 21.875 | 65.129 | 23.876 | 7.810 |
+| Room | Control mean | 23.547 | 48.660 | 33.236 | 8.706 |
+| Room | Experiment | 22.372 | 51.279 | 33.488 | 12.515 |
+| Room | Experiment repeat | 22.848 | 49.130 | 32.944 | 10.779 |
+
+The forest changed by just 0.011 FPS. The room averaged 22.61 FPS,
+down 0.94 FPS. Thread 85 executed 74.1 and 68.5 billion instructions
+in the room compared with 64.5 and 63.8 billion in the controls.
+Pool waits also grew and overlap replay. The measurements cannot
+isolate the cause of the slowdown. We restored the previous code
+because neither route showed a gain.
+The rebuilt runner matched the control SHA-256.
+
+All 4,000 experimental intervals exceeded 16.67 ms. The runs reported zero
+skipped GPU operations, stale submissions and sync timeouts. Both
+checkpoint checksums matched. The experimental runner SHA-256 was
+`fd000e74ed2e4c05d04dda2c9bbfeebbbf3f671bd9017d2157d11f72c79923f6`.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

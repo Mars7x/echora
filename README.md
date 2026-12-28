@@ -44,6 +44,10 @@ Tracking [which memory pools back each render target](docs/research.md#updating-
 cut index update time by 93–96%. The room ran faster, while the forest
 average barely changed. All 4,800 measured intervals exceeded 16.67 ms.
 
+A later [vertex input experiment](docs/research.md#reusing-vertex-input-tables)
+sped up setup in isolation. The forest held at 21.88 FPS and the room
+fell to 22.61 FPS, so we kept the build shown above.
+
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`
 to reach the next autosave and `--forest` to benchmark the ladder outside
