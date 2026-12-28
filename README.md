@@ -7,7 +7,7 @@ and builds it for your PC. The first build takes about an hour. After that,
 the launcher opens the game directly.
 
 I work on Echora in my spare time, with help from AI. It runs on x86-64
-Linux and uses [Skaera 2026.12.27](docs/design.md) for the launcher,
+Linux and uses [Skaera 0.1.0](docs/design.md) for the launcher,
 Vulkan for graphics and PipeWire for sound.
 
 ## Status

@@ -1,6 +1,6 @@
 # Launcher design
 
-The launcher uses Skaera 2026.12.27 on Wayland and follows the [Skaera human interface guidelines](https://github.com/Mars7x/skaera/blob/320217b8c00312e7fbe4ce351db9c66229cecc5b/docs/hig.md).
+The launcher uses Skaera 0.1.0 on Wayland and follows the [Skaera human interface guidelines](https://github.com/Mars7x/skaera/blob/62e94c4a04c8a94d6937dae289eb6c7a3558a1f2/docs/hig.md).
 `echora-launcher` handles installation, settings storage, controller input
 and starting the game.
 
