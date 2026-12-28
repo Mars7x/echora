@@ -14,6 +14,15 @@ set -eu
 if [ "$ECHORA_PROFILE_FROM" != 1 ]; then
     test "$ECHORA_AUTO_PRESS" = 8
     grep -qx original "$ECHORA_SAVE_DIR/progress"
+    case "$2" in
+        lost)
+            echo 'report: stop report.json'
+            echo '{"stop":{"kind":"InvalidState"},"nvn":{"presented_frames":3893}}' > "stop report.json"
+            exit 7 ;;
+        missing)
+            echo 'report: missing report.json'
+            exit 9 ;;
+    esac
     echo 'report: synthetic report.json'
     python3 - "$2" <<'PY'
 import json, os, sys
@@ -124,6 +133,21 @@ for case in skip stale timeout; do
     grep -q 'Room replay failed validation' output
     if "$benchmark" --forest "$case" "start save" > output 2>&1; then exit 1; fi
     grep -q 'Forest replay failed validation' output
+done
+for failure in lost missing; do
+    status=0
+    "$benchmark" --forest "$failure" "start save" > output 2>&1 || status=$?
+    trial=$(sed -n 's/^Trial directory: //p' output)
+    test -f "$trial/run.log"
+    test ! -e "$trial/report.json"
+    test ! -e "$trial/pacing.txt"
+    if [ "$failure" = lost ]; then
+        test "$status" -eq 7
+        cmp "stop report.json" "$trial/failed-report.json"
+    else
+        test "$status" -eq 9
+        test ! -e "$trial/failed-report.json"
+    fi
 done
 ln -s "$PWD/start save/progress" "start save/link"
 if "$benchmark" resume 1 3 "start save"; then exit 1; fi

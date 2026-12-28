@@ -79,11 +79,18 @@ export ECHORA_AUTO_PRESS="${ECHORA_AUTO_PRESS:-120}"
 export ECHORA_AUTO_KEYS="${ECHORA_AUTO_KEYS:-A,PLUS,A,PLUS,A,B,A}"
 export ECHORA_CAPTURE_DIR="$trial/frames"
 mkdir "$ECHORA_CAPTURE_DIR"
-if ! timeout -k 30s 30m target/release/echora run "$1" --budget 18446744073709551615 > "$trial/run.log" 2>&1; then
-    tail -20 "$trial/run.log" >&2
-    exit 1
-fi
+status=0
+timeout -k 30s 30m target/release/echora run "$1" --budget 18446744073709551615 > "$trial/run.log" 2>&1 || status=$?
 report=$(sed -n 's/^report: //p' "$trial/run.log" | head -1)
+if [ "$status" -ne 0 ]; then
+    # A device loss can still produce a useful stop report. Keep it
+    # separate from complete trials and preserve the runner's status.
+    if [ -f "$report" ] && cp -- "$report" "$trial/failed-report.json"; then
+        echo "Failed run report: $trial/failed-report.json" >&2
+    fi
+    tail -20 "$trial/run.log" >&2
+    exit "$status"
+fi
 cp -- "$report" "$trial/report.json"
 # Keep the full-window result first for tools reading pacing.txt.
 if [ "$preset" = forest ]; then

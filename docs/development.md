@@ -193,6 +193,10 @@ save directory, uses the opening inputs below and keeps the save, log,
 report and frame statistics together in a new private `work/trial-*`
 directory. It leaves your normal saves alone. The numbers are the first
 and last presents to measure. A short report fails the trial.
+If the runner exits with an error and leaves a report, the script saves
+it as `failed-report.json` next to `run.log` and returns the failure
+status without calculating frame statistics. Check `stop` and
+`nvn.presented_frames` in that report before comparing results.
 
 For a checkpoint, let the game finish saving after the cutscene and exit
 the run. Keep that trial's entire `save` directory. Pass it as the fourth

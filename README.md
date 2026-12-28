@@ -58,6 +58,9 @@ Link’s house from that checkpoint. The forest report breaks out the first
 100 frames so you can see the slowdown on approach. The presets report
 guest instructions, draw cost, GPU replay time and worker lock waits.
 They check for skipped GPU work, stale submissions and sync timeouts.
+A [forest experiment](docs/research.md#replay-during-memory-pool-waits)
+hit a Radeon GPU memory fault at present 3,893. We reverted that change.
+The benchmark keeps failed run reports separate from FPS results.
 See the
 [frame trace](docs/research.md#guest-and-replay-overlap) for how much
 time guest code and GPU replay spend running together.

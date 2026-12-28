@@ -1736,6 +1736,46 @@ guest work overlaps these waits. This correlation motivates looking
 at what replay still has to finish when a pool is released. It does
 not establish that removing a wait is safe or predict the FPS gain.
 
+### Replay during memory pool waits
+
+A diagnostic forest run tagged each replay piece according to whether
+a worker was waiting inside `nvnMemoryPoolFinalize` when the piece began.
+The sampler counted 2,471 host instruction pointers in pieces that
+started during a wait and 4,222 in other pieces. The table shows the
+share of each group's samples. These are CPU samples, and a piece can
+outlast a wait.
+
+| Replay work | During wait | Other pieces |
+| --- | ---: | ---: |
+| Draw with bindings | 4.53% | 4.71% |
+| Texture sampling | 4.41% | 4.03% |
+| Queue processing | 4.29% | 4.88% |
+| Renderer draw | 3.52% | 2.08% |
+| Guest memory comparisons | 2.02% | 1.28% |
+| Texture pool binding | 2.02% | 0.78% |
+
+The diagnostic run covered presents 3,800–4,600. It recorded 7.070 s
+of pool waits and 23.634 s of replay. The categories overlap. We removed
+the sampling tags before testing program reuse.
+
+We tried reusing a graphics program within one submission when vertex
+attribute snapshots differed but the first 32 formats matched. The
+experiment also retained the program maps' allocations between flushes.
+One forest run recorded 70,217 extra cache hits and 21.973 FPS. One
+room run recorded 67,368 hits and 22.560 FPS.
+
+The second forest trial stopped at present 3,893 after 198,650 draws
+in the measurement window. RADV reported a GPU virtual memory read
+fault and device loss. Echora received the error from `vkQueueSubmit`
+while processing `nvnSyncWait`. This identifies where the error surfaced.
+The faulting operation and cause remain unknown. We stopped the series,
+excluded the incomplete trial from frame timings and reverted the
+experiment. Both checkpoint checksums matched. The rebuilt runner
+matched the original SHA-256
+`ce0cc4ebb958c5e05cd93465dd7162d6d7c9acddb8c30152630aa7d115be1843`.
+The experimental runner SHA-256 was
+`314dbf0be85a23d0b87263a15754401b3650e86518ccdbcc2a27248259816b40`.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
