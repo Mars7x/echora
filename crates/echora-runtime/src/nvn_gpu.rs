@@ -881,6 +881,8 @@ struct GuestFileIndex {
     generation: usize,
     spans: Vec<GuestFileSpan>,
     buckets: super::SpanBuckets,
+    // Remember search positions for nearby requests within this generation.
+    hints: [std::cell::Cell<usize>; 32],
     /// Lookups and spans walked in the current profiling interval.
     walks: std::cell::Cell<[u64; 2]>,
 }
@@ -921,14 +923,29 @@ impl GuestFileIndex {
             generation,
             spans,
             buckets,
+            hints: Default::default(),
             walks: Default::default(),
         }
     }
 
+    /// First mapping starting after this address. Validate both neighbors
+    /// because the same 64 KiB band can contain multiple mapping starts.
+    #[inline]
+    fn after(&self, address: u64) -> usize {
+        let hint = &self.hints[(address >> 16) as usize % self.hints.len()];
+        let at = hint.get();
+        if (at == 0 || self.spans[at - 1].guest <= address)
+            && self.spans.get(at).is_none_or(|next| next.guest > address)
+        {
+            return at;
+        }
+        let at = self.buckets.after(&self.spans, address, |span| span.guest);
+        hint.set(at);
+        at
+    }
+
     fn overlapping(&self, guest: std::ops::Range<u64>) -> impl Iterator<Item = SharedRange> + '_ {
-        let after = guest.end.checked_sub(1).map_or(0, |last| {
-            self.buckets.after(&self.spans, last, |span| span.guest)
-        });
+        let after = guest.end.checked_sub(1).map_or(0, |last| self.after(last));
         let [lookups, walked] = self.walks.get();
         self.walks.set([lookups + 1, walked]);
         self.spans[..after]
@@ -955,7 +972,7 @@ impl GuestFileIndex {
 
     fn range(&self, guest: u64, length: u64) -> Option<SharedRange> {
         let end = guest.checked_add(length)?;
-        let after = self.buckets.after(&self.spans, guest, |span| span.guest);
+        let after = self.after(guest);
         let span = self.spans[..after]
             .iter()
             .rev()
@@ -20708,6 +20725,46 @@ mod pool_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shared_span_hints_match_full_search_across_collisions_and_aliases() {
+        let index = GuestFileIndex::new(
+            1,
+            (1..=96).flat_map(|i| {
+                let base = i << 16;
+                [
+                    (base, 128, 1, base),
+                    (base, 256, 2, base),
+                    (base + 64, 512, 3, base),
+                ]
+            }),
+        );
+        for i in [1, 33, 65, 1, 96, 0, 32, 64, 96] {
+            for delta in [64, 1, 63, 0, 128, 65535] {
+                let addr = (i << 16) + delta;
+                assert_eq!(
+                    index.after(addr),
+                    index.spans.partition_point(|s| s.guest <= addr)
+                );
+                let expected = index
+                    .spans
+                    .iter()
+                    .filter(|span| span.guest <= addr && addr < span.end)
+                    .min_by_key(|span| span.order)
+                    .map(|span| {
+                        let start = span.offset + (addr - span.guest);
+                        SharedRange {
+                            file: span.file,
+                            start,
+                            end: start + 1,
+                        }
+                    });
+                assert_eq!(index.range(addr, 1), expected);
+            }
+        }
+        assert_eq!(index.after(u64::MAX), index.spans.len());
+        assert_eq!(GuestFileIndex::default().after(u64::MAX), 0);
     }
 
     #[test]

@@ -1221,9 +1221,51 @@ We kept the cheaper lookup and left the limit at 100. The single run
 at 80 required more submissions and fell within the range of earlier
 100-item runs. The forest checkpoint still matched its checksum.
 
+In the starting room, the same runner averaged 23.113 FPS with a
+51.050 ms 95th percentile. All 1,600 intervals exceeded 16.67 ms. The
+run passed the replay checks and preserved the post-cutscene checkpoint.
+
 The [packed buffer tests](development.md#testing-packed-gpu-buffers)
 passed on the Radeon. The measured runner's SHA-256 was
 `69746297b99647246ec37378d404adee8a2fe5426f5e7fa4a7f93aba61085dc9`.
+
+### Repeated guest memory lookups
+
+The second packed buffer run made 14,622,385 overlap queries. Its
+final index contained 4,518 imported spans. Many requests have nearby
+addresses. Each guest memory index now remembers 32 search positions
+selected by 64 KiB address bands. The runtime checks both adjacent
+mapping starts before using a position. A miss uses the existing
+bucket search. Rebuilding the index discards all hints. Both paths
+still check the requested interval and preserve alias order.
+
+A separate local forest trace starting at present 3,800 captured
+314,804 overlap queries and 85,196 requests for a single covering
+mapping across 13 index generations. Replaying all 400,000 queries
+returned identical ranges in identical order. In a native optimized
+build, the median time over 25 passes fell from 11.48 to 5.84 ns per
+query. Reversing the test order gave the same medians. The test
+`shared_span_hints_match_full_search_across_collisions_and_aliases`
+checks duplicate starts, address bands sharing one slot, empty indexes
+and queries past the last mapping.
+
+The first two controls are the packed buffer runs above. We repeated
+the forest route with the hints enabled and then ran the original
+binary again. These gameplay measurements exclude tracing.
+
+| Lookup | FPS | p95 ms | Replay s | Guest thread 85 s |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 21.611 | 65.877 | 24.193 | 22.303 |
+| Original | 21.974 | 66.046 | 23.847 | 21.575 |
+| With hints | 21.580 | 65.704 | 24.601 | 22.409 |
+| With hints | 21.697 | 66.386 | 24.477 | 22.290 |
+| Original | 21.122 | 64.938 | 24.874 | 23.001 |
+
+The faster lookup did not produce a clear gameplay gain. Both new runs
+fell within the control range, passed replay checks and missed the
+60 Hz budget on all 800 intervals. The checkpoint checksum matched.
+The runner with hints had SHA-256
+`511b499c06a0ef27a1a8f112328894023b14fa84f4937524bffe69e4cc13f90b`.
 
 ### Where the image memory went
 
