@@ -85,7 +85,12 @@ if ! timeout -k 30s 30m target/release/echora run "$1" --budget 1844674407370955
 fi
 report=$(sed -n 's/^report: //p' "$trial/run.log" | head -1)
 cp -- "$report" "$trial/report.json"
-target/debug/examples/frame_times "$trial/report.json" "$2" "$3" > "$trial/pacing.txt"
+# Keep the full-window result first for tools reading pacing.txt.
+if [ "$preset" = forest ]; then
+    target/debug/examples/frame_times "$trial/report.json" "$2" "$3" "$2" 3900 3900 "$3" > "$trial/pacing.txt"
+else
+    target/debug/examples/frame_times "$trial/report.json" "$2" "$3" > "$trial/pacing.txt"
+fi
 cat "$trial/pacing.txt"
 if [ -n "$preset" ]; then
     python3 - "$trial/report.json" "$preset" "$3" "$4" <<'PY'
@@ -97,7 +102,22 @@ with open(sys.argv[1]) as report:
     data = json.load(report)
 nvn = data["nvn"]
 notes = nvn["gpu_notes"]
-lock = data.get("thread_model", {}).get("scheduler", {}).get("parallel_lock", {})
+scheduler = data.get("thread_model", {}).get("scheduler", {})
+lock = scheduler.get("parallel_lock", {})
+# Select by guest execution time. Thread IDs can change across runs.
+times = scheduler.get("thread_time_us", {})
+instructions = scheduler.get("thread_window_instructions", {})
+if times:
+    thread = max(times, key=lambda tid: times[tid].get("guest", 0))
+    micros = times[thread].get("guest", 0)
+    count = instructions.get(thread)
+    if micros and count:
+        print(f"Guest thread {thread} ran {count:,} instructions in {micros / 1e6:.3f} s "
+              f"({count / micros:.2f} instructions/µs)")
+draws = notes.get("stat: draws")
+draw_time = notes.get("stat: draw microseconds")
+if draws and draw_time is not None:
+    print(f"Draw calls {draws:,} at {draw_time / draws:.3f} µs/draw")
 # These timers overlap across threads. Keep them separate from frame times.
 for label, micros in [
     ("GPU replay", notes.get("stat: replay thread us")),
@@ -107,6 +127,9 @@ for label, micros in [
 ]:
     if micros is not None:
         print(f"{label} {micros / 1_000_000:.3f} s over the measured window")
+slot_ns = notes.get("stat: flush ns waiting for the other slot")
+if slot_ns is not None:
+    print(f"Submission slot reuse {slot_ns / 1e9:.3f} s over the measured window")
 reads = notes.get("stat: replay deferred mapped uniform reads")
 if reads is not None:
     print(f"Deferred uniform reads {reads}")

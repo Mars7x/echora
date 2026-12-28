@@ -1145,6 +1145,42 @@ This establishes a cheaper layout lookup with no demonstrated overall
 FPS gain. The cached runner SHA-256 was
 `8236d625cdf7ebd2ba4598cd9275e024519cc5a23d7435937727d44aa54b0933`.
 
+### Selecting the last byte of an equal word
+
+We tested a change to the [short-circuit comparison](codegen-speed.md#short-circuit-byte-comparisons)
+used by both heavily sampled functions on thread 85. When comparing
+four or eight bytes, setting one bit in the last byte of the exit mask
+always selects the first mismatch, a tested terminator or the final
+pair. This removes the explicit branch for a completely equal word.
+Only five of 1,111 regions changed, at nine sites. The generated code
+passed the interpreter checks for flags, instruction budgets and page
+boundaries. In an isolated eight-byte test the change helped mostly
+unequal inputs and cost time when most words matched.
+
+The forest preset measured presents 3,800–4,600. The original rows
+before the change are the cached layout runs above. Guest counts and
+times refer to thread 85. Slot time includes the work needed to finish
+and reuse the oldest submission slot.
+
+| Run | FPS | Guest instructions (billions) | Guest seconds | Instructions/µs | Slot seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 21.270 | 40.77 | 22.852 | 1,784 | 0.303 |
+| Original | 21.612 | 39.01 | 22.188 | 1,758 | 0.260 |
+| Last byte marked | 21.559 | 37.73 | 22.317 | 1,690 | 0.264 |
+| Last byte marked | 21.579 | 40.89 | 22.648 | 1,805 | 0.253 |
+| Original restored | 19.807 | 46.10 | 25.144 | 1,834 | 1.803 |
+| Original restored | 21.105 | 41.08 | 23.022 | 1,784 | 0.326 |
+
+All runs passed the replay checks. Draw counts stayed between 1.098
+and 1.120 million. The two restored runs recorded 14.57 and 14.19 FPS
+on approach, then 20.88 and 22.68 FPS over the remaining 700 frames.
+The first had a higher instruction count and spent an extra 1.48 seconds
+reusing submission slots. The experiment showed no consistent
+gain in guest throughput, so we kept the original emitter. All six
+translated libraries and the shared guest library matched their initial
+hashes after restoration. The rebuilt runner's executable section
+matched too, though its full file hash changed.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

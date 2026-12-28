@@ -47,12 +47,26 @@ with open("synthetic report.json", "w") as f:
     data = {"nvn": nvn}
     if case == "clean":
         nvn["gpu_notes"].update({
+            "stat: draws": 1_000,
+            "stat: draw microseconds": 12_345,
             "stat: replay deferred mapped uniform reads": 1817,
             "stat: replay thread us": 34_500_000,
+            "stat: flush ns waiting for the other slot": 1_803_452_056,
             "stat: replay finished us for nvnMemoryPoolFinalize": 0,
             "stat: texture check microseconds": 1_123_456,
         })
-        data["thread_model"] = {"scheduler": {"parallel_lock": {"wait_us": 20_000_000}}}
+        data["thread_model"] = {"scheduler": {
+            "parallel_lock": {"wait_us": 20_000_000},
+            "thread_time_us": {"1": {"guest": 100, "lock_wait": 8_000_000},
+                               "42": {"guest": 2_500_000}},
+            "thread_window_instructions": {"1": 6_000_000_000, "42": 4_000_000_000},
+        }}
+    if case == "idle":
+        nvn["gpu_notes"].update({"stat: draws": 0, "stat: draw microseconds": 0})
+        data["thread_model"] = {"scheduler": {
+            "thread_time_us": {"42": {"guest": 0}},
+            "thread_window_instructions": {"42": 10},
+        }}
     json.dump(data, f)
 PY
     exit 0
@@ -80,12 +94,20 @@ test "$(find work -name pacing.txt -size +0c | wc -l)" -eq 2
 test "$(find work -name progress | wc -l)" -eq 2
 "$benchmark" --room clean "start save" > output
 grep -Fxq 'GPU replay 34.500 s over the measured window' output
+grep -Fxq 'Submission slot reuse 1.803 s over the measured window' output
 grep -Fxq 'Memory pool wait 0.000 s over the measured window' output
 grep -Fxq 'Texture checks 1.123 s over the measured window' output
 grep -Fxq 'Worker lock waits combined 20.000 s over the measured window' output
 ECHORA_AUTO_START=100 ECHORA_AUTO_END=200 ECHORA_AUTO_HOLD=1 \
     "$benchmark" --forest clean "start save" > output
 grep -Fxq 'Deferred uniform reads 1817' output
+grep -Fxq 'Guest thread 42 ran 4,000,000,000 instructions in 2.500 s (1600.00 instructions/µs)' output
+grep -Fxq 'Draw calls 1,000 at 12.345 µs/draw' output
+grep -q '^3800–4600 ' output
+grep -q '^3800–3900 ' output
+grep -q '^3900–4600 ' output
+"$benchmark" --room idle "start save" > output
+if grep -Eq 'instructions/µs|µs/draw|^3800–3900 ' output; then exit 1; fi
 "$benchmark" --leave-room clean "start save" > output
 grep -q 'Updated progress' output
 if "$benchmark" --leave-room unchanged "start save" > output 2>&1; then exit 1; fi

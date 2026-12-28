@@ -223,7 +223,11 @@ scripts/benchmark.sh --forest /path/to/game.nup work/trial-XXXXXXXX/save
 ```
 
 The forest preset measures presents 3,800–4,600. It moves toward the
-ladder, climbs back up and waits on the deck. Verify a new checkpoint
+ladder, climbs back up and waits on the deck. The first row of
+`pacing.txt` covers the full run after warmup. Two more rows split
+the same intervals at present 3,900 to show the slower approach.
+Only the frame timings are split. The other counters cover all 800
+intervals. Verify a new checkpoint
 in a separate run with `ECHORA_CAPTURE_PRESENTS=3500,3900,4600`.
 The route stays near the house. Loading times and earlier game progress
 can affect which save loads and where the inputs take the player.
@@ -236,10 +240,22 @@ accepts runs with these diagnostics.
 
 When the counters are available, the presets also print the number of
 deferred uniform reads and total seconds spent on GPU replay, waiting
-for replay before freeing a memory pool, checking textures and waiting
-for the machine lock across all workers. Texture checks can run during
-replay, and several workers can wait at once. Compare each counter across
-runs of the same length. Adding them would count some time more than once.
+for replay before freeing a memory pool, recycling a submission slot,
+checking textures and waiting for the machine lock across all workers.
+Texture checks can run during replay, and several workers can wait at
+once. Compare each counter across runs of the same length. Adding them
+would count some time more than once.
+
+Each preset also reports the thread with the most elapsed time in guest
+execution, using the scheduler's `thread_time_us` and
+`thread_window_instructions`. This includes time descheduled during guest
+execution and omits the subsequent machine lock wait. Thread IDs and
+instruction counts can vary across runs. Compare counts alongside FPS
+to spot changes in workload. The rate counts guest instructions per
+microsecond of elapsed guest time. Draw cost divides the time spent in
+`gpu_draw` by its call count and can include waits. Submission slot reuse covers
+the switch to the oldest slot and finishing its previous submission,
+including cleanup. It overlaps replay time.
 
 For a before-and-after graphics measurement, use the same game data,
 driver, settings and warmed shader cache. Run each build through the same

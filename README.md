@@ -34,14 +34,17 @@ The test includes movement and time standing still after the cutscene.
 On a separate [outdoor route by the ladder](docs/research.md#kokiri-forest-ladder-after-the-autosave),
 the same GPU changes raised the average from 20.69 to 21.45 FPS.
 The latest [texture layout tests](docs/research.md#reusing-texture-layouts-during-replay)
-averaged 21.44 FPS on that route.
+averaged 21.44 FPS on that route. Two [repeat runs](docs/research.md#selecting-the-last-byte-of-an-equal-word)
+with the original comparison code measured 19.81 and 21.11 FPS.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`
 to reach the next autosave and `--forest` to benchmark the ladder outside
-Link’s house from that checkpoint. The script reports frame
-times, GPU replay time and worker lock waits. It checks for skipped GPU
-work, stale submissions and sync timeouts. See the
+Link’s house from that checkpoint. The forest report breaks out the first
+100 frames so you can see the slowdown on approach. The presets report
+guest instructions, draw cost, GPU replay time and worker lock waits.
+They check for skipped GPU work, stale submissions and sync timeouts.
+See the
 [frame trace](docs/research.md#guest-and-replay-overlap) for how much
 time guest code and GPU replay spend running together.
 
