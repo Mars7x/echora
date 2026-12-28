@@ -2302,6 +2302,34 @@ All six comparisons finished without skipped GPU operations, stale
 submissions, missing texture views or sync timeouts. Both checkpoint
 checksums matched. No interval met the 16.67 ms budget.
 
+### Vulkan batch sizes on the saved routes
+
+We changed `ECHORA_SUBMIT_ITEMS` with the submission thread on the
+spare core. The limit counts draws and dispatches. A dependency or a
+full upload buffer can still end a batch earlier. The 100-item rows use
+the first runs from the [placement comparison](#vulkan-submission-on-the-spare-core).
+The same binary then ran both routes at 160 and both at 64.
+
+| Route | Limit | FPS | p95 ms | Submissions | Spans/submit | Slot reuse s | Pool waits s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 64 | 22.209 | 66.160 | 20,573 | 117.0 | 0.644 | 7.654 |
+| Forest | 100 | 22.397 | 62.702 | 14,825 | 97.0 | 0.250 | 7.539 |
+| Forest | 160 | 21.566 | 66.552 | 11,259 | 100.0 | 0.028 | 8.596 |
+| Room | 64 | 23.396 | 48.439 | 28,142 | 96.0 | 0.941 | 9.047 |
+| Room | 100 | 23.585 | 48.692 | 21,443 | 95.0 | 0.120 | 8.227 |
+| Room | 160 | 23.680 | 48.016 | 17,472 | 96.9 | 0.007 | 9.201 |
+
+At 160, the room gained 0.095 FPS but the forest lost 0.831 FPS.
+The forest spent 0.22 seconds less waiting to recycle submission slots
+and 1.06 seconds more waiting for replay before releasing memory pools.
+These waits overlap other work. At 64, both routes spent longer waiting
+for slots and neither improved average FPS. The forest also held more
+memory ranges per submission in that run. We kept the default of 100.
+
+The four additional runs finished with no shader compilations from
+SPIR-V, skipped GPU operations, stale submissions, missing views or
+sync timeouts in the measured windows. Both save checksums matched.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

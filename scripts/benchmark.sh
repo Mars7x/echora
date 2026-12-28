@@ -147,6 +147,16 @@ for label, micros in [
 ]:
     if micros is not None:
         print(f"{label} {micros / 1_000_000:.3f} s over the measured window")
+submissions = notes.get("stat: submissions")
+if submissions:
+    print(f"GPU submissions {submissions:,}")
+    submit_ns = notes.get("stat: submit thread ns in vkQueueSubmit")
+    if submit_ns is not None:
+        print(f"Submission thread {submit_ns / 1e9:.3f} s at "
+              f"{submit_ns / submissions / 1e3:.2f} µs/submit")
+    spans = notes.get("stat: shared spans held at submissions")
+    if spans is not None:
+        print(f"Shared memory ranges {spans / submissions:.1f} per submission")
 slot_ns = notes.get("stat: flush ns waiting for the other slot")
 if slot_ns is not None:
     print(f"Submission slot reuse {slot_ns / 1e9:.3f} s over the measured window")

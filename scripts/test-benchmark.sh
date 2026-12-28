@@ -65,6 +65,9 @@ with open("synthetic report.json", "w") as f:
             "stat: replay deferred mapped uniform reads": 1817,
             "stat: replay thread us": 34_500_000,
             "stat: replay thread pieces": 279_328,
+            "stat: submissions": 2_000,
+            "stat: submit thread ns in vkQueueSubmit": 629_520_000,
+            "stat: shared spans held at submissions": 195_600,
             "stat: replay thread us waiting for the lock": 911_000,
             "stat: flush ns waiting for the other slot": 1_803_452_056,
             "stat: replay finished us for nvnMemoryPoolFinalize": 0,
@@ -78,7 +81,10 @@ with open("synthetic report.json", "w") as f:
             "thread_window_instructions": {"1": 6_000_000_000, "42": 4_000_000_000},
         }}
     if case == "idle":
-        nvn["gpu_notes"].update({"stat: draws": 0, "stat: draw microseconds": 0,
+        nvn["gpu_notes"].update({"stat: submissions": 0,
+                                 "stat: submit thread ns in vkQueueSubmit": 0,
+                                 "stat: shared spans held at submissions": 0,
+                                 "stat: draws": 0, "stat: draw microseconds": 0,
                                  "stat: texture checks": 0, "stat: texture check microseconds": 0})
         data["thread_model"] = {"scheduler": {
             "thread_time_us": {"42": {"guest": 0}},
@@ -113,6 +119,9 @@ test "$(find work -name progress | wc -l)" -eq 2
 grep -Fxq 'Programs from binary 1,001 in 0.125 s' output
 grep -Fxq 'Programs from SPIR-V 0 in 0.000 s' output
 grep -Fxq 'Replay pieces 279,328' output
+grep -Fxq 'GPU submissions 2,000' output
+grep -Fxq 'Submission thread 0.630 s at 314.76 µs/submit' output
+grep -Fxq 'Shared memory ranges 97.8 per submission' output
 grep -Fxq 'Replay lock wait 0.911 s over the measured window' output
 grep -Fxq 'GPU replay 34.500 s over the measured window' output
 grep -Fxq 'Submission slot reuse 1.803 s over the measured window' output
@@ -129,7 +138,7 @@ grep -q '^3800–4600 ' output
 grep -q '^3800–3900 ' output
 grep -q '^3900–4600 ' output
 "$benchmark" --room idle "start save" > output
-if grep -Eq 'instructions/µs|µs/draw|µs/check|^3800–3900 ' output; then exit 1; fi
+if grep -Eq 'instructions/µs|µs/draw|µs/check|µs/submit|per submission|^3800–3900 ' output; then exit 1; fi
 "$benchmark" --leave-room clean "start save" > output
 grep -q 'Updated progress' output
 if "$benchmark" --leave-room unchanged "start save" > output 2>&1; then exit 1; fi

@@ -80,7 +80,9 @@ with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`
 to reach the next autosave and `--forest` to benchmark the ladder outside
 Link’s house from that checkpoint. The forest report breaks out the first
 100 frames so you can see the slowdown on approach. The presets report
-guest instructions, draw cost, GPU replay time and worker lock waits.
+guest instructions, draw cost, GPU replay time, worker lock waits and
+the cost of Vulkan submissions. [Testing smaller and larger batches](docs/research.md#vulkan-batch-sizes-on-the-saved-routes)
+left the default at 100 draws or dispatches.
 They check for skipped GPU work, stale submissions and sync timeouts.
 Two builds encountered a [Radeon GPU memory fault](docs/research.md#private-pool-page-bounds-and-the-second-forest-fault)
 at forest present 3,893. The cause remains open. A separate

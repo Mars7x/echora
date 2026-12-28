@@ -288,6 +288,13 @@ Texture checks can run during replay, and several workers can wait at
 once. Compare each counter across runs of the same length. Adding them
 would count some time more than once.
 
+The submission summary gives the number of batches, average shared
+memory ranges held per batch and, for threaded submission, elapsed time
+per batch including the queue lock. The worker reports completed calls
+when the next batch is handed off, so the average can include work
+across the timing boundary. Compare runs with similar range counts.
+See [Vulkan submission on the spare core](research.md#vulkan-submission-on-the-spare-core).
+
 The program creation lines report successful Vulkan program creations
 and elapsed seconds by source. Each linked group counts once. A binary
 hit requires the driver to accept the cached binaries. The SPIR-V line
