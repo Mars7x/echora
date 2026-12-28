@@ -1946,6 +1946,34 @@ would take 13.33 seconds and the 1,600-frame room window 26.67 seconds.
 Guest work overlaps replay, so adding pool waits to replay time would
 count some time twice.
 
+### Comparing shader windows on AVX2
+
+The runtime compares guest memory with cached shader code and texture
+shadows. In the [replay profile](#replay-during-memory-pool-waits),
+guest memory comparisons accounted for 2.02% of samples during pool
+waits. The AVX2 path now tests four 32-byte comparisons with one mask.
+It still checks every byte, including the last partial vector, and
+never loads beyond the requested range. The test changes each of the
+first 257 bytes in turn and checks unaligned ranges crossing pages.
+
+A local release harness compared matching buffers at offsets 3 and 7.
+Each pass compared 128 MiB. Rotating inputs advance by 256 KiB in
+64 MiB. Times are nanoseconds per comparison in run order.
+
+| Address | Bytes | Previous | Grouped | Grouped | Previous |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fixed | 4,096 | 65.2 | 49.7 | 51.2 | 62.4 |
+| Fixed | 262,144 | 4,343.5 | 4,095.4 | 4,113.5 | 4,404.8 |
+| Rotating | 4,096 | 125.8 | 113.7 | 117.8 | 121.4 |
+| Rotating | 262,144 | 14,009.1 | 10,295.3 | 10,252.9 | 11,579.2 |
+
+The forest ran at 22.091 FPS with a 64.713 ms p95 and 23.501 seconds
+of replay. The room reached 23.526 FPS with a 48.825 ms p95 and
+31.667 seconds of replay. Both windows used cached shader binaries.
+Neither run skipped GPU work, submitted stale lists or timed out on
+sync. All 2,400 intervals exceeded 16.67 ms. One pair cannot establish
+a gameplay speedup.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

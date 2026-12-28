@@ -137,7 +137,41 @@ impl GuestMemory<'_> {
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
 unsafe fn guest_bytes_equal_avx2(guest: *const u8, expected: &[u8]) -> bool {
-    let (blocks, tail) = expected.as_chunks::<32>();
+    // Shader windows usually match. Reduce four vector comparisons
+    // to one mask before branching, without reading past either range.
+    let (groups, remainder) = expected.as_chunks::<128>();
+    for (index, reference) in groups.iter().enumerate() {
+        let mask: u32;
+        // SAFETY: each group has 128 bytes on both sides. As for the
+        // tail, keep the guest operand a raw pointer into the live view.
+        unsafe {
+            std::arch::asm!(
+                "vmovdqu ymm0, [{guest}]",
+                "vmovdqu ymm1, [{guest} + 32]",
+                "vmovdqu ymm2, [{guest} + 64]",
+                "vmovdqu ymm3, [{guest} + 96]",
+                "vpcmpeqb ymm0, ymm0, [{reference}]",
+                "vpcmpeqb ymm1, ymm1, [{reference} + 32]",
+                "vpcmpeqb ymm2, ymm2, [{reference} + 64]",
+                "vpcmpeqb ymm3, ymm3, [{reference} + 96]",
+                "vpand ymm0, ymm0, ymm1",
+                "vpand ymm2, ymm2, ymm3",
+                "vpand ymm0, ymm0, ymm2",
+                "vpmovmskb {mask:e}, ymm0",
+                guest = in(reg) guest.add(index * 128),
+                reference = in(reg) reference.as_ptr(),
+                mask = out(reg) mask,
+                out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+                options(nostack, readonly, preserves_flags)
+            );
+        }
+        if mask != u32::MAX {
+            return false;
+        }
+    }
+    // SAFETY: groups covers exactly the prefix just compared.
+    let guest = unsafe { guest.add(groups.len() * 128) };
+    let (blocks, tail) = remainder.as_chunks::<32>();
     for (index, reference) in blocks.iter().enumerate() {
         let mask: u32;
         // SAFETY: the caller checked the live range, and both operands
@@ -10442,10 +10476,13 @@ mod tests {
         memory.write(base, &bytes).unwrap();
         let mut view = memory.view();
         let view = GuestMemory::View(&mut view);
-        for length in [0_usize, 1, 31, 32, 33, 4095, 4096, 4097, 8189] {
+        for length in [
+            0_usize, 1, 31, 32, 33, 127, 128, 129, 255, 256, 257, 4095, 4096, 4097, 8189,
+        ] {
             let mut expected = bytes[3..3 + length].to_vec();
             assert!(view.equals(base + 3, &expected).unwrap());
-            for index in [0, length / 2, length.saturating_sub(1)] {
+            let probes = [0, length / 2, length.saturating_sub(1)];
+            for index in probes.into_iter().chain(0..length.min(257)) {
                 if let Some(byte) = expected.get_mut(index) {
                     *byte ^= 1;
                     assert!(!view.equals(base + 3, &expected).unwrap());
