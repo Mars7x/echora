@@ -701,6 +701,32 @@ stale submissions and sync timeouts. The checkpoint checksum stayed
 unchanged. The two tuned results span both ordinary results, so this
 comparison does not establish a repeatable speedup.
 
+### Sizing the code copied onto huge pages
+
+On the same saved-room route, 58.69% of 114,953 host samples landed
+in the six translated bundles. Eighteen source regions accounted for
+half of the generated guest code samples. A first [ordered build](codegen-speed.md#profile-guided-code-layout)
+averaged 20.824 FPS with the old 128 MiB limit per mapping and 20.910
+with remapping off. We collected a fresh profile of this build, then
+linked again with the new size estimates. The measurements below use
+that one new build with profiling and image capture disabled.
+
+| Copy limit | Copied MiB | Copy phase ms | FPS | p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Per library | 226 | 42 | 20.661 | 57.406 |
+| Fixed | 778 | 137 | 20.960 | 55.235 |
+| Fixed | 778 | 140 | 21.295 | 54.499 |
+| Per library | 226 | 43 | 21.525 | 55.247 |
+
+The per-library limits saved 552 MiB of startup copying. The times
+cover remapping alone. They do not measure total launch time or peak
+resident memory. The mean FPS difference was under 0.04 and the order
+of the faster result reversed. Every measured interval exceeded the
+60 Hz budget. All four replays completed without recorded GPU skips,
+stale submissions or sync timeouts. The checkpoint checksum held.
+The runner SHA-256 was
+`8d623eb7384bdecd768e7069823cb8be2ce8b6aab4942dc452d918094da656f4`.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

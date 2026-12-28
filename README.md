@@ -86,8 +86,11 @@ to open **System Options**. Use the arrows or D-pad to change settings,
 then press Enter or A to save and resume. Esc or B discards edits.
 The menu marks changes that take effect the next time the game starts.
 
-For an optional way to optimize a prepared game on your machine, see
-[profile-guided builds](docs/codegen-speed.md#profile-guided-host-builds).
+For optional optimizations on your machine, see
+[code layout on Linux](docs/codegen-speed.md#profile-guided-code-layout)
+and [profile-guided host builds](docs/codegen-speed.md#profile-guided-host-builds).
+Sizing code copies per library [saved 552 MiB of startup copying](docs/research.md#sizing-the-code-copied-onto-huge-pages)
+in the room test. Gameplay stayed near 21 FPS.
 
 See [Status](#status) for how far a run gets.
 

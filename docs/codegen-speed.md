@@ -2387,6 +2387,44 @@ for side entrances and for short budgets. The interpreter comparison
 exercises a nested loop, both return and call exits, and stopping and
 resuming at each budget.
 
+## Profile-guided code layout
+
+On Linux you can group the functions used most often in a scene at the
+start of each translated library. This uses the linker's symbol ordering
+support. Start with an unstripped build and an empty `layout/` directory
+inside the translation. Keep profiles and ordering files private.
+
+Set `translation` to the absolute directory printed during preparation.
+Use the same cache, compiler and game for every step. With the
+[room replay](development.md#repeatable-gameplay-benchmarks) set up,
+run these commands from the checkout root.
+
+```sh
+mkdir -p work
+ECHORA_HOST_PROFILE="$PWD/work/room-profile" scripts/benchmark.sh --room "$game" "$checkpoint"
+target/release/echora hot-regions "$translation" work/room-profile --coverage 0.5
+target/release/echora layout "$translation" work/room-profile
+(cd "$translation" && cargo build --release -p echora-run)
+scripts/benchmark.sh --room "$game" "$checkpoint"
+```
+
+Use a fresh profile for each new binary. Relinking changes the addresses
+used to resolve samples. Both commands accept coverage greater than zero
+and at most one. The first ranks regions by generated code samples.
+The second orders symbols by guest-thread samples across the translation,
+including runtime helpers. It defaults to 0.999. For each library it writes a symbol order
+and a `.bytes` estimate of the ordered code size. The runner rounds
+each estimate up to a whole 2 MiB page and caps it at 128 MiB. Older
+layouts without estimates keep the 128 MiB limit. Set
+`ECHORA_HUGE_TEXT_MB=128` to compare the previous fixed limit.
+
+The host profiler disables huge-page remapping. Exclude that run from
+timing. Compare unprofiled replays before and after linking. Check the
+`huge text` line in the run log for actual huge-page use. To isolate
+ordering alone, replay with `ECHORA_HUGE_TEXT=0`. To undo the layout,
+move the generated order and size files out of `layout/` and repeat the build.
+Host profile feedback is a separate setting.
+
 ## Profile-guided host builds
 
 After preparing the game, you can optimize the runner on the same

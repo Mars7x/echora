@@ -15,7 +15,8 @@
 //! (+0.35 GB resident), instruction TLB misses -94%. With the default layout
 //! the misses fall as much but the frame does not get faster, and all of the
 //! text costs +1.4 GB resident. So by default only mappings whose code
-//! segment the linker aligned to 2 MiB move, 128 MiB of each from its start.
+//! segment the linker aligned to 2 MiB move. The layout supplies a size
+//! estimate for each hot prefix, capped at 128 MiB per mapping.
 //!
 //! `ECHORA_HUGE_TEXT=0` turns it off, `=1` moves every mapping (all of it
 //! unless bounded). `ECHORA_HUGE_TEXT_MB` bounds what each mapping gets from
@@ -49,10 +50,10 @@ pub(crate) fn remap_once() {
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
         {
-            Some(0) => usize::MAX,
-            Some(mb) => mb << 20,
-            None if every => usize::MAX,
-            None => DEFAULT_MB << 20,
+            Some(0) => Some(usize::MAX),
+            Some(mb) => Some(mb.saturating_mul(1 << 20)),
+            None if every => Some(usize::MAX),
+            None => None,
         };
         let started = std::time::Instant::now();
         let (mappings, bytes) = remap(limit, !every);
@@ -67,10 +68,37 @@ pub(crate) fn remap_once() {
     });
 }
 
+// The CLI writes the estimated prefix length next to each order file.
+// A missing estimate (older layouts) keeps the previous fixed limit.
+fn layout_limit(path: &std::path::Path) -> Option<usize> {
+    use std::io::Read;
+    let release = path.parent()?;
+    if !release.ends_with("target/release") {
+        return None;
+    }
+    let dir = release.parent()?.parent()?.join("layout");
+    let name = path.file_name()?.to_str()?;
+    if !dir.join(format!("{name}.order")).is_file() {
+        return None;
+    }
+    let mut bytes = String::new();
+    std::fs::File::open(dir.join(format!("{name}.bytes")))
+        .ok()?
+        .take(32)
+        .read_to_string(&mut bytes)
+        .ok()?;
+    prefix_limit(&bytes)
+}
+
+fn prefix_limit(bytes: &str) -> Option<usize> {
+    let bytes = bytes.trim().parse::<usize>().ok()?;
+    (bytes > 0).then(|| bytes.min(DEFAULT_MB << 20).next_multiple_of(HUGE))
+}
+
 /// The executable file mappings of the runner and the libraries in its
 /// directory, as (start, end, whether the file's segment there is aligned
-/// to 2 MiB).
-fn own_text() -> Vec<(usize, usize, bool)> {
+/// to 2 MiB, file path).
+fn own_text() -> Vec<(usize, usize, bool, std::path::PathBuf)> {
     let Ok(exe) = std::fs::read_link("/proc/self/exe") else {
         return Vec::new();
     };
@@ -86,8 +114,8 @@ fn own_text() -> Vec<(usize, usize, bool)> {
             let range = fields.next()?;
             let perms = fields.next()?;
             let offset = u64::from_str_radix(fields.next()?, 16).ok()?;
-            let path = fields.nth(2)?;
-            let path = std::path::Path::new(path);
+            // The mapped file name may include spaces.
+            let path = std::path::Path::new(&line[line.find('/')?..]);
             if !perms.starts_with("r-x") || (path != exe && path.parent() != Some(dir)) {
                 return None;
             }
@@ -96,6 +124,7 @@ fn own_text() -> Vec<(usize, usize, bool)> {
                 usize::from_str_radix(start, 16).ok()?,
                 usize::from_str_radix(end, 16).ok()?,
                 segment_align(path, offset).is_some_and(|align| align >= HUGE as u64),
+                path.to_owned(),
             ))
         })
         .collect()
@@ -134,13 +163,16 @@ fn segment_align(path: &std::path::Path, offset: u64) -> Option<u64> {
 /// Move each mapping's whole 2 MiB pages, up to `limit` bytes from its
 /// start, onto huge-page memory; with `only_aligned`, only mappings whose
 /// segment is aligned to 2 MiB. Returns the mappings and bytes moved.
-fn remap(limit: usize, only_aligned: bool) -> (usize, usize) {
+fn remap(limit: Option<usize>, only_aligned: bool) -> (usize, usize) {
     let mut mappings = 0;
     let mut moved = 0;
-    for (start, end, aligned) in own_text() {
+    for (start, end, aligned, path) in own_text() {
         if only_aligned && !aligned {
             continue;
         }
+        let limit = limit
+            .or_else(|| layout_limit(&path))
+            .unwrap_or(DEFAULT_MB << 20);
         let low = start.next_multiple_of(HUGE);
         let high = (end.min(start.saturating_add(limit))) & !(HUGE - 1);
         if high <= low {
@@ -219,6 +251,37 @@ fn anon_huge_bytes() -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn layout_prefix_rounds_up_and_never_exceeds_the_default() {
+        use super::{DEFAULT_MB, HUGE, prefix_limit};
+        assert_eq!(prefix_limit("1\n"), Some(HUGE));
+        assert_eq!(prefix_limit(&HUGE.to_string()), Some(HUGE));
+        assert_eq!(prefix_limit(&(HUGE + 1).to_string()), Some(2 * HUGE));
+        assert_eq!(
+            prefix_limit(&usize::MAX.to_string()),
+            Some(DEFAULT_MB << 20)
+        );
+        assert_eq!(prefix_limit("0"), None);
+        assert_eq!(prefix_limit("invalid"), None);
+    }
+
+    #[test]
+    fn sizes_are_specific_to_the_ordered_library() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = root.path().join("layout");
+        std::fs::create_dir(&layout).unwrap();
+        let path = root.path().join("target/release/libexample.so");
+        std::fs::write(layout.join("libexample.so.bytes"), "13\n").unwrap();
+        assert_eq!(super::layout_limit(&path), None);
+        std::fs::write(layout.join("libexample.so.order"), "entry\n").unwrap();
+        assert_eq!(super::layout_limit(&path), Some(super::HUGE));
+        assert_eq!(super::layout_limit(&path.with_file_name("other.so")), None);
+        assert_eq!(
+            super::layout_limit(&root.path().join("other/release/libexample.so")),
+            None
+        );
+    }
+
     #[inline(never)]
     fn sum(values: &[u64]) -> u64 {
         values.iter().sum()
@@ -235,7 +298,7 @@ mod tests {
         let before: Vec<u8> = (0..64)
             .map(|offset| unsafe { *((probe + offset) as *const u8) })
             .collect();
-        let (mappings, bytes) = super::remap(usize::MAX, false);
+        let (mappings, bytes) = super::remap(Some(usize::MAX), false);
         if bytes > 0 {
             assert!(mappings > 0);
         }

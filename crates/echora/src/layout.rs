@@ -60,26 +60,32 @@ pub fn write_order_files(
     profile: &Path,
     coverage: f64,
 ) -> Result<Vec<(String, usize)>> {
+    validate_coverage(coverage)?;
     let Profile { total, weights } = read_profile(translation, profile)?;
+    if weights.is_empty() {
+        bail!("no named functions in this profile. Use the matching unstripped translation");
+    }
     let mut ranked: Vec<_> = weights.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let wanted = (total as f64 * coverage.clamp(0.0, 1.0)).ceil() as u64;
-    let mut files: HashMap<String, Vec<String>> = HashMap::new();
+    ranked.sort_by(|a, b| b.1.samples.cmp(&a.1.samples).then_with(|| a.0.cmp(&b.0)));
+    let mut files: HashMap<String, (Vec<String>, u64)> = HashMap::new();
     let mut taken = 0;
-    for ((path, name), count) in ranked {
-        if taken >= wanted {
+    for ((path, name), weight) in ranked {
+        if coverage < 1.0 && taken as f64 / total as f64 >= coverage {
             break;
         }
-        taken += count;
+        taken += weight.samples;
         let file = path.file_name().unwrap_or_default().to_string_lossy();
-        files.entry(file.into_owned()).or_default().push(name);
+        let (names, bytes) = files.entry(file.into_owned()).or_default();
+        names.push(name);
+        *bytes = bytes.saturating_add(weight.bytes);
     }
     let dir = layout_dir(translation);
     std::fs::create_dir_all(&dir)?;
     let mut written: Vec<_> = files
         .into_iter()
-        .map(|(file, names)| {
+        .map(|(file, (names, bytes))| {
             std::fs::write(dir.join(format!("{file}.order")), names.join("\n") + "\n")?;
+            std::fs::write(dir.join(format!("{file}.bytes")), format!("{bytes}\n"))?;
             Ok((file, names.len()))
         })
         .collect::<Result<_>>()?;
@@ -91,7 +97,13 @@ pub fn write_order_files(
 /// helpers and runtime code. Only samples inside a symbol have a name.
 struct Profile {
     total: u64,
-    weights: HashMap<(PathBuf, String), u64>,
+    weights: HashMap<(PathBuf, String), Weight>,
+}
+
+#[derive(Default)]
+struct Weight {
+    samples: u64,
+    bytes: u64,
 }
 
 fn read_profile(translation: &Path, profile: &Path) -> Result<Profile> {
@@ -106,13 +118,21 @@ fn read_profile(translation: &Path, profile: &Path) -> Result<Profile> {
     let mut total = 0_u64;
     for (path, group) in samples {
         let table = Symbols::read(path).with_context(|| format!("read {}", path.display()))?;
-        let mut hits = HashMap::<&str, u64>::new();
+        let mut hits = HashMap::<&str, Weight>::new();
         for (offset, count) in group {
             total = total
                 .checked_add(count)
                 .context("host profile count overflow")?;
             if let Some(name) = table.at_offset(offset) {
-                *hits.entry(name).or_default() += count;
+                hits.entry(name).or_default().samples += count;
+            }
+        }
+        // The linker orders every occurrence of a matching name, even
+        // when the profile sampled only one copy. Allow for alignment
+        // between functions. This estimate only bounds startup copying.
+        for (_, size, name) in &table.functions {
+            if let Some(hit) = hits.get_mut(name.as_str()) {
+                hit.bytes = hit.bytes.saturating_add(size.saturating_add(63));
             }
         }
         for (name, count) in hits {
@@ -128,16 +148,21 @@ fn read_profile(translation: &Path, profile: &Path) -> Result<Profile> {
     Ok(Profile { total, weights })
 }
 
-pub fn hot_regions(translation: &Path, profile: &Path, coverage: f64) -> Result<Vec<u64>> {
+fn validate_coverage(coverage: f64) -> Result<()> {
     if !(coverage > 0.0 && coverage <= 1.0) {
         bail!("coverage must be greater than zero and at most one");
     }
+    Ok(())
+}
+
+pub fn hot_regions(translation: &Path, profile: &Path, coverage: f64) -> Result<Vec<u64>> {
+    validate_coverage(coverage)?;
     let profile = read_profile(translation, profile)?;
     rank_regions(
         profile
             .weights
             .into_iter()
-            .map(|((_, name), count)| (name, count)),
+            .map(|((_, name), weight)| (name, weight.samples)),
         coverage,
     )
 }
@@ -386,17 +411,26 @@ mod tests {
         let [hot, warm] = &symbols.functions[..] else {
             panic!("expected two fixture functions");
         };
-        let profile = format!(
-            "10000000-{:x} r-xp 00000000 00:00 0 {}\n--\n\
-             7 {:#x} 1 0x0 5\n3 {:#x} 1 0x0 5\n50 {:#x} 1 0x0 0\n",
-            0x1000_0000 + len,
-            copy.display(),
-            0x1000_0000 + hot.0,
-            0x1000_0000 + warm.0,
-            0x1000_0000 + warm.0,
-        );
+        let profile = |first, second| {
+            format!(
+                "10000000-{:x} r-xp 00000000 00:00 0 {}\n--\n\
+             {first} {:#x} 1 0x0 5\n{second} {:#x} 1 0x0 5\n50 {:#x} 1 0x0 0\n",
+                0x1000_0000 + len,
+                copy.display(),
+                0x1000_0000 + hot.0,
+                0x1000_0000 + warm.0,
+                0x1000_0000 + warm.0,
+            )
+        };
         let path = release.join("profile.txt");
-        std::fs::write(&path, profile).unwrap();
+        // Multiplying 0.55 by 100 rounds above 55. Exactly 55 hits
+        // should still suffice to place just the first symbol.
+        std::fs::write(&path, profile(55, 45)).unwrap();
+        let written = write_order_files(&release, &path, 0.55).unwrap();
+        assert_eq!(written, vec![("echora-run".to_owned(), 1)]);
+        let size = std::fs::read_to_string(release.join("layout/echora-run.bytes")).unwrap();
+        assert_eq!(size.trim().parse::<u64>().unwrap(), hot.1 + 63);
+        std::fs::write(&path, profile(7, 3)).unwrap();
         let written = write_order_files(&release, &path, 1.0).unwrap();
         assert_eq!(written, vec![("echora-run".to_owned(), 2)]);
         let err = hot_regions(&release, &path, 0.8).unwrap_err();
@@ -443,8 +477,10 @@ mod tests {
     }
 
     #[test]
-    fn hot_region_input_requires_a_valid_fraction() {
+    fn profile_commands_require_a_valid_fraction() {
         for coverage in [0.0, -1.0, f64::NAN, 1.01] {
+            let err = write_order_files(Path::new(""), Path::new(""), coverage).unwrap_err();
+            assert!(err.to_string().contains("coverage"));
             let err = hot_regions(Path::new(""), Path::new(""), coverage).unwrap_err();
             assert!(err.to_string().contains("coverage"));
         }
