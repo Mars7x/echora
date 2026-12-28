@@ -1,6 +1,6 @@
 # Launcher design
 
-The launcher uses Skaera on Wayland and follows the [Skaera human interface guidelines](https://github.com/Mars7x/skaera/blob/08c5b0c64c3e422d4fbed48b7b63aed3348107a7/docs/hig.md).
+The launcher uses Skaera 2026.12.27 on Wayland and follows the [Skaera human interface guidelines](https://github.com/Mars7x/skaera/blob/320217b8c00312e7fbe4ce351db9c66229cecc5b/docs/hig.md).
 `echora-launcher` handles installation, settings storage, controller input
 and starting the game.
 
@@ -25,9 +25,17 @@ and installation details live in Settings. The game handles save selection.
 The launcher never opens save files. Without a game, the page offers a
 file and a folder chooser.
 
-The main menu opens Settings, Keyboard shortcuts and About Echora. Changes
-to settings are saved immediately. First launch shows preparation progress
+The main menu starts with file and folder actions when available, followed
+by Source code and Quit. The last group always contains Keyboard shortcuts,
+About Echora and Settings, in that order. Changes to settings are saved immediately. First launch shows preparation progress
 in place of Play. Errors stay visible until dismissed.
+
+Skaera handles Tab and Shift+Tab between the header and content of
+`ToolbarView`. Its dialogs restore the previous focus and schedule their
+own animation frames. The launcher moves focus to the default action
+when installation replaces the previous controls. The view tests check
+menu order, focus restoration, controller navigation and layout at
+360 and 920 points.
 
 ## Setup controls
 

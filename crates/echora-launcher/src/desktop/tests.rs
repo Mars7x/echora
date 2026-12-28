@@ -172,13 +172,24 @@ fn choices_update_the_settings_file_and_dismiss(cx: &mut TestAppContext) {
 fn menu_and_shortcut_open_their_dialogs(cx: &mut TestAppContext) {
     let (_, window) = open(cx, 840., false);
     click(window, "main-menu");
-    for item in [
-        "main-menu-menu-settings",
+    let rows = [
+        "main-menu-menu-open-file",
+        "main-menu-menu-open-folder",
+        "main-menu-menu-source",
+        "main-menu-menu-quit",
         "main-menu-menu-shortcuts",
         "main-menu-menu-about",
-    ] {
-        assert!(window.debug_bounds(item).is_some(), "{item}");
-    }
+        "main-menu-menu-settings",
+    ]
+    .map(|item| {
+        window
+            .debug_bounds(item)
+            .unwrap_or_else(|| panic!("missing {item}"))
+    });
+    assert!(
+        rows.windows(2)
+            .all(|pair| pair[0].bottom() <= pair[1].top())
+    );
     click(window, "main-menu-menu-about");
     assert!(
         window

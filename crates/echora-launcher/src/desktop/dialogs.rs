@@ -19,7 +19,7 @@ const QUIT: (&str, &str) = ("Quit", "Ctrl+Q");
 fn shortcuts() -> [ShortcutsSection; 2] {
     [
         ShortcutsSection::new("Echora").items(
-            [FILE, FOLDER, SETTINGS, SHORTCUTS, QUIT]
+            [FILE, FOLDER, QUIT, SHORTCUTS, SETTINGS]
                 .map(|(label, keys)| ShortcutsItem::new(label, keys)),
         ),
         ShortcutsSection::new("Navigation")
@@ -36,33 +36,22 @@ fn shortcuts() -> [ShortcutsSection; 2] {
 }
 
 impl Launcher {
-    pub(super) fn request_dialog(
-        &mut self,
-        sheet: Sheet,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn request_dialog(&mut self, sheet: Sheet, cx: &mut Context<Self>) {
         if self.progress_only() {
             return;
         }
         if self.sheet == Some(sheet) {
-            self.dismiss(window, cx);
+            self.dismiss(cx);
         } else if self.sheet.is_none() {
-            self.return_focus = window.focused(cx);
             self.sheet = Some(sheet);
             self.reset_menu();
             cx.notify();
         }
     }
 
-    pub(super) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn dismiss(&mut self, cx: &mut Context<Self>) {
         if self.view.chooser.take().is_none() {
             self.sheet = None;
-            let target = self
-                .return_focus
-                .take()
-                .unwrap_or_else(|| self.default_focus(cx));
-            window.focus(&target);
         }
         cx.notify();
     }
@@ -71,8 +60,8 @@ impl Launcher {
         let target = cx.entity().downgrade();
         let show = |sheet| {
             let target = target.clone();
-            move |window: &mut Window, cx: &mut App| {
-                let _ = target.update(cx, |this, cx| this.request_dialog(sheet, window, cx));
+            move |_: &mut Window, cx: &mut App| {
+                let _ = target.update(cx, |this, cx| this.request_dialog(sheet, cx));
             }
         };
         let open = |directory| {
@@ -100,10 +89,19 @@ impl Launcher {
                 None::<&str>,
                 Menu::new()
                     .item(
-                        MenuItem::new("settings", SETTINGS.0)
-                            .shortcut(SETTINGS.1)
-                            .on_activate(show(Sheet::Settings)),
+                        MenuItem::new("source", "Source code")
+                            .icon("external-link")
+                            .on_activate(|_, cx| cx.open_url(env!("CARGO_PKG_REPOSITORY"))),
                     )
+                    .item(
+                        MenuItem::new("quit", QUIT.0)
+                            .shortcut(QUIT.1)
+                            .on_activate(|_, cx| cx.quit()),
+                    ),
+            )
+            .section(
+                None::<&str>,
+                Menu::new()
                     .item(
                         MenuItem::new("shortcuts", SHORTCUTS.0)
                             .shortcut(SHORTCUTS.1)
@@ -111,18 +109,10 @@ impl Launcher {
                     )
                     .item(MenuItem::new("about", "About Echora").on_activate(show(Sheet::About)))
                     .item(
-                        MenuItem::new("source", "Source code")
-                            .icon("external-link")
-                            .on_activate(|_, cx| cx.open_url(env!("CARGO_PKG_REPOSITORY"))),
+                        MenuItem::new("settings", SETTINGS.0)
+                            .shortcut(SETTINGS.1)
+                            .on_activate(show(Sheet::Settings)),
                     ),
-            )
-            .section(
-                None::<&str>,
-                Menu::new().item(
-                    MenuItem::new("quit", QUIT.0)
-                        .shortcut(QUIT.1)
-                        .on_activate(|_, cx| cx.quit()),
-                ),
             );
         MenuButton::new("main-menu")
             .icon("open-menu")
@@ -140,8 +130,8 @@ impl Launcher {
     ) -> Option<AnyElement> {
         let (&sheet, phase) = self.view.dialog.shown()?;
         let view = cx.entity().downgrade();
-        let close = move |window: &mut Window, cx: &mut App| {
-            let _ = view.update(cx, |this, cx| this.dismiss(window, cx));
+        let close = move |_: &mut Window, cx: &mut App| {
+            let _ = view.update(cx, |this, cx| this.dismiss(cx));
         };
         let phone = width <= breakpoints::PHONE;
         let ring = &self.view.ring;

@@ -93,9 +93,6 @@ struct Launcher {
     /// Focus moves to the default control on the next frame, after the one
     /// that held it went away.
     refocus: bool,
-    /// The control focused when a sheet opened, which gets focus back when
-    /// it closes.
-    return_focus: Option<FocusHandle>,
     game: Option<Game>,
     settings: Settings,
     settings_path: Option<PathBuf>,
@@ -290,7 +287,6 @@ impl Launcher {
             focus: cx.focus_handle(),
             view,
             refocus: false,
-            return_focus: None,
             game: None,
             settings,
             settings_path,
@@ -410,7 +406,6 @@ impl Launcher {
         // The sheet's controls go with it, so focus moves to the launcher.
         self.sheet = None;
         self.reset_menu();
-        self.return_focus = None;
         self.refocus = true;
         cx.notify();
         cx.spawn(async move |this, cx| {

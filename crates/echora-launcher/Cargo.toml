@@ -17,10 +17,10 @@ echora-config.workspace = true
 echora-content.workspace = true
 echora-input.workspace = true
 libc = "0.2"
-skaera = { git = "https://github.com/Mars7x/skaera.git", rev = "08c5b0c64c3e422d4fbed48b7b63aed3348107a7" }
+skaera = { git = "https://github.com/Mars7x/skaera.git", rev = "320217b8c00312e7fbe4ce351db9c66229cecc5b" }
 
 [dev-dependencies]
-skaera = { git = "https://github.com/Mars7x/skaera.git", rev = "08c5b0c64c3e422d4fbed48b7b63aed3348107a7", features = ["test-support"] }
+skaera = { git = "https://github.com/Mars7x/skaera.git", rev = "320217b8c00312e7fbe4ce351db9c66229cecc5b", features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

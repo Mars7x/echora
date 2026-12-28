@@ -75,9 +75,6 @@ unwrap_used = "warn"
 [profile.dev.package.ttf-parser]
 opt-level = 3
 
-[profile.dev.package.unicode-ccc]
-opt-level = 3
-
 [profile.dev.package.read-fonts]
 opt-level = 3
 

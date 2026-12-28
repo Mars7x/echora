@@ -6,4 +6,4 @@
 - The game artwork, title and Play button are centred in the window.
 - The launcher no longer reads your saves.
 - The launcher follows your desktop colours, text size and motion settings.
-- Find keyboard shortcuts in the main menu.
+- Keyboard shortcuts, About Echora and Settings are grouped at the end of the main menu.

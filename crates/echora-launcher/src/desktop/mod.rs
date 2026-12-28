@@ -181,20 +181,11 @@ impl Launcher {
         self.view.ring.handle(id.into(), cx)
     }
 
-    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keys = &event.keystroke;
-        let mods = keys.modifiers;
-        if keys.key == "tab" && !(mods.control || mods.alt || mods.platform) {
-            if mods.shift {
-                window.focus_prev_section();
-            } else {
-                window.focus_next_section();
-            }
-            cx.stop_propagation();
-        }
         if self.sheet.is_some() && (keys.key == "escape" || widgets::navigation::is_back_key(keys))
         {
-            self.dismiss(window, cx);
+            self.dismiss(cx);
             cx.stop_propagation();
         }
     }
@@ -208,9 +199,7 @@ impl Render for Launcher {
         let width = breakpoints::available_width(window);
         let animate = motion::animate(cx);
         self.view.ring.begin();
-        if self.view.dialog.sync(self.sheet.as_ref(), animate) {
-            motion::next_frame(window);
-        }
+        self.view.dialog.sync(self.sheet.as_ref(), animate);
         if std::mem::take(&mut self.refocus) && self.sheet.is_none() {
             window.focus(&self.default_focus(cx));
         }
@@ -253,11 +242,11 @@ impl Render for Launcher {
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .on_action(cx.listener(|this, _: &ChooseGame, _, cx| this.choose_source(false, cx)))
             .on_action(cx.listener(|this, _: &ChooseFolder, _, cx| this.choose_source(true, cx)))
-            .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
-                this.request_dialog(Sheet::Settings, window, cx)
+            .on_action(cx.listener(|this, _: &ToggleSettings, _, cx| {
+                this.request_dialog(Sheet::Settings, cx)
             }))
-            .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| {
-                this.request_dialog(Sheet::Shortcuts, window, cx)
+            .on_action(cx.listener(|this, _: &ShowShortcuts, _, cx| {
+                this.request_dialog(Sheet::Shortcuts, cx)
             }))
             .on_action(cx.listener(|this, _: &NextTab, _, cx| this.step_tab(1, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, _, cx| this.step_tab(-1, cx)))
