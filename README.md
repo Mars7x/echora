@@ -30,10 +30,12 @@ I'm working toward sustained 60 FPS in gameplay. That leaves about
 before its readback finishes. When the CPU and GPU write to the same
 buffer, Echora now [checks which bytes to keep](docs/research.md#preserving-newer-cpu-writes)
 without allocating temporary lists. A [saved-game replay](docs/research.md#movement-in-the-starting-room)
-averaged 21.0 FPS with movement in the starting room. Keeping all mip
+averaged about 21 FPS in the starting room across two control runs.
+Profile feedback gave mixed results on this route. Keeping all mip
 levels when scaling removed 21 skipped draws on that route.
 The [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 can replay a copy of a save and report how many frames missed the budget.
+Use `--room` to repeat the movement test and check for rendering and sync errors.
 
 Water, fog and ground cover still differ from the console. Echora translates
 34,264 of 34,275 captured GPU programs. It skips and reports draws that

@@ -3,6 +3,24 @@
 set -eu
 umask 077
 ulimit -c 0
+room=false
+if [ "${1:-}" = --room ]; then
+    if [ "$#" -ne 3 ]; then
+        echo "usage: $0 --room GAME CHECKPOINT_DIRECTORY" >&2
+        exit 2
+    fi
+    room=true
+    set -- "$2" 4000 5600 "$3"
+    keys=$(python3 - <<'PY'
+buttons = ["A", "PLUS", "A", "PLUS", "A", "B", "A"]
+keys = ["NONE"] * 450
+keys[::15] = buttons + ["A"] * (30 - len(buttons))
+keys += ["STICK_L_DOWN"] * 45 + ["STICK_L_UP"] * 25 + ["STICK_L_RIGHT"] * 45
+print(",".join(keys + ["NONE"] * 235))
+PY
+)
+    export ECHORA_AUTO_PRESS=8 ECHORA_AUTO_KEYS="$keys"
+fi
 if [ "$#" -ne 3 ] && [ "$#" -ne 4 ]; then
     echo "usage: $0 GAME FIRST LAST [CHECKPOINT_DIRECTORY]" >&2
     exit 2
@@ -49,3 +67,18 @@ report=$(sed -n 's/^report: //p' "$trial/run.log" | head -1)
 cp -- "$report" "$trial/report.json"
 target/debug/examples/frame_times "$trial/report.json" "$2" "$3" > "$trial/pacing.txt"
 cat "$trial/pacing.txt"
+if [ "$room" = true ]; then
+    python3 - "$trial/report.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as report:
+    nvn = json.load(report)["nvn"]
+skips = sum(count for note, count in nvn["gpu_notes"].items() if "skipped:" in note)
+stale = nvn["stale_command_submissions"]
+timeouts = sum(nvn["sync_timeouts"].values())
+print(f"Skipped GPU operations {skips}, stale submissions {stale}, sync timeouts {timeouts}")
+if skips or stale or timeouts or nvn["presented_frames"] != 5600:
+    sys.exit("Room replay failed validation")
+PY
+fi

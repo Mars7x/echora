@@ -11,6 +11,27 @@ printf 'original\n' > "start save/progress"
 cat > target/release/echora <<'RUN'
 #!/bin/sh
 set -eu
+if [ "$ECHORA_PROFILE_FROM" = 4000 ]; then
+    test "$ECHORA_STOP_PRESENT" = 5600
+    test "$ECHORA_AUTO_PRESS" = 8
+    grep -qx original "$ECHORA_SAVE_DIR/progress"
+    echo 'report: synthetic report.json'
+    python3 - "$2" <<'PY'
+import json, os, sys
+
+keys = os.environ["ECHORA_AUTO_KEYS"].split(",")
+assert len(keys) == 800 and keys[449] == keys[565] == "NONE"
+assert keys[450:565] == ["STICK_L_DOWN"]*45 + ["STICK_L_UP"]*25 + ["STICK_L_RIGHT"]*45
+case = sys.argv[1]
+nvn = dict(presented_frames=5600, present_timestamps_us=list(range(5600)),
+           gpu_notes={"draw skipped: mip": 21} if case == "skip" else {"draw": 50},
+           stale_command_submissions=int(case == "stale"),
+           sync_timeouts={"0x1": 1} if case == "timeout" else {})
+with open("synthetic report.json", "w") as f:
+    json.dump({"nvn": nvn}, f)
+PY
+    exit 0
+fi
 test "$ECHORA_PROFILE_FROM" = 1
 test "$ECHORA_STOP_PRESENT" = 3
 test "$ECHORA_PRESENT_INTERVALS" = 1
@@ -32,6 +53,11 @@ benchmark="$root/scripts/benchmark.sh"
 grep -qx original "start save/progress"
 test "$(find work -name pacing.txt -size +0c | wc -l)" -eq 2
 test "$(find work -name progress | wc -l)" -eq 2
+"$benchmark" --room clean "start save"
+for case in skip stale timeout; do
+    if "$benchmark" --room "$case" "start save" > output 2>&1; then exit 1; fi
+    grep -q 'Room replay failed validation' output
+done
 ln -s "$PWD/start save/progress" "start save/link"
 if "$benchmark" resume 1 3 "start save"; then exit 1; fi
 if "$benchmark" fresh 3 1; then exit 1; fi

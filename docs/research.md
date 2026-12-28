@@ -678,6 +678,29 @@ The last run had no stale submissions or sync timeouts. All 1,600
 intervals exceeded 16.67 ms. Its runner SHA-256 was
 `f12efb38fe8c69aadba16f0ad23672ade3a7fb0fec77c7396bae39f54ecc6c7f`.
 
+#### Profile feedback on the same route
+
+I trained the host on one room replay with a capture at present 4,400
+and excluded that instrumented run from timing. The capture matched
+the earlier player position and HUD. The timed runs used the same
+translated game, checkpoint, input sequence and default command budget
+without captures. The first row repeats the last measurement above.
+
+| Run in order | FPS | Median ms | p95 ms | p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary | 20.999 | 47.590 | 55.569 | 63.353 |
+| Profile-guided | 22.081 | 45.140 | 52.367 | 58.392 |
+| Profile-guided repeat | 20.884 | 47.803 | 55.272 | 63.000 |
+| Ordinary after reset | 20.960 | 47.885 | 55.538 | 63.578 |
+
+The profile-guided runner SHA-256 was
+`dc1763c4a58038470335b2e33e51a744f2b7068214bb4b7a926fd91dcc9f2e83`.
+Reset reproduced the original binary. Every one of the 6,400 intervals
+exceeded the frame budget. All four reports had zero recorded GPU skips,
+stale submissions and sync timeouts. The checkpoint checksum stayed
+unchanged. The two tuned results span both ordinary results, so this
+comparison does not establish a repeatable speedup.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

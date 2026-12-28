@@ -201,17 +201,14 @@ at sample 3,600 and ends at 4,520. Loading times can shift the picture
 relative to the script. Replace the final path with your own checkpoint.
 
 ```sh
-keys=$(python3 - <<'PY'
-buttons = ["A", "PLUS", "A", "PLUS", "A", "B", "A"]
-keys = ["NONE"] * 450
-keys[::15] = buttons + ["A"] * (30 - len(buttons))
-keys += ["STICK_L_DOWN"] * 45 + ["STICK_L_UP"] * 25 + ["STICK_L_RIGHT"] * 45
-print(",".join(keys + ["NONE"] * 235))
-PY
-)
-ECHORA_AUTO_PRESS=8 ECHORA_AUTO_KEYS="$keys" scripts/benchmark.sh \
-  /path/to/game.nup 4000 5600 work/checkpoints/post-cutscene
+scripts/benchmark.sh --room /path/to/game.nup work/checkpoints/post-cutscene
 ```
+
+This preset requires Python 3. It measures presents 4,000–5,600 and
+exits unsuccessfully if the report contains skipped GPU operations,
+stale command submissions or sync timeouts. The pacing file and report
+remain available for diagnosis. The general range mode still accepts
+runs with these diagnostics.
 
 For a before-and-after graphics measurement, use the same game data,
 driver, settings and warmed shader cache. Run each build through the same
