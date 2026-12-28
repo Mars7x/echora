@@ -982,6 +982,13 @@ runs with the default settings on a qualifying host. All four used
 `scripts/benchmark.sh --room` and runner SHA-256
 `1fe063420d6072e4e93356d0553f9783657797eddbcebb44f1f320ed53c91996`.
 
+The earliest uncaptured starting room run averaged 20.834 FPS. The
+two separate-core runs averaged 22.0155 FPS, a difference of 1.18 FPS
+(5.7%). The earlier build skipped 21 draws and used a larger command
+budget. Only the four runs above isolate the worker placement change.
+These results cover the starting room after the cutscene and say
+nothing about performance on the longer route through the village.
+
 #### Opening forest cross-check
 
 Two fresh starts used the same executable, the default opening keys
@@ -1007,6 +1014,37 @@ timeouts. All 700 aligned intervals exceeded 16.67 ms. This single pair
 is a preliminary check. Timing alone cannot establish identical camera
 motion. The scene occurs before the player gains control and differs
 from the longer playable forest route.
+
+### Compute writes in the starting room
+
+In one trace, 21 direct dispatches used 13 compute programs in a single
+submission. A register offset could make a small dispatch appear to
+write over 4 GiB. That range included unrelated uniform buffers, so the
+CPU waited for the GPU before reading them.
+
+The shader analysis now follows forward branches and keeps only register
+values shared by all incoming paths. It uses the dispatch dimensions to
+bound writes. Unknown addresses, loops and arithmetic overflow retain
+the conservative fallback. Texture handle evaluation also tracks only
+the constant banks reachable from a handle, including both sides of a
+selection. A simulator test checks the writes on both branch paths.
+
+| Starting room run | FPS | p95 ms | p99 ms | Deferred uniform reads |
+| --- | ---: | ---: | ---: | ---: |
+| Separate cores, first | 22.094 | 52.325 | 59.158 | 5,139 |
+| Separate cores, second | 21.937 | 51.796 | 58.865 | 5,209 |
+| Handle dependencies only | 22.025 | 52.148 | 57.742 | 5,112 |
+| Both changes, first | 23.138 | 49.454 | 55.522 | 1,817 |
+| Both changes, second | 22.864 | 49.684 | 56.344 | 1,817 |
+
+The last two runs averaged 23.00 FPS, up 0.99 FPS from the earlier
+separate-core pair. These runs used the same translated game libraries
+and the same private save. The handle-only run and first combined run
+captured present 3,700 before timing presents 4,000–5,600. Both captures
+showed the same room and character position. The two combined runs
+reported no skipped GPU work, stale submissions or sync timeouts.
+All 3,200 measured intervals missed the 60 Hz budget. Runner SHA-256
+`9455c875e05183b5a7994b4ba54f6c934e811374fbcbaed056f4d12f56a7b0e0`.
 
 ### Where the image memory went
 

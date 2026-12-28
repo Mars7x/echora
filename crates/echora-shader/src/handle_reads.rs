@@ -50,6 +50,38 @@ enum Expr {
     Select(Id, Id, Id),
 }
 
+/// Only constants reachable from a handle can cause a CPU read.
+/// The compiler appends operands before their users. Propagate bank
+/// masks once in that order, including both arms of a selection and
+/// every input to a global load's address.
+fn handle_banks(expressions: &[Expr], handles: &[Id]) -> u32 {
+    if handles.is_empty() {
+        return 0;
+    }
+    let mut masks = Vec::with_capacity(expressions.len());
+    for &expr in expressions {
+        let mask = match expr {
+            Expr::Constant { bank, .. } => 1u32.checked_shl(u32::from(bank)).unwrap_or(0),
+            Expr::Literal(_) | Expr::LocalId(_) | Expr::GroupId(_) => 0,
+            Expr::Not(a) | Expr::ShiftLeft(a, _) => masks[a],
+            Expr::Add(a, b) | Expr::Multiply(a, b) | Expr::And(a, b) | Expr::NotEqual(a, b) => {
+                masks[a] | masks[b]
+            }
+            Expr::Select(cond, a, b) => masks[cond] | masks[a] | masks[b],
+            Expr::Load {
+                base: [a, b],
+                offset: [lo, hi],
+                ..
+            }
+            | Expr::MultiplyAddWide {
+                a, b, c: [lo, hi], ..
+            } => masks[a] | masks[b] | masks[lo] | masks[hi],
+        };
+        masks.push(mask);
+    }
+    handles.iter().fold(0, |mask, &id| mask | masks[id])
+}
+
 /// Expressions for handles read in a straight-line shader prefix, with
 /// each register value derived from constants or uniform global addresses.
 #[derive(Debug)]
@@ -82,14 +114,7 @@ impl HandleReads {
                 break;
             }
         }
-        // Include both sides of a selection, even if a particular draw
-        // can only reach one. Compute once per shader, outside replay.
-        let mut constant_banks = 0;
-        for expression in &compiler.expressions {
-            if let Expr::Constant { bank, .. } = *expression {
-                constant_banks |= 1u32.checked_shl(u32::from(bank)).unwrap_or(0);
-            }
-        }
+        let constant_banks = handle_banks(&compiler.expressions, &compiler.handles);
         Self {
             expressions: compiler.expressions,
             handles: compiler.handles,
@@ -103,8 +128,7 @@ impl HandleReads {
     }
 
     /// Whether evaluating a handle can read from this constant bank.
-    /// Include all referenced constants in the analyzed prefix. Treat a
-    /// bank outside the mask conservatively.
+    /// Treat a bank outside the mask conservatively.
     pub fn may_read_bank(&self, bank: u32) -> bool {
         bank >= u32::BITS || self.constant_banks & (1 << bank) != 0
     }
@@ -216,7 +240,7 @@ pub struct GlobalWrites {
 }
 
 impl GlobalWrites {
-    /// Build a plan for a straight-line compute program.
+    /// Build a plan for a compute program with bounded writes.
     pub fn from_program(program: &[u8]) -> Option<Self> {
         if crate::is_graphics(program) {
             return None;
@@ -234,12 +258,66 @@ impl GlobalWrites {
         }
         let mut state = Compiler::new();
         let mut writes = Vec::new();
-        for &instruction in code {
-            match instruction.op {
-                Op::Exit { condition } if condition.is_true() && instruction.guard.is_true() => {
-                    break;
+        // Walk both paths of each forward branch. Only register values
+        // common to every incoming edge can establish an address.
+        use computed_pointers::Values;
+        let mut targets = std::collections::BTreeMap::<usize, Box<Values>>::new();
+        let mut live = true;
+        for (index, &instruction) in code.iter().enumerate() {
+            if let Some(mut incoming) = targets.remove(&index) {
+                if live {
+                    incoming.intersect(&state);
                 }
-                Op::Exit { .. } => continue,
+                incoming.restore(&mut state);
+                state.predicates[..7].fill(None);
+                live = true;
+            }
+            if !live {
+                continue;
+            }
+            match instruction.op {
+                Op::Bra {
+                    offset,
+                    mode: 0,
+                    condition,
+                } if offset >= 0 && offset % 16 == 0 => {
+                    let target = index + 1 + usize::try_from(offset / 16).ok()?;
+                    if target >= code.len() {
+                        return None;
+                    }
+                    targets
+                        .entry(target)
+                        .and_modify(|incoming| incoming.intersect(&state))
+                        .or_insert_with(|| Box::new(Values::of(&state)));
+                    live = !(condition.is_true() && instruction.guard.is_true());
+                }
+                Op::Exit { condition } => {
+                    live = !(condition.is_true() && instruction.guard.is_true());
+                }
+                Op::Bssy | Op::Bsync => {}
+                Op::Plop3 { .. } => state.predicates[..7].fill(None),
+                Op::Iadd3 {
+                    d,
+                    extended,
+                    carry_out,
+                    ..
+                } if instruction.uniform
+                    && (extended || carry_out.iter().any(|p| p.index != 7)) =>
+                {
+                    state.set_register(d, true, None);
+                    state.predicates[..7].fill(None);
+                }
+                Op::Load {
+                    d,
+                    size: size @ 4..=6,
+                    ..
+                } if !instruction.uniform => {
+                    // A loaded value cannot establish a static bound.
+                    // Drop up to the full 128-bit destination.
+                    for word in 0..(1 << (size - 4)) {
+                        state.set_register(Reg(d.0.saturating_add(word)), false, None);
+                    }
+                }
                 Op::Store {
                     space: Space::Global,
                     address,
@@ -250,6 +328,9 @@ impl GlobalWrites {
                     address,
                     ..
                 } => {
+                    if instruction.uniform || address.scale != 1 {
+                        return None;
+                    }
                     writes.push(state.global_address(address)?);
                     if let Op::Atomic { d, .. } = instruction.op {
                         // The old value is unknown. Invalidate the pair
@@ -970,6 +1051,48 @@ mod tests {
         let exit = op(Op::Exit {
             condition: Pred::TRUE,
         });
+        let branch = |offset| {
+            op(Op::Bra {
+                offset,
+                mode: 0,
+                condition: Pred {
+                    index: 0,
+                    negated: false,
+                },
+            })
+        };
+        let compile = |tail: &[Instruction]| {
+            let mut code = vec![base, group, local, offset];
+            code.extend_from_slice(tail);
+            GlobalWrites::compile(&code)
+        };
+        // A taken edge can reach a store past an unconditional exit.
+        let joined = compile(&[branch(16), exit, store, exit]).unwrap();
+        let overwrite = op(Op::Mov {
+            d: Reg(3),
+            src: Src::Imm(8),
+            lanes: 15,
+        });
+        assert!(compile(&[branch(16), overwrite, store, exit]).is_none());
+        assert!(compile(&[branch(32), overwrite, branch(0), store, exit]).is_none());
+        assert!(compile(&[branch(-16), store, exit]).is_none());
+        assert!(compile(&[branch(48), store, exit]).is_none());
+        assert!(compile(&[branch(1), store, exit]).is_none());
+        let load = op(Op::Load {
+            d: Reg(0),
+            space: Space::Global,
+            address: Address {
+                reg: Reg::ZERO,
+                wide: false,
+                scale: 1,
+                uniform: None,
+                offset: 0,
+            },
+            size: 6,
+            condition: Pred::TRUE,
+            strong: false,
+        });
+        assert!(compile(&[load, store, exit]).is_none());
         let code = [base, group, local, offset, store, exit];
         let plan = GlobalWrites::compile(&code).unwrap();
         let constant = |_, offset| match offset {
@@ -977,6 +1100,10 @@ mod tests {
             36 => Some(0x10),
             _ => None,
         };
+        assert_eq!(
+            joined.intervals([3, 1, 1], [8, 1, 1], constant),
+            plan.intervals([3, 1, 1], [8, 1, 1], constant)
+        );
         assert_eq!(
             plan.intervals([3, 1, 1], [8, 1, 1], constant).unwrap(),
             Vec::from_iter(std::iter::once(0x10_0000_1ff0..0x10_0000_2087))
@@ -1138,6 +1265,57 @@ mod tests {
             }),
             sample(),
         ]
+    }
+
+    #[test]
+    fn overwritten_inputs_do_not_force_a_handle_bank_read() {
+        let mut code = program().to_vec();
+        code.insert(
+            1,
+            op(Op::Mov {
+                d: Reg(0),
+                src: Src::Const { bank: 5, offset: 8 },
+                lanes: 15,
+            }),
+        );
+        let plan = HandleReads::compile(&code);
+        assert!(
+            plan.expressions
+                .iter()
+                .any(|e| matches!(e, Expr::Constant { bank: 5, .. }))
+        );
+        assert!(!plan.may_read_bank(5));
+        assert!(plan.may_read_bank(0));
+        assert!(plan.may_read_bank(3));
+        assert!(plan.may_read_bank(32));
+    }
+
+    #[test]
+    fn handle_banks_include_address_halves_and_both_selection_paths() {
+        let mut expressions: Vec<_> = (0..8)
+            .map(|bank| Expr::Constant { bank, offset: 0 })
+            .collect();
+        expressions.extend([
+            Expr::MultiplyAddWide {
+                a: 0,
+                b: 1,
+                c: [2, 3],
+                high: true,
+            },
+            Expr::Load {
+                base: [8, 4],
+                offset: [5, 6],
+                byte_offset: 0,
+                word: 0,
+                words: 1,
+            },
+            Expr::Select(7, 9, 0),
+        ]);
+        assert_eq!(handle_banks(&expressions, &[]), 0);
+        assert_eq!(handle_banks(&expressions, &[8]), 0x0f);
+        assert_eq!(handle_banks(&expressions, &[9]), 0x7f);
+        assert_eq!(handle_banks(&expressions, &[10]), 0xff);
+        assert_eq!(handle_banks(&expressions, &[8, 7]), 0x8f);
     }
 
     #[test]
@@ -2578,6 +2756,62 @@ mod uniform_range_tests {
             );
         } else {
             assert!(!required, "lost the address of the simulated write");
+        }
+    }
+
+    #[test]
+    fn simulated_forward_branches_write_inside_dispatch_bounds() {
+        let mut base = load(4, 0, 5);
+        base.guard = Pred::TRUE;
+        let exit = ins(Op::Exit {
+            condition: Pred::TRUE,
+        });
+        let write = |offset| {
+            let mut op = store(Reg(1), false, offset);
+            if let Op::Store { data, size, .. } = &mut op.op {
+                *data = Reg::ZERO;
+                *size = 4;
+            }
+            op
+        };
+        let code = [
+            base,
+            ins(Op::S2r {
+                d: Reg(1),
+                special: 0x21,
+            }),
+            ins(Op::Isetp {
+                p: 0,
+                q: 7,
+                a: literal(Src::Reg(Reg(1))),
+                b: literal(Src::Const { bank: 0, offset: 8 }),
+                compare: IntCompare::Ne,
+                signed: false,
+                combine: Combine::And,
+                accumulate: Pred::TRUE,
+                extended: None,
+            }),
+            branch(32, false),
+            write(16),
+            exit,
+            write(64),
+            exit,
+        ];
+        let plan = GlobalWrites::compile(&code).unwrap();
+        for (flag, offset) in [(0, 16), (1, 64)] {
+            let bank = [0x1000, 0, flag];
+            let expected = 0x1000 + offset;
+            check_store(&code, &bank, expected, false);
+            let ranges = plan
+                .intervals([1; 3], [1; 3], |_, byte| {
+                    bank.get(usize::from(byte / 4)).copied()
+                })
+                .unwrap();
+            assert!(
+                ranges
+                    .iter()
+                    .any(|r| r.start <= expected && r.end >= expected + 4)
+            );
         }
     }
 

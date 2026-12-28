@@ -15,23 +15,23 @@ pub(super) struct ComputedPointers {
     pairs: Vec<([Id; 2], i32, bool)>,
 }
 
-struct Values {
+pub(super) struct Values {
     normal: [Value; 256],
     uniform: [Value; 64],
 }
 
 impl Values {
-    fn of(c: &Compiler) -> Self {
+    pub(super) fn of(c: &Compiler) -> Self {
         Self {
             normal: c.registers,
             uniform: c.uniforms,
         }
     }
-    fn restore(&self, c: &mut Compiler) {
+    pub(super) fn restore(&self, c: &mut Compiler) {
         c.registers = self.normal;
         c.uniforms = self.uniform;
     }
-    fn intersect(&mut self, c: &Compiler) {
+    pub(super) fn intersect(&mut self, c: &Compiler) {
         for (x, y) in self
             .normal
             .iter_mut()

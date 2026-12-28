@@ -25,10 +25,12 @@ averaged 28.5 FPS before the player gains control. On a longer
 profile feedback.
 
 I'm working toward sustained 60 FPS in gameplay. That leaves 16.67 ms
-per frame. On the same PC, giving each guest worker a
-[separate physical core](docs/research.md#separate-physical-cores-for-guest-workers)
-raised the starting room average from 21.25 to 22.02 FPS. Keeping all
-mip levels when scaling removed 21 skipped draws on that route.
+per frame. On the same PC, the [starting room test](docs/research.md#movement-in-the-starting-room)
+averaged 20.83 FPS in an early run and 23.00 FPS across two recent runs.
+Giving each guest worker a [separate physical core](docs/research.md#separate-physical-cores-for-guest-workers)
+and [reducing GPU waits](docs/research.md#compute-writes-in-the-starting-room)
+both helped. Keeping all mip levels when scaling removed 21 skipped draws.
+The test includes movement and time standing still after the cutscene.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. It reports frame
