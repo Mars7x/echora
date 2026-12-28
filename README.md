@@ -47,6 +47,9 @@ average barely changed. All 4,800 measured intervals exceeded 16.67 ms.
 A later [vertex input experiment](docs/research.md#reusing-vertex-input-tables)
 sped up setup in isolation. The forest held at 21.88 FPS and the room
 fell to 22.61 FPS, so we kept the build shown above.
+In [ten room runs](docs/research.md#why-the-starting-room-instruction-count-varies),
+longer waits to release GPU memory pools tracked slower frame rates.
+The profiler now excludes startup call stacks from the measured window.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`

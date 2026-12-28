@@ -1697,6 +1697,45 @@ skipped GPU operations, stale submissions and sync timeouts. Both
 checkpoint checksums matched. The experimental runner SHA-256 was
 `fd000e74ed2e4c05d04dda2c9bbfeebbbf3f671bd9017d2157d11f72c79923f6`.
 
+### Why the starting room instruction count varies
+
+Across ten runs of presents 4,000–5,600, thread 85 executed 63.77 to
+92.78 billion instructions. We counted samples at the 14 locations in
+two byte comparison loops present in all ten reports. Their weighted
+hits rose from 603,216 to 945,392 between those extremes. The runs
+include the four [layout tests](#keeping-byte-comparisons-with-different-exits-together),
+the bounds and raster builds, two pool tracking runs and two vertex
+input experiments.
+
+Two diagnostic runs sampled the guest return chain with
+`ECHORA_PC_STACKS=71005afb00-71005b2100` and the room preset. The
+first also set `ECHORA_PC_SAMPLES_FROM=4000` to exclude startup.
+Previously the profile reset cleared PC counts but kept earlier stacks.
+It now restarts both counts and sampling cadence. Repeated stacks reuse
+their existing entry without allocating a new vector.
+
+| Profile | FPS | Hits via main + 0x14254 | Hits via main + 0x14234 | Pool wait s |
+| --- | ---: | ---: | ---: | ---: |
+| Explicit sampling start | 23.417 | 376,080 | 336,496 | 9.464 |
+| Profile reset alone | 23.242 | 349,360 | 338,848 | 9.059 |
+
+Both reports' top 32 stacks led through two calls in the same loop.
+Each sample counts for 16 host boundaries. Short boundaries and long
+ones have the same weight, so these numbers cannot measure CPU time.
+Neither trace reported skipped GPU operations, stale submissions or
+sync timeouts. All 3,200 intervals exceeded 16.67 ms. The checkpoint
+checksum matched after both runs.
+
+In the ten earlier runs, pool finalization waits varied from 8.619 to
+16.731 seconds. Subtracting that counter from the duration of each run
+left a much narrower range of 58.72 to 59.97 seconds. Thread 6 ran
+229.5 to 230.3 million instructions while its reported guest time
+ranged from 10.92 to 18.84 seconds. That timer includes NVN calls and
+their waits. The [ladder trace](#ladder-approach-trace) shows how other
+guest work overlaps these waits. This correlation motivates looking
+at what replay still has to finish when a pool is released. It does
+not establish that removing a wait is safe or predict the FPS gain.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

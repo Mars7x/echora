@@ -3272,7 +3272,7 @@ impl Machine {
                     self.thread_time.clear();
                     self.flush_core_counts()?;
                     self.profile_instructions = self.thread_instructions();
-                    self.pc_samples.clear();
+                    self.reset_pc_profile();
                     self.services.reset_profile();
                     self.nvn.reset_call_profile();
                     self.nvn.replay_microseconds.clear();
@@ -4903,7 +4903,12 @@ impl Machine {
         model
     }
 
-    /// The most frequent (thread, PC) host-boundary samples, most first.
+    fn reset_pc_profile(&mut self) {
+        self.pc_samples.clear();
+        self.pc_stacks.clear();
+        self.pc_sample_tick = 0;
+    }
+
     fn sample_pc_stack(&mut self, range: &std::ffi::OsStr) {
         let parse = |text: &str| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok();
         let Some((lo, hi)) = range
@@ -4917,21 +4922,33 @@ impl Machine {
         if pc < lo || pc >= hi {
             return;
         }
-        let mut stack = vec![pc, self.core.cpu.regs[30]];
+        // Most samples revisit a known chain. Allocate only on its first hit.
+        let mut stack = [0; 16];
+        stack[0] = pc;
+        stack[1] = self.core.cpu.regs[30];
+        let mut len = 2;
         let mut frame = self.core.cpu.regs[29];
-        while stack.len() < 16 && frame != 0 && frame % 8 == 0 {
-            let (Ok(next), Ok(ret)) =
-                (self.memory.read_u64(frame), self.memory.read_u64(frame + 8))
+        while len < stack.len() && frame != 0 && frame % 8 == 0 {
+            let Some(link) = frame.checked_add(8) else {
+                break;
+            };
+            let (Ok(next), Ok(ret)) = (self.memory.read_u64(frame), self.memory.read_u64(link))
             else {
                 break;
             };
-            stack.push(ret);
+            stack[len] = ret;
+            len += 1;
             if next <= frame {
                 break;
             }
             frame = next;
         }
-        *self.pc_stacks.entry(stack).or_default() += 16;
+        let chain = &stack[..len];
+        if let Some(hits) = self.pc_stacks.get_mut(chain) {
+            *hits += 16;
+        } else {
+            self.pc_stacks.insert(chain.to_vec(), 16);
+        }
     }
 
     pub fn top_pc_stacks(&self, count: usize) -> Vec<(Vec<u64>, u64)> {
@@ -4945,6 +4962,7 @@ impl Machine {
         stacks
     }
 
+    /// The most frequent (thread, PC) host-boundary samples, most first.
     pub fn top_pc_samples(&self, count: usize) -> Vec<(u64, u64, u64)> {
         let mut samples: Vec<(u64, u64, u64)> = self
             .pc_samples
@@ -6450,6 +6468,30 @@ mod tests {
             replay_idle: parking_lot::Condvar::new(),
             replay_failed: Mutex::new(None),
         }
+    }
+
+    #[test]
+    fn pc_profile_restarts_stacks_and_counts_in_the_same_window() {
+        let mut machine = Machine::new(Layout::default(), 100);
+        let range = std::ffi::OsStr::new("100-200");
+        machine.core.cpu.pc = 0x100;
+        machine.core.cpu.regs[30] = 0x300;
+        machine.core.cpu.regs[29] = u64::MAX - 7;
+        machine.pc_sample_tick = 33;
+        machine.pc_samples.insert((1, 0x100), 32);
+        machine.sample_pc_stack(range);
+        machine.sample_pc_stack(range);
+        assert_eq!(machine.top_pc_stacks(2), [(vec![0x100, 0x300], 32)]);
+
+        machine.reset_pc_profile();
+        assert_eq!(machine.pc_sample_tick, 0);
+        assert!(machine.top_pc_samples(1).is_empty());
+        assert!(machine.top_pc_stacks(1).is_empty());
+        machine.core.cpu.regs[29] = 0;
+        machine.sample_pc_stack(range);
+        machine.core.cpu.pc = 0x200;
+        machine.sample_pc_stack(range);
+        assert_eq!(machine.top_pc_stacks(1), [(vec![0x100, 0x300], 16)]);
     }
 
     #[test]
