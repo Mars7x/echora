@@ -33,6 +33,8 @@ without allocating temporary lists. A [saved-game replay](docs/research.md#movem
 averaged about 21 FPS in the starting room across two control runs.
 Profile feedback gave mixed results on this route. Keeping all mip
 levels when scaling removed 21 skipped draws on that route.
+The renderer also [reuses search positions](docs/research.md#repeated-file-page-lookups)
+when checking for pending GPU writes.
 The [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 can replay a copy of a save and report how many frames missed the budget.
 Use `--room` to repeat the movement test and check for rendering and sync errors.

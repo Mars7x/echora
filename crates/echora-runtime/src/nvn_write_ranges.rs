@@ -28,7 +28,12 @@ pub struct FileRange {
 
 /// A page table snapshot indexed by backing file offsets. A file range can
 /// map to several virtual addresses, including aliases from other pools.
-pub(super) struct FilePageIndex(Vec<FilePageSpan>);
+pub(super) struct FilePageIndex {
+    spans: Vec<FilePageSpan>,
+    // Nearby uniform reads often start in the same span. A collision
+    // costs a search, never a cached answer about pending writes.
+    hints: [std::sync::atomic::AtomicUsize; 128],
+}
 
 struct FilePageSpan {
     file: i32,
@@ -71,16 +76,33 @@ impl FilePageIndex {
             max_end = max_end.max(span.bytes.end);
             span.max_end = max_end;
         }
-        Some(Self(spans))
+        Some(Self {
+            spans,
+            hints: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+        })
     }
 
     /// Check whether any mapping of these file bytes overlaps the sorted,
     /// disjoint virtual ranges the submission can write.
     pub(super) fn intersects(&self, file: i32, bytes: Range<u64>, writes: &[Range<u64>]) -> bool {
-        let first = self
-            .0
-            .partition_point(|span| (span.file, span.max_end) <= (file, bytes.start));
-        self.0[first..]
+        use std::sync::atomic::Ordering::Relaxed;
+        // The spans are immutable and only valid partition positions
+        // are stored. Recheck both sides of the boundary against the
+        // current file and offset, including after a concurrent lookup.
+        // The prefix maximum keeps earlier, longer aliases in the scan.
+        let hint = &self.hints[(bytes.start >> 16) as usize % self.hints.len()];
+        let guess = hint.load(Relaxed);
+        let earlier = |span: &FilePageSpan| (span.file, span.max_end) <= (file, bytes.start);
+        let first = if (guess == 0 || earlier(&self.spans[guess - 1]))
+            && !self.spans.get(guess).is_some_and(earlier)
+        {
+            guess
+        } else {
+            let first = self.spans.partition_point(earlier);
+            hint.store(first, Relaxed);
+            first
+        };
+        self.spans[first..]
             .iter()
             .take_while(|span| span.file == file && span.bytes.start < bytes.end)
             .any(|span| {
@@ -626,6 +648,54 @@ mod tests {
                         }),
                         "file {file} range {bytes:?}",
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_hints_survive_collisions_aliases_and_changing_writes() {
+        // Repeatedly use one hint slot with different files, offsets,
+        // aliases, gaps, and queries beyond the very last span.
+        let stride = 128 << 16;
+        let mapping = vec![
+            SharedPages {
+                gpu: 100..180,
+                max_gpu_end: 180,
+                file: 1,
+                offset: 0,
+            },
+            SharedPages {
+                gpu: 200..208,
+                max_gpu_end: 208,
+                file: 1,
+                offset: 16,
+            },
+            SharedPages {
+                gpu: 300..330,
+                max_gpu_end: 330,
+                file: 1,
+                offset: stride,
+            },
+            SharedPages {
+                gpu: 400..480,
+                max_gpu_end: 480,
+                file: 2,
+                offset: 0,
+            },
+        ];
+        let index = FilePageIndex::new(&mapping).unwrap();
+        for start in [0, stride, 16, 24, 18, 80, 2 * stride, stride - 1, 79, 0] {
+            for file in [1, 2, 3, 0, 1] {
+                for writes in [vec![], vec![116..119, 302..318], vec![200..208, 400..480]] {
+                    let projected = project_writes(&mapping, &writes, &Default::default()).unwrap();
+                    let bytes = start..start + 8;
+                    let expected = projected.iter().any(|range| {
+                        range.file == file
+                            && range.bytes.start < bytes.end
+                            && bytes.start < range.bytes.end
+                    });
+                    assert_eq!(index.intersects(file, bytes, &writes), expected);
                 }
             }
         }

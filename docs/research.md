@@ -1104,6 +1104,35 @@ fell from 88.69 to 84.24 ms. The longest frame grew from 214 to 230 ms,
 and the later 5,100–6,000 segment ran at 21.80 FPS against 22.02 before.
 Frame times still vary with the scene.
 
+## Repeated file page lookups
+
+A saved-room trace recorded 1,482 waits before finalizing the same
+GPU-visible 10.65 MiB pool, totaling 12.07 seconds over 1,600 intervals.
+This is elapsed time on the waiting thread. It overlaps replay work.
+The wait is still necessary because pending commands may read the pool.
+
+On the replay thread, 2.68% of the earlier room profile's CPU samples
+landed in `FilePageIndex::intersects`. It checks whether a queued GPU
+write through any alias may change a requested range of file bytes.
+Each immutable index now keeps 128 starting positions for the search,
+selected by 64 KiB offset bands. Each hit must satisfy both sides of
+the partition for the requested file and offset. A miss searches the
+whole index. Both paths check the current submission's write ranges.
+
+We saved 150,001 queries across 13 indexes on the room route and replayed
+them locally. All results matched, including 46,207 positive answers.
+In a native optimized build the median over 25 passes was 29 ns per
+query before and 7 ns after, with the same medians in reverse order.
+The test `lookup_hints_survive_collisions_aliases_and_changing_writes`
+compares against forward projection, including queries past the last
+mapping and files competing for one slot.
+
+Two uninstrumented runs reached 21.334 and 21.172 FPS. Their 95th
+percentiles were 53.727 and 55.285 ms. Both passed the replay checks
+and missed the 60 Hz budget on every interval. These rates overlap
+earlier results. The isolated measurement establishes a cheaper lookup
+without establishing a gameplay speedup.
+
 ## Bounding shader writes through the guest page table
 
 A GPU store through the guest page table can force the CPU to wait
