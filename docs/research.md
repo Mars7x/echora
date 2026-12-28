@@ -1082,6 +1082,28 @@ Draw counts varied from 1.10 to 1.12 million per run. This short route
 includes time standing still. The [older windowed forest tests](limitations.md#direct-launch-on-wayland)
 used a different save, display settings and audio.
 
+#### Ladder approach trace
+
+On a separate current run, set `ECHORA_GPU_TIME=1`,
+`ECHORA_TIMELINE=work/ladder-spans`, `ECHORA_TIMELINE_FROM=3850`
+and `ECHORA_TIMELINE_PRESENTS=70` with the forest preset. The following
+times are milliseconds per interval, clipping spans to each window.
+The worker and replay spans overlap. The observer wait is inside the
+pool finalization call. The trace ends before writing the file, so
+the table excludes the cost of writing it.
+
+| Presents | Frame | Thread 85 guest | Replay | Thread 6 replay observer | Replay input wait |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3,850–3,875 | 72.00 | 49.82 | 43.47 | 30.87 | 0.41 |
+| 3,885–3,886 | 122.87 | 78.47 | 88.30 | 71.34 | 0.45 |
+| 3,900–3,920 | 50.16 | 29.96 | 33.10 | 10.35 | 0.33 |
+
+Input waits explain little of this slowdown. Across the entire 800
+intervals, texture binding took 4.07 seconds with 4,752,947 cache hits
+and 531,920 misses. The runtime checked texture contents 460,785 times.
+These totals include diagnostic overhead and do not isolate the cause
+of the slowest frame.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
