@@ -35,11 +35,12 @@ Here’s how two saved routes have changed on the same PC.
 The room test includes movement and time standing still. The early run
 used a larger command budget and skipped 21 draws, now fixed. The forest
 figures average two early runs and three recent runs.
-Both comparisons span several changes,
-including [worker placement](docs/research.md#separate-physical-cores-for-guest-workers)
+Both comparisons span several changes, including [worker placement](docs/research.md#separate-physical-cores-for-guest-workers)
 and [shorter GPU waits](docs/research.md#compute-writes-in-the-starting-room).
 The [GPU profiler](docs/research.md#timing-draws-across-submissions)
 adds overhead, so these figures use runs without per-command timestamps.
+A later run with [faster checks for pending GPU writes](docs/research.md#checking-for-pending-gpu-writes)
+averaged 21.68 FPS in the forest, within the earlier range.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`

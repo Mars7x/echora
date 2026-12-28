@@ -1424,13 +1424,15 @@ impl Backend {
         let mut index = self.dirty_index.borrow_mut();
         let stamp = self.dirty_removals;
         if index.0 != stamp {
-            let mut ranges: Vec<std::ops::Range<u64>> = self
-                .resident
-                .values()
-                .flat_map(|pool| pool.gpu_dirty.iter().cloned())
-                .collect();
-            merge_ranges(&mut ranges);
-            *index = (stamp, ranges);
+            let ranges = &mut index.1;
+            ranges.clear();
+            ranges.extend(
+                self.resident
+                    .values()
+                    .flat_map(|pool| pool.gpu_dirty.iter().cloned()),
+            );
+            merge_ranges(ranges);
+            index.0 = stamp;
         }
         ranges_overlap(&index.1, range)
     }
@@ -14577,6 +14579,14 @@ pub(super) fn merge_ranges(ranges: &mut Vec<std::ops::Range<u64>>) {
 }
 
 fn ranges_overlap(ranges: &[std::ops::Range<u64>], range: &std::ops::Range<u64>) -> bool {
+    // Most guest reads lie above all resident writes. Check the two
+    // extremes before searching what can be thousands of disjoint spans.
+    let Some(last) = ranges.last() else {
+        return false;
+    };
+    if range.start >= last.end || range.end <= ranges[0].start {
+        return false;
+    }
     let at = ranges.partition_point(|entry| entry.end <= range.start);
     ranges.get(at).is_some_and(|entry| entry.start < range.end)
 }
@@ -14953,6 +14963,28 @@ mod range_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn overlap_bounds_agree_with_scanning_disjoint_ranges() {
+        for mask in 0u32..256 {
+            let mut writes = Vec::new();
+            for at in 0..8 {
+                if mask & (1 << at) != 0 {
+                    add_range(&mut writes, at + 1..at + 2);
+                }
+            }
+            for start in 0..10 {
+                for end in start + 1..=10 {
+                    let expected = writes.iter().any(|r| start < r.end && r.start < end);
+                    assert_eq!(super::ranges_overlap(&writes, &(start..end)), expected);
+                }
+            }
+        }
+        let top = u64::MAX;
+        let writes = [0..1, top - 1..top];
+        assert!(!super::ranges_overlap(&writes, &(1..top - 1)));
+        assert!(super::ranges_overlap(&writes, &(top - 1..top)));
     }
 
     #[test]

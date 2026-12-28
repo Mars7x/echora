@@ -1455,6 +1455,50 @@ at 21.599 and 22.204 FPS gives a mean of 21.742 FPS across two builds.
 The [early ladder runs](#kokiri-forest-ladder-after-the-autosave)
 averaged 20.686 FPS, a difference of 1.056 FPS (5.1%).
 
+### Checking for pending GPU writes
+
+A guest read needs to know if a resident GPU buffer has newer bytes.
+The runtime keeps a sorted list of disjoint ranges for this check.
+Temporary counters on the forest route sampled totals every million
+lookups. Between the first sample after present 3,800 and the last
+before 4,600, there were 13 million checks against an average of 620
+ranges. In 9,950,449 checks the read started at or beyond the end of
+the last range, including 5,257 checks with an empty list. Another
+1,337,593 reads ended before or at the first range. Together these
+accounted for 86.8% of lookups.
+
+The runtime now rules out overlap with endpoint comparisons and
+keeps the binary search for the rest. It also reuses the index storage
+when rebuilding after a write is removed. A test compares the result
+with a linear scan across all 256 patterns of eight dirty bytes, plus
+reads at the limits of the address space.
+
+A local optimized Rust test used 650 disjoint two-byte ranges spaced
+four bytes apart. Each pass made ten million one-byte queries outside
+the list or in gaps. Times are nanoseconds per lookup in run order.
+
+| Outside the list | Original | Bounds | Bounds | Original |
+| ---: | ---: | ---: | ---: | ---: |
+| 0% | 9.99 | 10.19 | 10.20 | 9.93 |
+| 87% | 11.63 | 2.22 | 2.22 | 10.77 |
+| 100% | 10.48 | 0.84 | 0.84 | 10.44 |
+
+With temporary counters removed, the same forest preset gave these
+single runs. The control is the timing-off run above.
+
+| Build | FPS | p95 ms | Replay s | Thread 85 instructions | Deferred reads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `d85be9f` | 21.424 | 64.964 | 23.902 | 39.16 billion | 939 |
+| Bounds | 21.679 | 65.111 | 23.920 | 37.48 billion | 761 |
+
+The revised run averaged 15.248 FPS on the approach and 23.069 FPS
+over the remaining 700 intervals. Replay time barely changed and the
+guest did less work. These results cannot isolate a gameplay gain.
+Both runs exceeded 16.67 ms on all 800 intervals and reported zero
+skipped GPU operations, stale submissions or sync timeouts. The private
+checkpoint retained its checksum. The revised runner had SHA-256
+`84ccf14c441a571dcefc559e98447f2384d52d8da8e6e5834ec078e1fb19a0cd`.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
