@@ -1194,6 +1194,17 @@ pub fn take_capped_functions() -> Vec<(u64, &'static str)> {
     capped
 }
 
+/// A graph that cannot be structured still gets an ordinary match loop.
+/// Apply the same byte limit to that copy. Its blocks are already in
+/// the dispatch windows and have no structured entry to remove.
+pub(super) fn cap_fallback(output: &mut String, entry: u64) {
+    if output.len() > function_bytes() {
+        output.clear();
+        capped(entry, "bytes");
+        capped_stub(output, entry);
+    }
+}
+
 /// The host function of an entry the caps leave to the windows: it runs
 /// nothing and returns at once, its PC still the entry, so a caller goes
 /// on through the windows as after any early exit, having stored every

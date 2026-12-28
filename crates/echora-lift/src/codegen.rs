@@ -7228,7 +7228,7 @@ pub struct EmitOptions {
     /// With `regalloc_crates`: the bytes of Rust per crate, 0 for
     /// `REGALLOC_CRATE_BYTES`.
     pub regalloc_crate_bytes: usize,
-    /// With `regalloc`: the bytes of Rust a structured function may take,
+    /// With `regalloc`: the bytes of Rust a function or its fallback may take,
     /// 0 for `regalloc::FUNCTION_BYTES`.
     pub regalloc_function_bytes: usize,
     /// With `regalloc_crates`: a lifted function's body is not cut at its
@@ -8610,6 +8610,9 @@ pub fn emit_rust_split_to_regions<E>(
                 regalloc::capped_stub(output, entry);
             } else {
                 emit_function(output, entry, &blocks, &inlined, &spin_heads);
+                if REGALLOC.get() {
+                    regalloc::cap_fallback(output, entry);
+                }
             }
         }
     };
@@ -11632,6 +11635,39 @@ mod tests {
             wrap_cpu_helpers("let v = read(&m.cpu);", "S; ", "L; "),
             "let v = { S; let called = read(&m.cpu); called };"
         );
+    }
+
+    #[test]
+    fn a_function_with_two_loop_entries_respects_the_rust_size_cap() {
+        // The loop can start at either ADD or CBNZ. It needs a match
+        // fallback when the structured emitter declines it.
+        let words = [
+            0x9400_0002, // bl F
+            0xd400_00e1, // svc
+            0xb400_0040, // F: cbz x0, +8
+            0x9100_0421, // add x1, x1, #1
+            0xb5ff_ffe1, // cbnz x1, -4
+            0xd65f_03c0, // ret
+        ];
+        let translation = discover(&[region(&words)], &[0x1000], words.len()).unwrap();
+        let text = |limit| {
+            let options = EmitOptions {
+                functions: true,
+                function_table: true,
+                regalloc: true,
+                regalloc_function_bytes: limit,
+                ..EmitOptions::default()
+            };
+            let (_, regions) = emit_rust_split_with(&translation, 16, options);
+            regions
+                .into_iter()
+                .map(|(_, source)| source)
+                .collect::<String>()
+        };
+        let ordinary = text(0);
+        assert!(ordinary.contains("pub fn run_function_1008(m:"));
+        let capped = text(1);
+        assert!(capped.contains("pub fn run_function_1008(_m:"));
     }
 
     #[test]

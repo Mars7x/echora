@@ -4770,6 +4770,15 @@ fn plt_code(out: &mut String) {
             SVC_7,
         ],
     );
+    // The ordinary function lift discovers BL targets. Give the caller
+    // an incoming call so its inlined PLT site is also tested in a
+    // lifted function. Execution still begins at BASE.
+    let mut entries = vec![BASE, fa, fb, fc, fd, fe];
+    if options().functions {
+        let caller = BASE + 0x80;
+        place(caller, &[branch(true, caller, BASE), SVC_7]);
+        entries.push(caller);
+    }
     place(tailer, &[branch(false, tailer, stub_c)]);
     place(fa, &[0x9100_0400, RET]); // add x0, x0, #1
     place(fe, &[0xd280_0122, RET]); // movz x2, #9
@@ -4795,7 +4804,6 @@ fn plt_code(out: &mut String) {
         base: BASE,
         bytes,
     };
-    let entries = [BASE, fa, fb, fc, fd, fe];
     let mut translation = discover(&[region], &entries, words.len()).expect("plt");
     translation.got_words = [(GOT, fa), (GOT + 8, fb), (GOT + 16, fc)].into();
     // 1 KiB regions whatever the build: the program puts its targets in

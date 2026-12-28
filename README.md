@@ -95,7 +95,8 @@ Sizing code copies per library [saved 552 MiB of startup copying](docs/research.
 in the room test. Gameplay stayed near 21 FPS, including when we
 [tested higher optimization on 18 regions](docs/research.md#higher-optimization-on-frequently-executed-regions).
 
-See [Status](#status) for how far a run gets.
+For experimental translations, the [function size limit](docs/codegen-speed.md#bounding-generated-functions)
+also covers loops with multiple entry points.
 
 ## How it works
 

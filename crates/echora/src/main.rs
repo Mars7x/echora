@@ -1052,10 +1052,9 @@ fn lift(
         options.regalloc_crate_bytes = bytes;
         listed_options.regalloc_crate_bytes = bytes;
     }
-    // ECHORA_REGALLOC_FUNCTION_BYTES: the bytes of Rust a structured
-    // function may take (default echora_lift::codegen::FUNCTION_BYTES);
-    // with regalloc-split-capped, larger ones are cut into pieces of about
-    // a third of the instructions cap scaled by it.
+    // ECHORA_REGALLOC_FUNCTION_BYTES limits structured bodies and their
+    // match fallbacks. Only structured bodies can use regalloc-split-capped.
+    // The default is echora_lift::codegen::FUNCTION_BYTES.
     if let Ok(bytes) = std::env::var("ECHORA_REGALLOC_FUNCTION_BYTES") {
         let bytes: usize = bytes
             .trim()

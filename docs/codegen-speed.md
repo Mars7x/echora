@@ -2259,6 +2259,26 @@ regions. Compare frame times on the same route with sampling disabled,
 then try a different route. To restore the ordinary translation, unset
 the lift option variables and run `target/release/echora prepare --force "$GAME"`.
 
+### Bounding generated functions
+
+The optional `functions,function-table,regalloc` path tries to emit
+branches and loops as structured Rust. Some graphs have multiple loop
+entries. If the emitter cannot structure one, it can still generate a
+function that selects the next block with a `match`.
+
+`ECHORA_REGALLOC_FUNCTION_BYTES` limits the generated Rust for either
+form. Zero selects the default of 500,000 bytes. Oversized match
+fallbacks leave execution to the dispatch windows. Their function
+table entries return immediately at the entry PC, just like other
+functions over the limit. The windows retain the guest instructions,
+step accounting and resume points.
+
+On a local 18-region experiment, 14 additional functions exceeded the
+limit in fallback form. Applying the same limit reduced generated Rust
+by 17.7 MiB across three regions. The largest affected region fell from
+25,705,442 to 12,264,852 bytes. This change only affects builds that
+enable the experimental function and register allocation options.
+
 ## Measurements behind the initial default set (2026-11)
 
 **Turn on `inline-vector,fused-flags,whole-vector-checks,fp-status-locals`
