@@ -317,6 +317,9 @@ fn emit_blocks(
     graph: Option<&structure::Graph<'_>>,
 ) -> Result<Emitter, Unsupported> {
     let mut emitter = Emitter::new(layout);
+    // One entry per instruction is an estimate. Cap the initial allocation
+    // for large programs and let the table grow with actual use.
+    emitter.known.reserve(code.len().min(4096));
     emitter.hmma_pairs = matrix::pairs(code, blocks);
     if layout.stage == Stage::Vertex {
         let entry_end = blocks[0].body_end;
@@ -654,7 +657,7 @@ const SCOPE_SUBGROUP: u32 = 3;
 const BANK_SIZE: u32 = 0x10000;
 
 /// What a value in `Emitter::known` is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Known {
     /// A register, predicate or uniform register variable's value.
     Variable(u32),
@@ -771,9 +774,9 @@ struct Emitter {
     atomic_images: BTreeMap<(u8, u16, u8), u32>,
     /// Task and mesh programs' variables.
     mesh: Option<mesh::MeshState>,
-    /// Values known in a block, and the block they were made in (see
-    /// `known`).
-    known: BTreeMap<Known, ((u32, u32), u32)>,
+    /// Keys use translator-assigned IDs. Iteration only updates block
+    /// ownership in place, so table order never affects emitted SPIR-V.
+    known: rustc_hash::FxHashMap<Known, ((u32, u32), u32)>,
     /// The blocks that dominate the current one through the selections
     /// `choose` is emitting.
     dominators: Vec<(u32, u32)>,
@@ -873,7 +876,7 @@ impl Emitter {
             images: BTreeMap::new(),
             atomic_images: BTreeMap::new(),
             mesh: None,
-            known: BTreeMap::new(),
+            known: Default::default(),
             dominators: Vec::new(),
             guest_file: None,
             vertex_trace_constants: None,
@@ -1086,8 +1089,6 @@ impl Emitter {
         }
     }
 
-    /// A register-like variable's value: the one stored or loaded earlier
-    /// in the same block, else a load.
     /// The value known for `key`, when it was made in the current block or
     /// one that dominates it.
     fn known(&self, key: Known) -> Option<u32> {
@@ -3883,6 +3884,31 @@ mod tests {
     use super::*;
     use crate::decode::decode;
     use crate::spirv::tests::validate;
+
+    #[test]
+    fn known_values_keep_their_defining_blocks_across_table_growth() {
+        let mut emitter = Emitter::new(&Layout::workgroup([1, 1, 1]));
+        let entry = emitter.function.block();
+        emitter.remember(Known::Variable(1), 10);
+        emitter.remember(Known::Bitcast(1, 1), 20);
+        emitter.dominators.push(entry);
+        emitter.function.label(emitter.module.id());
+        let arm = emitter.function.block();
+        assert_eq!(emitter.known(Known::Variable(1)), Some(10));
+        emitter.remember(Known::Variable(1), 30);
+        for id in 2..1024 {
+            emitter.remember(Known::Bitcast(1, id), id + 100);
+        }
+        emitter.function.label(emitter.module.id());
+        emitter.carry_known(arm);
+        assert_eq!(emitter.known(Known::Variable(1)), Some(30));
+        assert_eq!(emitter.known(Known::Bitcast(1, 1)), Some(20));
+        assert_eq!(emitter.known(Known::Bitcast(1, 1023)), Some(1123));
+        emitter.dominators.pop();
+        assert_eq!(emitter.known(Known::Bitcast(1, 1)), None);
+        emitter.function.label(emitter.module.id());
+        assert_eq!(emitter.known(Known::Variable(1)), None);
+    }
 
     /// A word with `fields` (bit offset, width, value) and a PT guard.
     fn word(fields: &[(u32, u32, u128)]) -> u128 {

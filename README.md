@@ -34,10 +34,11 @@ The test includes movement and time standing still after the cutscene.
 On a separate [outdoor route by the ladder](docs/research.md#kokiri-forest-ladder-after-the-autosave),
 the same GPU changes raised the average from 20.69 to 21.45 FPS.
 A [recent starting room run](docs/research.md#looking-up-packed-gpu-buffers)
-reached 23.11 FPS. Two [forest runs](docs/research.md#replay-chunk-size-at-the-ladder)
-averaged 21.81 FPS, with 14.98 and 14.74 FPS over the first 100 frames
-approaching the ladder. Small changes in FPS are hard to attribute
-because the amount of guest code executed varies between runs.
+reached 23.11 FPS. The [shader translator](docs/research.md#shader-translation-on-the-ladder-approach)
+took 36% less time on 7,679 stages with identical SPIR-V output. Across
+three runs per build, the ladder approach rose from 15.03 to 15.70 FPS.
+The full forest route fell from 21.92 to 21.40 FPS. The cause of the
+slowdown is still open.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`

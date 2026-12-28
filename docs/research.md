@@ -1302,6 +1302,57 @@ the replay checks and missed the 60 Hz budget on all 800 intervals.
 The forest checkpoint checksum was unchanged. Runner SHA-256 was
 `6858da0b07931bd9a056bf3c86cbd90097b6aa08499fe265e36d70d56d4e6002`.
 
+### Shader translation on the ladder approach
+
+Two separate runs of `4f50d6b` with host sampling enabled measured
+neighboring segments of the same forest route. The second window
+starts when the approach ends.
+
+| Presents | FPS | Draws | Thread 85 instructions (billions) | Stages translated | Replay s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3,800–3,900 | 15.228 | 213,447 | 8.80 | 188 | 4.423 |
+| 3,900–4,000 | 21.729 | 128,870 | 4.58 | 5 | 3.061 |
+
+The approach had 66% more draws and 92% more guest instructions on
+thread 85. Shader translation also contributed. The emitter's
+`remember` and `known` methods accounted for 3.44% of the 1,511 host
+samples on the replay thread during the approach. They store and
+retrieve values that can be reused in a shader.
+
+The emitter now indexes those values with `FxHashMap` from
+`rustc-hash`, already present in the workspace lockfile. We compared
+the old and new implementations using all 7,679 locally dumped
+stages and the [survey](shader-translator.md) parameters. An optimized
+harness timed just `translate_with_needs`. In new, old, old, new order,
+the times were 4.566, 7.163, 7.116 and 4.549 seconds. Mean translation
+time fell by 36%. The SPIR-V words and the debug output of the remaining
+`Translated` fields matched for every stage. A separate release survey
+wrote 7,679 modules that also matched the original words byte for byte.
+
+The following full forest runs used the default replay settings
+without host sampling. The first two are the 96-command runs above.
+
+| Emitter | Approach FPS | Approach p95 ms | Full route FPS | Full route p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 14.979 | 82.616 | 21.838 | 79.241 |
+| Original | 14.738 | 93.911 | 21.783 | 86.220 |
+| Hash table | 15.961 | 78.005 | 21.488 | 72.886 |
+| Hash table | 15.324 | 84.740 | 20.796 | 83.588 |
+| Original | 15.492 | 89.453 | 22.133 | 85.484 |
+| Hash table | 15.800 | 89.859 | 21.906 | 85.679 |
+
+Across three runs per build, the first 100 intervals averaged 15.03
+FPS before and 15.70 after. Over all 800 intervals the mean fell from
+21.92 to 21.40 FPS. The first two new runs had 1,096 and 1,212 deferred
+uniform reads, compared with 732–772 in the controls. The third had 746
+and reached 21.91 FPS. We kept the faster translator. The full route
+remains a regression to watch, and these runs cannot establish its cause.
+
+All six runs passed replay checks, with every interval above 16.67 ms.
+The starting checkpoint retained its checksum. The runner with the new
+emitter had SHA-256
+`8703862fdfab1bbd2bb0bd1ffdbe7c199146a3f0df118cfbfaf4470facd5106c`.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

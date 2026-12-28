@@ -13,7 +13,8 @@
 //! programs need it and one that does (key and instruction offset), and
 //! the `.DNZ` multiplies by how they are written. `SURVEY_KEYS=KEY,...`
 //! also prints, for each of those programs, its SPIR-V words and `.DNZ`
-//! multiplies.
+//! multiplies. `SURVEY_TIME=1` reports the total time inside the translator,
+//! excluding file I/O and the feature survey.
 
 use std::collections::BTreeMap;
 
@@ -83,6 +84,8 @@ fn main() {
         let (vertices, primitives) = (sizes & 0xffff, sizes >> 16);
         4 | (vertices & 0x1ff) << 4 | (primitives & 0x3ff) << 13
     };
+    let timing = std::env::var_os("SURVEY_TIME").is_some();
+    let mut translation_time = std::time::Duration::ZERO;
     for path in entries {
         total += 1;
         let Ok(code) = std::fs::read(&path) else {
@@ -144,13 +147,21 @@ fn main() {
             .trim_start_matches("stage-")
             .to_string();
         let options = echora_shader_abi::Options::default();
-        match echora_shader::translate_with_needs(&code, &parameters, &options) {
+        let started = timing.then(std::time::Instant::now);
+        let result = echora_shader::translate_with_needs(&code, &parameters, &options);
+        if let Some(started) = started {
+            translation_time += started.elapsed();
+        }
+        match result {
             Ok((program, program_needs)) => {
                 translated += 1;
                 for (total, count) in dnz.iter_mut().zip(program_needs.dnz) {
                     *total += count;
                 }
-                if keys.iter().any(|wanted| key.starts_with(wanted)) {
+                if keys
+                    .iter()
+                    .any(|wanted| *wanted == "*" || key.starts_with(wanted))
+                {
                     let [fmul, ffma, kept] = program_needs.dnz;
                     println!(
                         "{key}: {} SPIR-V words; .DNZ: {fmul} FMUL as fmulz, {ffma} FFMA as ffmaz, {kept} with a select",
@@ -216,6 +227,9 @@ fn main() {
     println!(
         "{total} stages ({mesh_count} mesh, {task_count} task), {translated} translated, {unread} unreadable"
     );
+    if timing {
+        println!("Translation time {:.6} s", translation_time.as_secs_f64());
+    }
     for (reason, (count, example)) in ranked {
         println!("{count:6}  {reason}  (e.g. {example})");
     }

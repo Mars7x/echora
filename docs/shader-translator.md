@@ -604,6 +604,23 @@ plain structured code, so the output aims for that:
   A texture pool handle's index, sampler, float view and integer flag
   are reused in the same way across samples through that handle.
 
+The emitter uses a hash table for values it can reuse. It checks each
+value's defining block before reuse. Traversing the table only changes
+block ownership when passing values into a dominated block. Emission
+order is independent of table order.
+
+To measure translation on a local dump from `echora shaders --dump`, run
+
+```sh
+SURVEY_TIME=1 cargo run --release -p echora-shader --example survey -- DIR
+```
+
+This sums the time in `translate_with_needs` across all readable stages,
+including refusals. To compare outputs across builds, also set
+`SURVEY_KEYS='*'` and `SURVEY_SPV_DIR` to a different empty directory for
+each run. Compare the directories with `diff -qr` and check the translated
+and unread counts. Keep the dump and generated modules local.
+
 An optional spirv-opt pass (its performance recipe) is planned, to be
 measured against the unoptimised output before it becomes a default.
 
