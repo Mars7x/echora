@@ -24,20 +24,16 @@ has run at about 23 FPS by default and 26 FPS with
 5800X3D and Radeon RX 9070 XT averaged 14.96 FPS, or 17.14 FPS with
 profile feedback.
 
-I'm working toward sustained 60 FPS in gameplay. That leaves about
-16.67 ms for each frame. The renderer now skips a CPU copy when an
-[inactive image is reused](docs/research.md#cancelled-image-readbacks)
-before its readback finishes. When the CPU and GPU write to the same
-buffer, Echora now [checks which bytes to keep](docs/research.md#preserving-newer-cpu-writes)
-without allocating temporary lists. A [saved-game replay](docs/research.md#movement-in-the-starting-room)
-averaged about 21 FPS in the starting room across two control runs.
-Profile feedback gave mixed results on this route. Keeping all mip
-levels when scaling removed 21 skipped draws on that route.
-The renderer also [reuses search positions](docs/research.md#repeated-file-page-lookups)
-when checking for pending GPU writes.
-The [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
-can replay a copy of a save and report how many frames missed the budget.
-Use `--room` to repeat the movement test and check for rendering and sync errors.
+I'm working toward sustained 60 FPS in gameplay. That leaves 16.67 ms
+per frame. A [saved-game replay](docs/research.md#movement-in-the-starting-room)
+in the starting room averages about 21 FPS. Keeping all mip levels when
+scaling removed 21 skipped draws there. The latest
+[translation experiment](docs/research.md#structured-code-on-the-room-route)
+didn’t improve frame times consistently.
+
+Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
+with `--room` to replay a copy of a post-cutscene save. It reports frame
+times and checks for skipped GPU work, stale submissions and sync timeouts.
 
 Water, fog and ground cover still differ from the console. Echora translates
 34,264 of 34,275 captured GPU programs. It skips and reports draws that
@@ -91,12 +87,8 @@ The menu marks changes that take effect the next time the game starts.
 For optional optimizations on your machine, see
 [code layout on Linux](docs/codegen-speed.md#profile-guided-code-layout)
 and [profile-guided host builds](docs/codegen-speed.md#profile-guided-host-builds).
-Sizing code copies per library [saved 552 MiB of startup copying](docs/research.md#sizing-the-code-copied-onto-huge-pages)
-in the room test. Gameplay stayed near 21 FPS, including when we
-[tested higher optimization on 18 regions](docs/research.md#higher-optimization-on-frequently-executed-regions).
-
-For experimental translations, the [function size limit](docs/codegen-speed.md#bounding-generated-functions)
-also covers loops with multiple entry points.
+The [research notes](docs/research.md#sizing-the-code-copied-onto-huge-pages)
+cover startup costs, GPU synchronization and the results of compiler experiments.
 
 ## How it works
 

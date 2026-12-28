@@ -753,6 +753,42 @@ control. All four timed runs passed the room replay checks and missed
 the 60 Hz budget on every interval. The results overlap and the layouts
 were trained separately. The default region optimization stays at level 1.
 
+### Structured code on the room route
+
+Using the same 18 regions selected at 50% coverage, we kept the ordinary
+compiler optimization level and enabled the following extra lift options
+for those regions only.
+
+```text
+functions,function-table,call-summaries,transitive-summaries,regalloc,regalloc-loop-inlining,regalloc-resume-loops,regalloc-vector-locals,regalloc-lazy-pc,regalloc-summarized-entries,direct-q-pairs,inline-fp-scalar
+```
+
+The first incremental build took 11 min 17 s alongside test compilation.
+After [limiting fallback size](codegen-speed.md#bounding-generated-functions),
+three regions changed. Their incremental rebuild took 3 min 13 s. These
+times cover different work. We refreshed the code layout with a new profile
+and excluded that run from timing. Its capture at present 4,400 matched
+the control's player position and HUD.
+
+| Run in order | FPS | p95 ms | Replay thread s | Pool cleanup waits s |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary | 21.334 | 53.727 | 34.12 | 12.47 |
+| Ordinary repeat | 21.172 | 55.285 | 34.33 | 12.21 |
+| Structured | 21.073 | 55.230 | 34.15 | 14.82 |
+| Structured repeat | 20.286 | 57.581 | 34.96 | 18.18 |
+| Ordinary restored | 18.610 | 63.105 | 38.84 | 22.34 |
+| Restored repeat | 21.286 | 54.727 | 34.22 | 11.41 |
+
+Replay time and waits before `nvnMemoryPoolFinalize` overlap. Each row
+covers presents 4,000–5,600. All six runs passed the replay checks and
+missed the 60 Hz budget on every interval. The checkpoint checksum
+remained unchanged. The ordinary runner and all six translated
+library hashes matched after restoration. The control varied too much to
+establish a gain. The experimental options remain off by default.
+
+- Ordinary runner SHA-256 `d175589e9bb20dda0486a6b3e8c126ed5b9293b9eb76a80b28f00d1832971224`
+- Structured runner SHA-256 `fc325c61ef85a37b8a4929d850f559616f9290b1363eb876d02a8b0fa97e2a24`
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
