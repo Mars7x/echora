@@ -67,8 +67,10 @@ a repeatable FPS gain, so we removed the cache.
 Echora now [retries missing texture views](docs/research.md#retrying-unavailable-texture-pool-views)
 when the image data arrives. The renderer also [counts only newly allocated
 descriptor sets](docs/research.md#counting-allocated-descriptor-sets) against
-Vulkan pool capacity. The latest single runs reached 22.02 FPS in the
-forest and 23.18 FPS in the room. Neither encountered a missing view.
+Vulkan pool capacity. [Checking each large texture range once](docs/research.md#checking-the-texture-range-once)
+brought texture checks from 3.00 to 2.75 µs in the forest and from
+3.01 to 2.75 µs in the room. Two runs per route averaged 21.73 FPS in
+the forest and 23.26 FPS in the room.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`
@@ -82,8 +84,8 @@ at forest present 3,893. The cause remains open. The benchmark keeps
 failed reports separate from FPS results. Both routes completed with
 [stable page mappings for recorded draws](docs/research.md#page-mappings-before-submission).
 A Radeon test also caught a [retired buffer address](docs/research.md#private-pools-sharing-a-storage-base)
-when two private pools shared storage. Neither timed route used that
-layout. The forest averaged 15.12 FPS on approach and 23.56 afterward.
+when two private pools shared storage. Neither route exercised that
+layout during the fix’s benchmark runs.
 See the
 [frame trace](docs/research.md#guest-and-replay-overlap) for how much
 time guest code and GPU replay spend running together.

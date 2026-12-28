@@ -14872,6 +14872,28 @@ pub(super) fn texture_sample(
                 })
             }
             super::GuestMemory::View(view) => {
+                // A contiguous live view can check all 256 chunks at once.
+                // Keep the per-chunk fallback for partial and short reads.
+                if storage_size > SAMPLE_DATA as u64
+                    && let Ok(length) = usize::try_from(storage_size)
+                    && let Some(ptr) = view.host_span(base, length)
+                {
+                    return sample_into(data, seed, 0, storage_size, |offset, bytes| {
+                        // SAFETY: sample_into selects offsets through length
+                        // minus SAMPLE_BYTES. The entire span was checked
+                        // above and scratch is separate from guest memory.
+                        // As in GuestView::read, keep the live source raw.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                ptr.add(offset as usize),
+                                bytes.as_mut_ptr(),
+                                SAMPLE_BYTES,
+                            );
+                        }
+                        true
+                    });
+                }
                 sample_into(data, seed, base, storage_size, |address, bytes| {
                     view.read(address, bytes).is_ok()
                 })
@@ -21485,6 +21507,40 @@ mod pool_tests {
         );
         core.memory.write(base + 8192, &[1]).unwrap();
         assert_ne!(partial(&core), missing);
+    }
+
+    #[test]
+    fn live_texture_samples_match_individual_reads_at_unaligned_offsets() {
+        use echora_guest::memory::{Memory, READ, STATE_NORMAL, WRITE};
+        let base = 0x10000;
+        let mut memory = Memory::new(1 << 39);
+        memory
+            .map(base, 0x20000, READ | WRITE, STATE_NORMAL, "texture")
+            .unwrap();
+        let data: Vec<_> = (0..0x20000).map(|i| (i ^ (i >> 8)) as u8).collect();
+        memory.write(base, &data).unwrap();
+        let mut view = memory.view();
+        let mut cpu = echora_guest::cpu::Cpu::default();
+        let core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::View(&mut view),
+            counter: None,
+        };
+        let dims = [128, 128, 1];
+        let seed = super::texture_sample_seed(37, dims);
+        for (start, length) in [
+            (base + 1, 16385),
+            (base + 63, 65536),
+            (base + 3, 0x20000 - 3),
+        ] {
+            let expected = super::sample_chunks(seed, start, length, |address, bytes| {
+                core.memory.read(address, bytes).is_ok()
+            });
+            assert_eq!(
+                super::texture_sample(&core, start, length, 37, dims),
+                expected
+            );
+        }
     }
 
     #[test]

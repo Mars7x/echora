@@ -2190,6 +2190,57 @@ added to those times. Neither run recorded skipped GPU work, stale
 submissions, sync timeouts, missing views or SPIR-V compilations.
 Both save checksums matched.
 
+### Alternating graphics descriptor sets
+
+We compared `2733fcb` with a cache holding four sets per program during
+one submission. A Radeon test changed a uniform range from 16 bytes to
+32 and back to 16 with a different color. The third draw reused the
+first set with new dynamic offsets and produced the expected pixel.
+
+| Route | Extra hits beyond the last set | Baseline µs/draw | Four sets µs/draw | Baseline FPS | Four sets FPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 29,189 | 11.721 | 12.173 | 22.022 | 21.690 |
+| Room | 31,230 | 12.920 | 13.322 | 23.178 | 23.329 |
+
+Replay time increased by 0.47 seconds in the forest and 0.31 seconds
+in the room. We restored the single-set path before the texture tests.
+
+### Checking the texture range once
+
+For live contiguous textures larger than 16 KiB, the replay worker now
+checks the guest address range once before copying the same 256 chunks
+of 64 bytes. It still reads the texture each time. Short reads, checked
+memory and ranges outside the live view retain their previous handling.
+A test compares the resulting hashes against individual reads at three
+unaligned starts, including a texture ending at the mapping boundary.
+The tests for unreadable chunks and stale scratch data also passed.
+
+The baseline used `2733fcb`. The new build ran forest then room, followed
+by room then forest. Texture time is part of replay. Pool waits overlap
+replay on another thread.
+
+| Route | Build | FPS | p95 ms | Texture checks | µs/check | Texture s | Replay s | Pool wait s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | Baseline | 22.022 | 65.107 | 448,033 | 3.000 | 1.344 | 23.192 | 7.820 |
+| Forest | One check | 22.284 | 63.931 | 450,607 | 2.747 | 1.238 | 22.976 | 7.109 |
+| Forest | Repeat | 21.167 | 75.261 | 464,838 | 2.755 | 1.280 | 24.765 | 9.081 |
+| Room | Baseline | 23.178 | 49.718 | 629,728 | 3.010 | 1.895 | 32.960 | 9.321 |
+| Room | One check | 23.279 | 48.549 | 630,108 | 2.743 | 1.729 | 32.531 | 9.620 |
+| Room | Repeat | 23.246 | 49.463 | 632,098 | 2.757 | 1.743 | 32.611 | 9.145 |
+
+The forest repeat recorded 1,142,592 draws and 41.65 billion guest
+instructions on thread 85, up from 1,095,217 draws and 36.13 billion
+instructions in the first run. The approach fell from 15.509 to 13.299
+FPS even as time per texture check stayed within 0.01 µs. The change
+consistently reduced texture check costs but showed no reliable FPS
+gain across both routes.
+
+All six runs completed without skipped GPU operations, stale submissions,
+sync timeouts, missing texture views or SPIR-V compilations in the timed
+windows. The save checksums matched. Pool waits and draw counts vary
+between runs, so changes in average FPS cannot be attributed to the
+texture checks alone. The intermittent Radeon fault remains open.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
