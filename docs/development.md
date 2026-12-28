@@ -176,6 +176,29 @@ ECHORA_REQUIRE_PACKED_DMA=1 cargo test -p echora-gpu --lib dma_spans
 
 The `packed_lookup_matches_reverse_search` test also runs without a GPU.
 
+## Radeon progress markers
+
+On hardware with `VK_AMD_buffer_marker`, use a separate diagnostic run
+to capture progress at a stall or command failure. From the checkout
+root, choose a fresh directory so an earlier report cannot be mistaken
+for a new failure.
+
+```sh
+mkdir -p work
+markers=$(mktemp -d "$PWD/work/markers-XXXXXXXX") || exit 1
+echo "$markers"
+ECHORA_HANG_MARKERS="$markers/progress.log" \
+  ECHORA_HANG_MARKER_STAGE=top ECHORA_HANG_MARKER_IN_PASS=1 \
+  scripts/benchmark.sh --forest /path/to/game.nup work/checkpoints/forest
+```
+
+A clean run normally leaves no progress file. With these settings the
+GPU writes the marker when it reaches the command. Previous work can
+still be running. The surrounding labels help locate the part of the
+frame to investigate. They cannot identify which instruction failed.
+Omit the two marker options to order markers after preceding work and
+close open rendering passes. Keep both modes out of timing comparisons.
+
 ## Repeatable gameplay benchmarks
 
 From the checkout root, prepare the game once and build the timing tool.

@@ -2241,6 +2241,26 @@ windows. The save checksums matched. Pool waits and draw counts vary
 between runs, so changes in average FPS cannot be attributed to the
 texture checks alone. The intermittent Radeon fault remains open.
 
+### Submission failures before presentation
+
+The windowed renderer waits for the submission worker to return before
+presenting the frame. When that wait reported an error, the renderer
+returned it to the presenter but could still begin recording another
+command buffer. It now preserves the first failure immediately, stops
+further recording and reports GPU progress when markers are enabled.
+
+A Radeon test submitted a real marker, waited for completion and then
+simulated a worker failure. Before the change, the next recording call
+succeeded. Afterward it returned the original failure and the report
+included marker 1 of 1 with the expected draw label. No actual device
+loss was induced. The earlier forest failures were headless and did
+not use this presentation path.
+
+A separate headless forest run with [progress markers](development.md#radeon-progress-markers)
+at the top of the pipeline completed through present 4,600 without a
+stall report, skipped operations, stale submissions or sync timeouts.
+We excluded that diagnostic from the FPS averages.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

@@ -229,7 +229,9 @@ synthetic fixtures and runs without the game files.
   [recorded draws keep their page mappings](research.md#page-mappings-before-submission)
   when a later allocation fills a hole before submission. We also fixed
   [stale addresses in overlapping private pools](research.md#private-pools-sharing-a-storage-base).
-  Neither timed route exercised that layout.
+  Neither timed route exercised that layout. See the
+  [Radeon progress marker instructions](development.md#radeon-progress-markers)
+  to capture context if the failure recurs.
 - The intermittent Radeon crash near opening presents 13,600–14,300, and on
   saved-game loads near present 2,600, came from RADV on GFX12 (Mesa 26.2.7
   and 26.3.1). After each internal copy, clear or fill, the driver binds

@@ -4299,7 +4299,12 @@ impl Renderer {
     pub(crate) fn submit_for_present(&mut self, signal: vk::Semaphore) -> Result<(), String> {
         self.flush_async_with_signal(Some(signal))?;
         if let Some(submitter) = &self.submitter {
-            submitter.progress.wait(submitter.handed)?;
+            // The worker can fail after the handoff, before the window
+            // queues its present. Stop recording just as fence polling does.
+            submitter
+                .progress
+                .wait(submitter.handed)
+                .inspect_err(|error| self.note_command_failure(error))?;
         }
         Ok(())
     }
@@ -14299,6 +14304,44 @@ mod submission_timeline_tests {
         assert!(text.contains("-> 7 draw"));
         assert!(text.contains("8 dispatch"));
         assert!(!text.contains("later error"));
+    }
+
+    #[test]
+    fn present_wait_failure_stops_recording_and_keeps_gpu_progress() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let mut renderer = Renderer::new(gpu).unwrap();
+        if renderer.submitter.is_none() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("present.log");
+        let markers = renderer.gpu.buffer_marker.is_some();
+        if markers {
+            renderer.hang_mark("present 1 draw");
+            renderer.hang.as_mut().unwrap().path = path.clone().into_os_string();
+        }
+        renderer.recording_commands().unwrap();
+        renderer.flush().unwrap();
+        // No pending work or active recording. Simulate the submit thread
+        // failing between a handoff and the presenter's progress check.
+        assert!(!renderer.recording);
+        let submitter = renderer.submitter.as_ref().unwrap();
+        assert!(
+            !submitter
+                .progress
+                .finish(Err("present submission failed".into()))
+        );
+        let error = renderer
+            .submit_for_present(vk::Semaphore::null())
+            .unwrap_err();
+        assert_eq!(error, "present submission failed");
+        assert_eq!(renderer.recording_commands(), Err(error));
+        if markers {
+            let report = std::fs::read_to_string(path).unwrap();
+            assert!(report.contains("present submission failed"));
+            assert!(report.contains("last marker passed 1 of 1"));
+            assert!(report.contains("-> 1 present 1 draw"));
+        }
     }
 
     #[test]

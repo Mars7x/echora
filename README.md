@@ -80,7 +80,11 @@ Link’s house from that checkpoint. The forest report breaks out the first
 guest instructions, draw cost, GPU replay time and worker lock waits.
 They check for skipped GPU work, stale submissions and sync timeouts.
 Two builds encountered a [Radeon GPU memory fault](docs/research.md#private-pool-page-bounds-and-the-second-forest-fault)
-at forest present 3,893. The cause remains open. The benchmark keeps
+at forest present 3,893. The cause remains open. A separate
+[windowed submission fix](docs/research.md#submission-failures-before-presentation)
+stops recording after a failed submission and saves
+[GPU progress](docs/development.md#radeon-progress-markers) when enabled.
+The benchmark keeps
 failed reports separate from FPS results. Both routes completed with
 [stable page mappings for recorded draws](docs/research.md#page-mappings-before-submission).
 A Radeon test also caught a [retired buffer address](docs/research.md#private-pools-sharing-a-storage-base)
