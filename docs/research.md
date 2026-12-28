@@ -2004,6 +2004,52 @@ the reported foliage defects. All 2,400 intervals exceeded 16.67 ms.
 Neither route skipped GPU work, submitted stale lists or timed out on
 sync. Both checkpoint checksums matched.
 
+### Counting allocated descriptor sets
+
+The renderer used to charge a descriptor set and all its bindings
+when reserving space before a draw. If the draw reused a set, that
+reservation still counted toward the pool limit. If allocation needed
+a new submission slot, the previous slot got the charge. We now check
+capacity before uploads and count a set in the slot that allocates it.
+
+Compute dispatches used to resolve texture and texel buffer views twice.
+The first pass now prepares all image and texel buffer descriptors,
+including layer selection and swizzles. The renderer allocates the set
+before copying uniforms and storage into the ring, so an image upload
+or allocation that flushes work cannot split those copies across slots.
+
+The Radeon triangle test checks that two reuses leave the allocation
+counts unchanged. The compute readback test checks one set with one
+uniform and one storage buffer, the reset after submission and the
+resulting bytes.
+
+We also tried holding the graphics program's texture cache lock across
+the descriptor walk and keeping its last-set lock through replacement.
+The two trials below label that version “Longer locks”. Both versions
+include the accounting and compute changes.
+
+| Route | Locks | FPS | p95 ms | Sets reused | Replay s | Pool wait s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Longer locks | 21.844 | 63.529 | 646,907 | 23.863 | 7.633 |
+| Forest | Longer locks, repeat | 21.980 | 67.286 | 647,189 | 23.680 | 7.855 |
+| Forest | Original | 22.100 | 67.064 | 646,427 | 23.216 | 7.841 |
+| Room | Longer locks | 23.415 | 48.338 | 739,442 | 32.552 | 8.473 |
+| Room | Longer locks, repeat | 23.392 | 48.112 | 737,953 | 32.782 | 8.509 |
+| Room | Original | 23.181 | 49.506 | 738,354 | 32.357 | 9.095 |
+
+Three SPIR-V programs took 311 ms to create in the first forest window.
+All other measured windows used cached binaries throughout. The original
+lock scope gave 14.801 FPS over the first 100 forest intervals and
+23.775 FPS over the last 700. The lock experiment showed no consistent
+benefit across routes, so we kept the original scope. The [previous
+build](#retrying-unavailable-texture-pool-views) reached 22.280 and
+23.495 FPS. These results establish no gameplay speedup.
+
+Across all six windows we saw zero mid-draw descriptor pool overflows,
+unavailable pool views, skipped GPU operations, stale submissions or
+sync timeouts. All 7,200 intervals exceeded 16.67 ms. Both checkpoint
+checksums matched.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

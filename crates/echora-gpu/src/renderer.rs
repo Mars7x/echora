@@ -2752,7 +2752,6 @@ impl Renderer {
         if !self.slot.holds(bytes, descriptors) {
             self.flush_async()?;
         }
-        self.slot.count_set(descriptors);
         Ok(())
     }
 
@@ -2811,12 +2810,20 @@ impl Renderer {
             .to_vec()
     }
 
-    /// A descriptor set of `layout` from this flush's pool.
+    #[cfg(test)]
+    pub(crate) fn descriptor_usage(&self) -> (u32, [u32; 4]) {
+        (self.slot.sets_used, self.slot.descriptors_used)
+    }
+
+    /// Charge only allocated sets to the slot that actually provides them.
+    /// A draw can reserve space and then reuse a previous dynamic set.
     pub(crate) fn descriptor_set(
         &mut self,
         layout: vk::DescriptorSetLayout,
+        descriptors: [u32; 4],
     ) -> Result<vk::DescriptorSet, String> {
         if let Some(set) = self.slot.allocate_set(&self.gpu.device, layout)? {
+            self.slot.count_set(descriptors);
             return Ok(set);
         }
         // Sets already written stay valid until their work is done. The
@@ -2829,9 +2836,12 @@ impl Renderer {
             .stats
             .entry("stat: descriptor pool full mid-draw")
             .or_default() += 1;
-        self.slot
+        let set = self
+            .slot
             .allocate_set(&self.gpu.device, layout)?
-            .ok_or_else(|| "vkAllocateDescriptorSets: an empty pool is full".to_string())
+            .ok_or_else(|| "vkAllocateDescriptorSets: an empty pool is full".to_string())?;
+        self.slot.count_set(descriptors);
+        Ok(set)
     }
 
     /// The image view a texture binding of the shader's `texture_type`

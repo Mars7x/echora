@@ -1601,7 +1601,7 @@ impl Renderer {
             self.stat("stat: dynamic graphics descriptor sets reused", 1);
             set
         } else {
-            let set = self.descriptor_set(program.layout)?;
+            let set = self.descriptor_set(program.layout, descriptors)?;
             let updates: Vec<_> = writes
                 .iter()
                 .map(|(binding, source)| source.write(set, *binding))
@@ -2436,6 +2436,7 @@ pub(crate) mod tests {
             vertex_fetch: Vec::new(),
         };
         renderer.draw(&draw).unwrap();
+        let allocated = renderer.descriptor_usage();
         renderer.draw(&draw).unwrap();
 
         draw.fixed.scissor = [0, 0, 1, 4];
@@ -2445,6 +2446,8 @@ pub(crate) mod tests {
         let stats = renderer.take_stats();
         if !program.dynamic_uniforms.is_empty() {
             assert_eq!(stats["stat: dynamic graphics descriptor sets reused"], 2);
+            assert_eq!(allocated.0, 1);
+            assert_eq!(renderer.descriptor_usage(), allocated);
         }
         if has_pool {
             assert_eq!(stats["stat: graphics texture pool binds"], 1);

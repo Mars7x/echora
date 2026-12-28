@@ -62,8 +62,10 @@ saved about 600,000 copies per run without improving frame rates, so
 we kept the previous upload path.
 
 Echora now [retries missing texture views](docs/research.md#retrying-unavailable-texture-pool-views)
-when the image data arrives. The latest single runs reached 22.28 FPS in
-the forest and 23.50 FPS in the room. Neither encountered a missing view.
+when the image data arrives. The renderer also [counts only newly allocated
+descriptor sets](docs/research.md#counting-allocated-descriptor-sets) against
+Vulkan pool capacity. The latest single runs reached 22.10 FPS in the
+forest and 23.18 FPS in the room. Neither encountered a missing view.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`

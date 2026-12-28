@@ -141,24 +141,69 @@ impl Renderer {
         };
         // Textures first (an upload may flush), then room for the rest, so
         // nothing flushes while this dispatch is recorded.
+        let mut images = Vec::new();
+        let mut storage_images = Vec::new();
+        let mut texel_buffers = Vec::new();
         let mut bytes = 0;
         let mut descriptors = [0u32; 4];
         for descriptor in &stage.descriptors {
             let binding = descriptor.binding;
             match descriptor.kind() {
-                DescriptorKind::Texture => {
-                    if let Some((source, _)) = dispatch.textures.get(&binding) {
-                        self.texture_view(source, descriptor.texture_type)?;
-                    }
-                    descriptors[1] += 1;
-                }
                 DescriptorKind::TextureBuffer => {
-                    if let Some((source, _)) = dispatch.textures.get(&binding) {
-                        self.texel_buffer_view(source)?;
-                    }
+                    let (source, _) = dispatch
+                        .textures
+                        .get(&binding)
+                        .ok_or_else(|| format!("no texel buffer for compute binding {binding}"))?;
+                    texel_buffers.push((binding, [self.texel_buffer_view(source)?]));
                     descriptors[1] += 1;
                 }
-                DescriptorKind::Image => descriptors[3] += 1,
+                DescriptorKind::Image => {
+                    let image = dispatch
+                        .images
+                        .get(&binding)
+                        .ok_or_else(|| format!("no image for compute binding {binding}"))?;
+                    let key = image.target;
+                    let view_format = self.storage_image_binding_format(
+                        *image,
+                        descriptor.flags,
+                        dispatch.image_formats.get(&binding).copied(),
+                    )?;
+                    self.transition(key, vk::ImageLayout::GENERAL)?;
+                    // Storage image views name one mip level.
+                    let image_view =
+                        self.storage_image_view(*image, descriptor.texture_type, view_format)?;
+                    storage_images.push((
+                        binding,
+                        [vk::DescriptorImageInfo {
+                            sampler: vk::Sampler::null(),
+                            image_view,
+                            image_layout: vk::ImageLayout::GENERAL,
+                        }],
+                    ));
+                    descriptors[3] += 1;
+                }
+                DescriptorKind::Texture => {
+                    let (source, sampler) = dispatch
+                        .textures
+                        .get(&binding)
+                        .ok_or_else(|| format!("no texture for compute binding {binding}"))?;
+                    let image_view =
+                        self.texture_view_swizzled(source, descriptor.texture_type, sampler)?;
+                    self.check_sampler_view(sampler, image_view)?;
+                    let sampler = self.sampler(
+                        sampler,
+                        descriptor.flags & crate::shader::Descriptor::INTEGER != 0,
+                    )?;
+                    images.push((
+                        binding,
+                        [vk::DescriptorImageInfo {
+                            sampler,
+                            image_view,
+                            image_layout: vk::ImageLayout::GENERAL,
+                        }],
+                    ));
+                    descriptors[1] += 1;
+                }
                 DescriptorKind::StorageBuffer => {
                     if !dispatch.storage_in_place.contains_key(&binding) {
                         let length = dispatch.storage.get(&binding).map_or(16, Vec::len);
@@ -178,67 +223,16 @@ impl Renderer {
             bytes += 32;
         }
         self.reserve(bytes, descriptors)?;
+        let set = self.descriptor_set(program.layout, descriptors)?;
         let mut grid_target = None;
         let mut writes = Vec::new();
-        let mut images = Vec::new();
-        let mut storage_images = Vec::new();
         let mut storage = Vec::new();
-        let mut texel_buffers = Vec::new();
         for descriptor in &stage.descriptors {
             let binding = descriptor.binding;
-            if descriptor.kind() == DescriptorKind::TextureBuffer {
-                let (source, _) = dispatch
-                    .textures
-                    .get(&binding)
-                    .ok_or_else(|| format!("no texel buffer for compute binding {binding}"))?;
-                texel_buffers.push((binding, [self.texel_buffer_view(source)?]));
-                continue;
-            }
-            if descriptor.kind() == DescriptorKind::Image {
-                let image = dispatch
-                    .images
-                    .get(&binding)
-                    .ok_or_else(|| format!("no image for compute binding {binding}"))?;
-                let key = image.target;
-                let view_format = self.storage_image_binding_format(
-                    *image,
-                    descriptor.flags,
-                    dispatch.image_formats.get(&binding).copied(),
-                )?;
-                self.transition(key, vk::ImageLayout::GENERAL)?;
-                // Storage image views name one mip level.
-                let image_view =
-                    self.storage_image_view(*image, descriptor.texture_type, view_format)?;
-                storage_images.push((
-                    binding,
-                    [vk::DescriptorImageInfo {
-                        sampler: vk::Sampler::null(),
-                        image_view,
-                        image_layout: vk::ImageLayout::GENERAL,
-                    }],
-                ));
-                continue;
-            }
-            if descriptor.kind() == DescriptorKind::Texture {
-                let (source, sampler) = dispatch
-                    .textures
-                    .get(&binding)
-                    .ok_or_else(|| format!("no texture for compute binding {binding}"))?;
-                let image_view =
-                    self.texture_view_swizzled(source, descriptor.texture_type, sampler)?;
-                self.check_sampler_view(sampler, image_view)?;
-                let sampler = self.sampler(
-                    sampler,
-                    descriptor.flags & crate::shader::Descriptor::INTEGER != 0,
-                )?;
-                images.push((
-                    binding,
-                    [vk::DescriptorImageInfo {
-                        sampler,
-                        image_view,
-                        image_layout: vk::ImageLayout::GENERAL,
-                    }],
-                ));
+            if matches!(
+                descriptor.kind(),
+                DescriptorKind::TextureBuffer | DescriptorKind::Image | DescriptorKind::Texture
+            ) {
                 continue;
             }
             if descriptor.kind() == DescriptorKind::StorageBuffer {
@@ -297,7 +291,6 @@ impl Renderer {
                 }],
             ));
         }
-        let set = self.descriptor_set(program.layout)?;
         let descriptor_writes: Vec<_> = writes
             .iter()
             .map(|(binding, kind, info)| {
@@ -1675,9 +1668,15 @@ mod tests {
             page_table: Default::default(),
             pool: Default::default(),
         };
-        let results = renderer.dispatch(&dispatch).unwrap();
+        let pending = renderer.dispatch_deferred(&dispatch).unwrap();
+        assert_eq!(renderer.descriptor_usage(), (1, [1, 0, 1, 0]));
+        assert_eq!(pending.len(), 1);
+        let (binding, token) = pending[0];
+        assert_eq!(binding, 1);
+        renderer.flush().unwrap();
+        assert_eq!(renderer.descriptor_usage(), (0, [0; 4]));
         assert_eq!(
-            results[&1],
+            renderer.take_reads(&[token])[&token],
             [0xaa, 0xaa, 0xaa, 0xaa, 0x79, 0x56, 0x34, 0x12]
         );
         // The previous dispatch left value.y in this ring slot.
