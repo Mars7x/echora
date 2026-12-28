@@ -1037,7 +1037,15 @@ impl Backend {
 
     /// A backend when ECHORA_GPU is set, the recompiler is linked and a
     /// device with shader objects exists.
+    #[cfg(test)]
     pub fn create(guest_display_height: Option<u32>) -> Result<Option<Self>, String> {
+        Self::create_with_placement(guest_display_height, None)
+    }
+
+    fn create_with_placement(
+        guest_display_height: Option<u32>,
+        submit_cpus: Option<[usize; 2]>,
+    ) -> Result<Option<Self>, String> {
         if super::debug_var_os("ECHORA_GPU").is_none_or(|value| value == "0") {
             return Ok(None);
         }
@@ -1047,7 +1055,9 @@ impl Backend {
             );
         }
         let gpu = echora_gpu::vulkan::Gpu::new()?;
-        let mut renderer = Renderer::new(gpu)?;
+        let mut renderer = Renderer::with_submit_setup(gpu, move || {
+            crate::host_cores::run_on(submit_cpus.as_ref().map(<[_; 2]>::as_slice));
+        })?;
         // ECHORA_SHADER_CACHE=DIR (set by `echora run`): compiled shaders
         // are kept there for the next run (not with ECHORA_SHADER_STATS,
         // which needs the driver to compile each).
@@ -2417,7 +2427,7 @@ impl Nvn {
     pub(super) fn gpu(&mut self) -> Option<&mut Backend> {
         if !self.gpu_checked {
             self.gpu_checked = true;
-            match Backend::create(self.guest_display_height) {
+            match Backend::create_with_placement(self.guest_display_height, self.submit_cpus) {
                 Ok(backend) => self.gpu = backend,
                 Err(error) => {
                     // A driver known to hang the GPU ends the run: going

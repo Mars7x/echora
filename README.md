@@ -69,8 +69,11 @@ when the image data arrives. The renderer also [counts only newly allocated
 descriptor sets](docs/research.md#counting-allocated-descriptor-sets) against
 Vulkan pool capacity. [Checking each large texture range once](docs/research.md#checking-the-texture-range-once)
 brought texture checks from 3.00 to 2.75 µs in the forest and from
-3.01 to 2.75 µs in the room. Two runs per route averaged 21.73 FPS in
-the forest and 23.26 FPS in the room.
+3.01 to 2.75 µs in the room.
+[Moving Vulkan submission to a spare core](docs/research.md#vulkan-submission-on-the-spare-core)
+reduced time per submission by 12% in a forest comparison with matching
+memory range counts. The two forest runs with this placement averaged
+22.37 FPS. The room reached 23.59 FPS. Overall frame rates changed little.
 
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`

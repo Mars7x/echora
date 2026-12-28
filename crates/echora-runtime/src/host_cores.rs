@@ -96,6 +96,12 @@ fn siblings(cpu: usize) -> Option<Vec<usize>> {
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WorkerCores {
+    pub helper: [usize; 2],
+    pub workers: Vec<[usize; 2]>,
+}
+
 /// Keep each worker on a different physical core in the replay core's
 /// cache domain. Leave the lowest numbered core available to helpers.
 /// Partial sibling sets, asymmetric topology or too few cores keep the
@@ -105,7 +111,7 @@ fn worker_pairs(
     workers: usize,
     cache: &[usize],
     siblings: impl Fn(usize) -> Option<Vec<usize>>,
-) -> Option<Vec<[usize; 2]>> {
+) -> Option<WorkerCores> {
     if workers == 0
         || placement.kept.len() != 2
         || !placement.kept.iter().all(|c| cache.contains(c))
@@ -137,10 +143,13 @@ fn worker_pairs(
             return None;
         }
     }
-    (pairs.len() > workers).then(|| pairs[1..=workers].to_vec())
+    (pairs.len() > workers).then(|| WorkerCores {
+        helper: pairs[0],
+        workers: pairs[1..=workers].to_vec(),
+    })
 }
 
-pub(crate) fn worker_cores(placement: &Reserved, workers: usize) -> Option<Vec<[usize; 2]>> {
+pub(crate) fn worker_cores(placement: &Reserved, workers: usize) -> Option<WorkerCores> {
     if crate::nvn::debug_var_os("ECHORA_WORKER_CORES").is_some_and(|v| v == "0") {
         return None;
     }
@@ -190,7 +199,10 @@ mod tests {
         let placement = choose(&cpus, smt).unwrap();
         assert_eq!(
             worker_pairs(&placement, 6, &cpus, smt).unwrap(),
-            [[1, 9], [2, 10], [3, 11], [4, 12], [5, 13], [6, 14]]
+            WorkerCores {
+                helper: [0, 8],
+                workers: vec![[1, 9], [2, 10], [3, 11], [4, 12], [5, 13], [6, 14]]
+            }
         );
         assert_eq!(worker_pairs(&placement, 7, &cpus, smt), None);
         assert_eq!(worker_pairs(&placement, 0, &cpus, smt), None);
@@ -204,7 +216,10 @@ mod tests {
         let placement = choose(&cpus, smt).unwrap();
         assert_eq!(
             worker_pairs(&placement, 6, &cache, smt).unwrap(),
-            [[18, 19], [20, 21], [22, 23], [24, 25], [26, 27], [28, 29]]
+            WorkerCores {
+                helper: [16, 17],
+                workers: vec![[18, 19], [20, 21], [22, 23], [24, 25], [26, 27], [28, 29]]
+            }
         );
         let limited = choose(&cpus[1..], smt).unwrap();
         assert_eq!(worker_pairs(&limited, 6, &cpus, smt), None);

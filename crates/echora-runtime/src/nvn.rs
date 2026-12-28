@@ -1047,6 +1047,9 @@ pub struct Nvn {
     /// Host workers may use these CPUs when replay has its own core.
     #[serde(skip)]
     pub(crate) archive_cpus: Option<Vec<usize>>,
+    /// Spare sibling pair for the Vulkan submission thread.
+    #[serde(skip)]
+    pub(crate) submit_cpus: Option<[usize; 2]>,
     /// Host GPU execution (ECHORA_GPU), created on first use.
     #[serde(skip)]
     gpu: Option<gpu::Backend>,

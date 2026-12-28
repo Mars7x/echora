@@ -2897,6 +2897,12 @@ impl Machine {
         let worker_cpus = placement.as_ref().map(|p| p.others.as_slice());
         let replay_cpus = placement.as_ref().map(|p| p.kept.as_slice());
         self.nvn.archive_cpus = worker_cpus.map(<[usize]>::to_vec);
+        // The first Vulkan call often runs on worker zero. Its submit
+        // thread would otherwise compete with that worker on both siblings.
+        self.nvn.submit_cpus = worker_cores
+            .as_ref()
+            .filter(|_| !crate::nvn::debug_var_os("ECHORA_SUBMIT_CORE").is_some_and(|v| v == "0"))
+            .map(|cores| cores.helper);
         let nvn = parking_lot::Mutex::new(std::mem::replace(&mut self.nvn, placeholder));
         let shared = Shared {
             machine: std::sync::Mutex::new(&mut *self),
@@ -2932,7 +2938,7 @@ impl Machine {
                     let shared = &shared;
                     let cpus = worker_cores
                         .as_ref()
-                        .map(|pairs| pairs[index].as_slice())
+                        .map(|cores| cores.workers[index].as_slice())
                         .or(worker_cpus);
                     let worker = Worker {
                         core,
@@ -2996,6 +3002,7 @@ impl Machine {
         let mut renderer = shared.nvn.into_inner();
         // An unused startup mask belongs to this run alone.
         renderer.archive_cpus = None;
+        renderer.submit_cpus = None;
         if let Some(streams) = shared.zstd_streams {
             self.zstd_streams = streams
                 .into_inner()

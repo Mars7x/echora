@@ -2261,6 +2261,47 @@ at the top of the pipeline completed through present 4,600 without a
 stall report, skipped operations, stale submissions or sync timeouts.
 We excluded that diagnostic from the FPS averages.
 
+### Vulkan submission on the spare core
+
+On a Ryzen 7 5800X3D running the saved forest route, Linux showed
+`guest-worker-0`, `echora-submit` and `nvn-release` all restricted to
+CPUs 1 and 9. Those are two hardware threads on one physical core.
+The [worker placement](#separate-physical-cores-for-guest-workers)
+already left CPUs 0 and 8 available for helpers. The Vulkan submission
+thread now starts on that pair. Guest workers, command list cleanup
+and replay retain their previous placement. We checked the effective
+masks in the host's thread status files. Replay stayed on CPUs 7 and 15.
+
+The table follows run order on one binary with the RX 9070 XT.
+`ECHORA_SUBMIT_CORE=0` restores inherited placement. The approach covers
+the first 100 forest intervals. Spans count shared memory ranges held
+per submission. Submission time includes waiting for the queue lock
+and the call to `vkQueueSubmit` on the submission thread. It overlaps
+replay and cannot be added to frame time.
+
+| Route | Placement | FPS | p95 ms | Approach FPS | Submissions | Spans/submit | µs/submit | Replay s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | Spare | 22.397 | 62.702 | 16.038 | 14,825 | 97.0 | 314.5 | 23.519 |
+| Room | Spare | 23.585 | 48.692 | — | 21,443 | 95.0 | 259.9 | 33.004 |
+| Room | Inherited | 23.616 | 48.330 | — | 21,326 | 99.0 | 288.9 | 32.394 |
+| Forest | Inherited | 22.213 | 64.324 | 15.253 | 14,777 | 97.0 | 357.6 | 23.268 |
+| Forest | Inherited | 22.321 | 63.082 | 15.662 | 14,737 | 140.0 | 412.7 | 23.038 |
+| Forest | Spare | 22.342 | 64.650 | 15.549 | 15,002 | 98.0 | 325.3 | 23.655 |
+
+With 97 shared spans per submission in both runs, the forest cost fell
+from 357.6 to 314.5 µs per submission. The inherited run also compiled
+one shader in 113 ms. Neither forest repeat compiled a shader, but
+their span counts differed, so the larger timing difference cannot be
+ascribed to placement alone. The room cost fell from 288.9 to 259.9 µs
+per submission. The room frame rate barely changed and replay took
+longer in all three pairs. We kept the placement for the reduction in
+submission time. The forest repeat still took 95.668 ms at present
+3,893, where two earlier builds lost the Radeon device.
+
+All six comparisons finished without skipped GPU operations, stale
+submissions, missing texture views or sync timeouts. Both checkpoint
+checksums matched. No interval met the 16.67 ms budget.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

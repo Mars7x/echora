@@ -528,7 +528,11 @@ impl SubmissionProgress {
 }
 
 impl Submitter {
-    fn new(gpu: &Gpu, queue_lock: std::sync::Arc<std::sync::Mutex<()>>) -> Result<Self, String> {
+    fn new(
+        gpu: &Gpu,
+        queue_lock: std::sync::Arc<std::sync::Mutex<()>>,
+        setup: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, String> {
         let (sender, receiver) = std::sync::mpsc::channel::<Submission>();
         let progress = std::sync::Arc::new(SubmissionProgress::default());
         let submit_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -538,6 +542,7 @@ impl Submitter {
             .spawn({
                 let (progress, submit_ns) = (progress.clone(), submit_ns.clone());
                 move || {
+                    setup();
                     for submission in receiver {
                         let start = std::time::Instant::now();
                         let held = queue_lock
@@ -1352,6 +1357,15 @@ pub(crate) enum CountReader {
 
 impl Renderer {
     pub fn new(gpu: Gpu) -> Result<Self, String> {
+        Self::with_submit_setup(gpu, || {})
+    }
+
+    /// Run setup once on the submission thread before its first batch.
+    /// With synchronous submission there is no new thread to configure.
+    pub fn with_submit_setup(
+        gpu: Gpu,
+        setup: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, String> {
         let gpu = std::sync::Arc::new(gpu);
         let submission_timeline = SubmissionTimeline::new(gpu.clone()).map(std::sync::Arc::new);
         let queue_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
@@ -1359,7 +1373,7 @@ impl Renderer {
             if std::env::var_os("ECHORA_SUBMIT_THREAD").is_some_and(|value| value == "0") {
                 None
             } else {
-                Some(Submitter::new(&gpu, queue_lock.clone())?)
+                Some(Submitter::new(&gpu, queue_lock.clone(), setup)?)
             };
         let device = &gpu.device;
         let mut slots = Vec::with_capacity(SLOTS);
@@ -14279,6 +14293,22 @@ impl HangMarkers {
 mod submission_timeline_tests {
     use super::{Gpu, Renderer, vk};
     use std::time::Duration;
+
+    #[test]
+    fn submit_setup_runs_on_the_worker_before_its_first_batch() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut renderer = Renderer::with_submit_setup(gpu, move || {
+            send.send(std::thread::current().id()).unwrap();
+        })
+        .unwrap();
+        renderer.recording_commands().unwrap();
+        renderer.flush().unwrap();
+        if renderer.submitter.is_some() {
+            assert_ne!(receive.try_recv().unwrap(), std::thread::current().id());
+        }
+        assert!(receive.try_recv().is_err());
+    }
 
     #[test]
     fn first_submission_failure_preserves_marker_context() {
