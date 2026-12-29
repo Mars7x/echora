@@ -75,7 +75,12 @@ reduced time per submission by 12% in a forest comparison with matching
 memory range counts. The two forest runs with this placement averaged
 22.37 FPS. The room reached 23.59 FPS. Overall frame rates changed little.
 
-The latest [Radeon runs](docs/research.md#waiting-for-the-requested-fence-after-a-shared-clear)
+The latest [Radeon runs](docs/research.md#shared-uniform-descriptor-bounds)
+averaged **21.93 FPS in the forest** and **23.59 FPS in the post-cutscene
+room**. Echora now checks the full range a shared uniform exposes to
+Vulkan and uses a zero-padded copy when the final vector doesn't fit.
+
+The [shared buffer clear tests](docs/research.md#waiting-for-the-requested-fence-after-a-shared-clear)
 measured **22.04–22.78 FPS in the forest** and **23.46–23.57 FPS in the
 post-cutscene room** across two runs per route. Both room runs improved
 on 22.79 FPS. The forest repeat matched the earlier 22.05 FPS. After

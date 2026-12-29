@@ -3272,6 +3272,49 @@ their original hashes. All four runs finished without skipped operations,
 stale submissions or sync timeouts. These runs did not reproduce the
 intermittent Radeon crash.
 
+### Shared uniform descriptor bounds
+
+The translator records the last word a shader uses. A shader that uses
+20 bytes can therefore need two 16-byte vectors. Previously the runtime
+could import and protect just 20 bytes while the renderer described
+32 bytes to Vulkan. The extra 12 bytes could fall outside the binding
+or the selected mapping, or be overwritten by a later CPU command
+while the GPU was still using the descriptor.
+
+Replay still checks for producers using the bytes the shader needs.
+It selects a shared mapping for those bytes, then checks the entire
+vector extent against that same mapping, the binding and the memory
+pool. Only a complete range can be shared. The recorded GPU read
+covers that range and the renderer uses its exact length. If the tail
+is unavailable the runtime copies the used bytes and zeroes the rest
+of the vector in the upload ring. This change addresses an ordering
+and bounds mismatch. Its connection to the Radeon fault is unknown.
+
+The alias test covers two files starting at the same guest address.
+The shorter one wins for 20 bytes and cannot be silently replaced by
+the longer one to accommodate a 32-byte descriptor. On the Radeon,
+bindings of 20, 21 and 31 bytes took the copy path. A 32-byte binding
+protected byte 31 and left the next byte available to the CPU.
+
+With page checks and capture enabled, the forest averaged 21.226 FPS
+and the room 22.797 FPS. All 926 forest and 1,610 room page tables
+passed. None of the 2,400 thumbnails met the blackout or isolated
+black or white tile thresholds. Both routes recorded one shared clear
+per frame and zero CPU reads waiting for those clears.
+
+| Normal release run | FPS | p95 ms | Guest ms/frame | Replay ms/frame | Draw ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 21.925 | 64.699 | 27.338 | 29.203 | 16.647 |
+| Room | 23.586 | 46.156 | 24.542 | 19.235 | 10.503 |
+
+The forest ran 0.112 FPS below the preceding repeat and averaged
+23.264 FPS over its last 700 frames. The room changed by +0.015 FPS.
+These single runs show no clear speedup. Draws alone consumed nearly
+the entire forest frame budget. Guest execution and replay overlap.
+No frame met the 60 Hz budget. All four runs finished without a device
+loss, skipped operations, stale submissions or sync timeouts. The
+checkpoint hashes matched after the runs.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

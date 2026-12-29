@@ -368,6 +368,12 @@ Texture checks can run during replay, and several workers can wait at
 once. Compare each counter across runs of the same length. Adding them
 would count some time more than once.
 
+For shared uniform changes, run
+`ECHORA_GPU=1 cargo test -p echora-runtime --lib shared_uniform_covers -- --nocapture`.
+Check for `checking shared uniform vector coverage` in the output.
+The CPU-only test `descriptor_tail_cannot_switch_to_a_longer_alias`
+covers mapping precedence even on hosts without DMA-BUF import.
+
 The shared buffer line counts clears recorded directly into imported
 guest memory and the total bytes filled. CPU reads waiting for shared
 clears count storage resolutions that require a pending transfer.

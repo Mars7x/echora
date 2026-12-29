@@ -1017,7 +1017,13 @@ impl GuestFileIndex {
     }
 
     fn range(&self, guest: u64, length: u64) -> Option<SharedRange> {
-        let end = guest.checked_add(length)?;
+        self.covering_range(guest, length, length)
+    }
+
+    /// Select the mapping for the bytes actually used before checking
+    /// the descriptor tail. A longer alias must not change the source.
+    fn covering_range(&self, guest: u64, used: u64, length: u64) -> Option<SharedRange> {
+        let end = guest.checked_add(used)?;
         let after = self.after(guest);
         let span = self.spans[..after]
             .iter()
@@ -1025,6 +1031,9 @@ impl GuestFileIndex {
             .take_while(|span| span.furthest_end >= end)
             .filter(|span| span.end >= end)
             .min_by_key(|span| span.order)?;
+        if length < used || length > span.end - guest {
+            return None;
+        }
         let start = span.offset.checked_add(guest - span.guest)?;
         Some(SharedRange {
             file: span.file,
@@ -9178,6 +9187,8 @@ impl Nvn {
         stage: &Arc<Translated>,
         bank: u32,
         range: std::ops::Range<u64>,
+        address: u64,
+        bound: u64,
     ) -> Result<UniformSource, String> {
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let mode = *MODE.get_or_init(|| {
@@ -9218,8 +9229,21 @@ impl Nvn {
             return Ok(UniformSource::Copy(serial));
         }
         let alignment = backend.renderer.uniform_offset_alignment();
-        let length = range.end - range.start;
-        let Some(span) = self.shared_guest_range(range.start, length) else {
+        // The shader may use a single word of its final 16-byte vector.
+        // Only the requested bytes establish GPU ownership above. The
+        // descriptor and read tracking must cover the whole vector, and
+        // any missing tail has to come from a zero-padded ring copy.
+        let used = range.end - range.start;
+        let length = used.max(16).next_multiple_of(16);
+        if length != used
+            && (length > bound || self.gpu_to_guest(address, length).ok() != Some(range.start))
+        {
+            return Ok(UniformSource::Copy(serial));
+        }
+        let Some(span) = self
+            .shared_guest_index()
+            .and_then(|index| index.covering_range(range.start, used, length))
+        else {
             return Ok(UniformSource::Copy(serial));
         };
         let Some((buffer, offset)) = self
@@ -9296,7 +9320,7 @@ impl Nvn {
                 if let Ok(guest) = self.gpu_to_guest(bind.x[3], size)
                     && let Some(end) = guest.checked_add(size)
                     && let UniformSource::Copy(Some(writes)) =
-                        self.draw_uniform_source(stage, bank, guest..end)?
+                        self.draw_uniform_source(stage, bank, guest..end, bind.x[3], bind.x[4])?
                 {
                     serial = serial.max(writes);
                 }
@@ -13097,12 +13121,18 @@ impl Nvn {
                             uniform_time += started.elapsed();
                         }
                         let writes = if let Some(end) = guest.checked_add(size) {
-                            match self.draw_uniform_source(stage, descriptor.index, guest..end)? {
+                            match self.draw_uniform_source(
+                                stage,
+                                descriptor.index,
+                                guest..end,
+                                address,
+                                bind.x[4],
+                            )? {
                                 UniformSource::Shared(buffer, offset, span) => {
                                     read_spans.push(span);
                                     uniforms_in_place.insert(
                                         (index, descriptor.binding),
-                                        (buffer, offset, size),
+                                        (buffer, offset, span.end - span.start),
                                     );
                                     self.gpu
                                         .as_mut()
@@ -21859,6 +21889,16 @@ mod pool_tests {
     }
 
     #[test]
+    fn descriptor_tail_cannot_switch_to_a_longer_alias() {
+        let index = GuestFileIndex::new(1, [(128, 20, 1, 32), (128, 64, 2, 0)].into_iter());
+        assert_eq!(index.range(128, 20).unwrap().file, 1);
+        assert_eq!(index.range(128, 32).unwrap().file, 2);
+        assert_eq!(index.covering_range(128, 20, 32), None);
+        assert_eq!(index.covering_range(128, 21, 32), index.range(128, 32));
+        assert_eq!(index.covering_range(128, 16, 16), index.range(128, 16));
+    }
+
+    #[test]
     fn shared_span_hints_match_full_search_across_collisions_and_aliases() {
         let index = GuestFileIndex::new(
             1,
@@ -23733,6 +23773,60 @@ mod replay_input_wait_tests {
             1
         );
         assert_eq!(core.memory.read_u64(base + 8).unwrap(), 123);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn shared_uniform_covers_the_last_vector_only_inside_the_binding() {
+        use echora_guest::memory::{READ, STATE_NORMAL, WRITE};
+        let Some((mut nvn, stage, gpu, serial)) = uniform_fixture() else {
+            return;
+        };
+        let base = 0x10_0000;
+        let mut memory = Memory::new(1 << 39);
+        memory
+            .map(base, 4096, READ | WRITE, STATE_NORMAL, "uniform tail")
+            .unwrap();
+        let (file, offset) = memory.shared_span(base, 4096).unwrap();
+        let backend = nvn.gpu.as_mut().unwrap();
+        backend.shared_pieces.remove(&base);
+        backend.shared_pools.insert(base, (4096, file, offset));
+        backend.record_pool_share(base, 4096);
+        backend.record_page_table_write(
+            serial,
+            Some(
+                vec![SharedRange {
+                    file,
+                    start: offset,
+                    end: offset + 20,
+                }]
+                .into(),
+            ),
+        );
+        if nvn.shared_binding(base, 32).unwrap().is_none()
+            || super::super::debug_var_os("ECHORA_UNIFORMS_IN_PLACE")
+                .is_some_and(|mode| mode == "0")
+        {
+            return;
+        }
+        eprintln!("checking shared uniform vector coverage");
+        for bound in [20, 21, 31] {
+            let source = nvn
+                .draw_uniform_source(&stage, 4, base..base + 20, gpu, bound)
+                .unwrap();
+            assert!(matches!(source, super::UniformSource::Copy(Some(at)) if at == serial));
+        }
+        let super::UniformSource::Shared(_, _, span) = nvn
+            .draw_uniform_source(&stage, 4, base..base + 20, gpu, 32)
+            .unwrap()
+        else {
+            panic!("expected shared vector");
+        };
+        assert_eq!(span, nvn.shared_guest_range(base, 32).unwrap());
+        let backend = nvn.gpu.as_mut().unwrap();
+        backend.queue_reads.record(0, serial, &[span]);
+        assert_eq!(nvn.queue_read_serial(base + 31..base + 32), Some(serial));
+        assert_eq!(nvn.queue_read_serial(base + 32..base + 33), None);
     }
 
     #[test]

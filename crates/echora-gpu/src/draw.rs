@@ -648,7 +648,8 @@ pub struct Draw<'a> {
     pub storage_in_place: &'a crate::FastMap<(usize, u32), (vk::Buffer, u64, u64)>,
     /// Uniform buffer bindings the GPU reads in place, as (buffer, offset,
     /// length): guest memory that GPU work recorded before the draw writes
-    /// (the offset a multiple of `uniform_offset_alignment`).
+    /// (the offset a multiple of `uniform_offset_alignment` and the
+    /// length a positive multiple of 16 covering whole vectors).
     pub uniforms_in_place: &'a crate::FastMap<(usize, u32), (vk::Buffer, u64, u64)>,
     pub fixed: Fixed,
     pub blends: &'a [Blend],
@@ -1501,7 +1502,13 @@ impl Renderer {
                         let plan = buffer_plans.next().expect("planned with the sizes");
                         let (buffer, offset, range) = match (plan, draw.read_guest) {
                             (BufferPlan::InPlace(buffer, offset, length), _) => {
-                                (buffer, offset, length.max(16).next_multiple_of(16))
+                                if length == 0 || !length.is_multiple_of(16) {
+                                    return Err(format!(
+                                        "incomplete shared uniform vector for stage {stage_index} binding {}",
+                                        descriptor.binding
+                                    ));
+                                }
+                                (buffer, offset, length)
                             }
                             (BufferPlan::Bytes(bytes), _) => self.ring_upload_padded(bytes)?,
                             (BufferPlan::Guest(guest, length), Some(read)) => {
