@@ -3210,8 +3210,57 @@ eliminated pauses at the clear but still had 766 CPU reads waiting for
 a fill over 800 forest frames and 1,561 over 1,600 room frames.
 It saved 4.6% and 6.8% of submissions respectively. The small changes
 in FPS went in opposite directions. We removed the GPU fill experiment
-and retained the replay lock change. The next useful measurement is
-which CPU consumers need the cleared bytes and how long they wait.
+and retained the replay lock change. The next experiment traced those waits to the fence path.
+
+### Waiting for the requested fence after a shared clear
+
+A trace of the previous GPU fill experiment found 1,574 waits for
+shared clears in the room window. All came from the general storage
+resolution step before an NVN call. The only call taking that path
+in the window was `nvnSyncWait` (1,600 calls). Those waits took
+431 ms altogether. The median was 352 µs. The trace changed timing,
+so the table below uses separate release runs without tracing.
+
+A shared fill writes the imported file directly. Replay invalidates
+overlapping bindings and updates resident copies when recording the
+clear. A fence marker already makes preceding writes visible to the
+host. When there is no marker, the submission barrier includes the
+transfer even if there are no shader writes. Waiting for the latest
+clear before checking the requested fence could submit later work.
+
+We now keep aligned clears on the GPU when they overlap a pending
+reader, the page table matches the file bytes and no separate copy
+needs resolving. Explicit CPU reads and queued stores still check
+overlapping file ranges, including aliases. A sync wait resolves
+outstanding copy-backs and relies on its own marker or submission for
+shared fills. On Radeon the regression test waits on an earlier sync
+and checks that a newer fill remains unsubmitted. A disjoint alias read
+can proceed. An overlapping alias read waits and sees the cleared words
+with both neighbors intact.
+
+| Route | Version | Submissions | Replay ms/frame | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Release lock | 15,546 | 29.156 | 22.045 | 65.452 |
+| Forest | Fence-aware fill | 14,806 | 28.120 | 22.784 | 62.508 |
+| Room | Release lock | 22,858 | 20.443 | 22.787 | 51.105 |
+| Room | Fence-aware fill | 21,349 | 19.430 | 23.459 | 47.542 |
+
+The release runs recorded 800 and 1,600 shared clears, respectively,
+with no pauses at the clear and no CPU reads waiting for a fill.
+Fourteen forest uniform updates waited a total of 47 ms for earlier
+GPU reads. Forest frames 3,800–3,899 averaged 15.795 FPS and the
+next 700 averaged 24.321 FPS. Guest execution took 25.948 ms/frame
+in the forest and 24.821 in the room. It overlaps replay. Both exceed
+the 16.67 ms target on each route. These are single runs.
+
+Diagnostic repeats checked all 986 forest and 1,608 room page tables.
+None of the 2,400 consecutive thumbnails triggered the blackout or
+isolated black or white tile checks. With these diagnostics enabled
+the forest averaged 21.162 FPS and the room 22.980 FPS. The forest
+had 73 waits for GPU readers totaling 245 ms. Both saves retained
+their original hashes. All four runs finished without skipped operations,
+stale submissions or sync timeouts. These runs did not reproduce the
+intermittent Radeon crash.
 
 ### Where the image memory went
 

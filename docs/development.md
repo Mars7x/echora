@@ -368,6 +368,15 @@ Texture checks can run during replay, and several workers can wait at
 once. Compare each counter across runs of the same length. Adding them
 would count some time more than once.
 
+The shared buffer line counts clears recorded directly into imported
+guest memory and the total bytes filled. CPU reads waiting for shared
+clears count storage resolutions that require a pending transfer.
+An ordinary sync wait uses its own fence for visibility. To check
+the ordering on Linux, run
+`ECHORA_GPU=1 ECHORA_CHECK_PAGE_TABLE=1 cargo test -p echora-runtime --lib shared_clear_follows -- --nocapture`.
+Look for `checking shared clear on imported guest memory` to distinguish
+a hardware run from a test that returned early.
+
 The queued GPU read line reports how many CPU writes waited for an
 earlier submission to finish reading the same file bytes, followed by
 the total wait in seconds. The breakdown counts waits by the command

@@ -75,14 +75,13 @@ reduced time per submission by 12% in a forest comparison with matching
 memory range counts. The two forest runs with this placement averaged
 22.37 FPS. The room reached 23.59 FPS. Overall frame rates changed little.
 
-[Ordering buffer clears after GPU reads](docs/research.md#queued-writes-after-shared-draw-and-dispatch-inputs)
-exposed a wait once per frame. Releasing the replay lock during the wait
-brought the forest from 21.46 to **22.05 FPS** and the post-cutscene room
-from 22.19 to **22.79 FPS**. Both remain slower than before the additional
-checks. [Moving the clears onto the GPU](docs/research.md#moving-eight-byte-clears-onto-the-radeon)
-reduced submissions but left a wait on most frames, so we kept the
-simpler replay change. The intermittent Radeon crash is still under
-investigation.
+The latest [Radeon runs](docs/research.md#waiting-for-the-requested-fence-after-a-shared-clear)
+averaged **22.78 FPS in the forest** and **23.46 FPS in the post-cutscene
+room**, up from 22.05 and 22.79 FPS with the same saved routes. The
+forest averaged 24.32 FPS after the first 100 frames. Echora now clears
+eligible shared buffers on the GPU. Waiting for a fence lets later
+clears continue in the background. The intermittent Radeon crash
+remains under investigation.
 
 Earlier [Radeon runs](docs/research.md#private-pages-and-larger-host-visible-mirrors)
 measured **22.42 FPS in the forest** and **23.87 FPS in the post-cutscene

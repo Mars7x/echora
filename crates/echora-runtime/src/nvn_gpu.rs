@@ -598,7 +598,8 @@ pub struct Backend {
     uniform_writes: HashMap<usize, shader::handle_reads::UniformWriteRanges>,
     /// Last unbounded store and bounded writes in submission order.
     unbounded_write_serial: u64,
-    queue_reads: QueueReads,
+    queue_reads: QueueAccesses,
+    shared_clears: QueueAccesses,
     shared_writes: VecDeque<(u64, BoundedWrites)>,
     write_revision: u64,
     input_write_hits: std::cell::Cell<u64>,
@@ -770,13 +771,12 @@ struct SharedRange {
     end: u64,
 }
 
-/// Draw and dispatch inputs can be read directly from a shared guest
-/// file. Keep those bytes stable until the last reader completes,
-/// even when a subsequent queue command writes through an alias.
+/// File bytes used by queued commands, indexed by submission. A CPU
+/// access through a second mapping must respect the same ordering.
 #[derive(Debug, Default)]
-struct QueueReads(VecDeque<(u64, SharedRange)>);
+struct QueueAccesses(VecDeque<(u64, SharedRange)>);
 
-impl QueueReads {
+impl QueueAccesses {
     fn record(&mut self, completed: u64, serial: u64, spans: &[SharedRange]) {
         while self.0.front().is_some_and(|&(at, _)| at <= completed) {
             self.0.pop_front();
@@ -798,11 +798,18 @@ impl QueueReads {
         }
     }
 
-    fn pending(&self, completed: u64) -> bool {
-        self.0.back().is_some_and(|&(at, _)| at > completed)
+    fn latest(&self, completed: u64) -> Option<u64> {
+        self.0
+            .back()
+            .map(|&(at, _)| at)
+            .filter(|&at| at > completed)
     }
 
-    fn last_reader(&self, completed: u64, write: SharedRange) -> Option<u64> {
+    fn pending(&self, completed: u64) -> bool {
+        self.latest(completed).is_some()
+    }
+
+    fn last_access(&self, completed: u64, write: SharedRange) -> Option<u64> {
         self.0
             .iter()
             .rev()
@@ -1108,7 +1115,8 @@ impl Backend {
             reductions: HashMap::default(),
             uniform_writes: HashMap::default(),
             unbounded_write_serial: 0,
-            queue_reads: QueueReads::default(),
+            queue_reads: QueueAccesses::default(),
+            shared_clears: QueueAccesses::default(),
             shared_writes: VecDeque::new(),
             write_revision: 0,
             input_write_hits: Default::default(),
@@ -2775,7 +2783,54 @@ impl Nvn {
         }
     }
 
-    /// ClearBuffer over guest `range` (already written in guest memory):
+    fn shared_clear_range(&self, address: u64, to: u64, size: u64) -> Option<SharedRange> {
+        if size == 0 || (address | to | size) & 3 != 0 || self.gpu_writes_pending(&(to..to + size))
+        {
+            return None;
+        }
+        self.shared_table_range(address, to, size)
+            .filter(|span| span.start & 3 == 0)
+    }
+
+    /// Keep an overlapping clear behind its readers on the GPU. Both the
+    /// guest address and aliases of the imported bytes need to see this
+    /// submission before a CPU access. Other clears use the CPU as usual.
+    pub(super) fn try_shared_clear(
+        &mut self,
+        address: u64,
+        to: u64,
+        size: u64,
+        value: u32,
+    ) -> Result<bool, String> {
+        if self.queue_read_serial(to..to + size).is_none() {
+            return Ok(false);
+        }
+        let Some(span) = self.shared_clear_range(address, to, size) else {
+            return Ok(false);
+        };
+        let backend = self.gpu.as_mut().unwrap();
+        if !backend
+            .renderer
+            .fill_shared_file(span.file, span.start, size, value)?
+        {
+            return Ok(false);
+        }
+        let serial = backend.renderer.recorded_serial();
+        backend.record_page_table_write(serial, Some(vec![span].into()));
+        // A later CPU-side queue store must also follow this transfer.
+        backend
+            .queue_reads
+            .record(backend.renderer.completed_serial(), serial, &[span]);
+        backend
+            .shared_clears
+            .record(backend.renderer.completed_serial(), serial, &[span]);
+        backend.gpu_writes += 1;
+        backend.stat("stat: shared buffer clears", 1);
+        backend.stat("stat: shared buffer bytes cleared", size);
+        Ok(true)
+    }
+
+    /// ClearBuffer over guest `range` (written or queued in guest memory):
     /// cached textures over it are dropped as for a flush, and resident
     /// copies are filled with `value` on the GPU instead of uploaded.
     pub(super) fn gpu_clear_buffer(
@@ -9072,17 +9127,26 @@ impl Nvn {
     }
 
     fn queue_read_serial(&self, range: std::ops::Range<u64>) -> Option<u64> {
-        let backend = self.gpu.as_ref()?;
-        let completed = backend.renderer.completed_serial();
-        if range.is_empty() || !backend.queue_reads.pending(completed) {
+        self.queue_access_serial(&self.gpu.as_ref()?.queue_reads, Some(&range))
+    }
+
+    fn queue_access_serial(
+        &self,
+        accesses: &QueueAccesses,
+        range: Option<&std::ops::Range<u64>>,
+    ) -> Option<u64> {
+        let completed = self.gpu.as_ref()?.renderer.completed_serial();
+        let latest = accesses.latest(completed)?;
+        let Some(range) = range else {
+            return Some(latest);
+        };
+        if range.is_empty() {
             return None;
         }
-        self.shared_guest_index().and_then(|index| {
-            index
-                .overlapping(range)
-                .filter_map(|span| backend.queue_reads.last_reader(completed, span))
-                .max()
-        })
+        self.shared_guest_index()?
+            .overlapping(range.clone())
+            .filter_map(|span| accesses.last_access(completed, span))
+            .max()
     }
 
     /// A queued CPU-side store must follow earlier in-place reads. No
@@ -9261,6 +9325,9 @@ impl Nvn {
             let Some(serial) = self.queue_read_serial(to..to + size) else {
                 return Ok(None);
             };
+            if self.shared_clear_range(command.x[1], to, size).is_some() {
+                return Ok(None);
+            }
             // Leave the clear at the queue head until its last reader retires.
             // Already submitted work without a timeline signal falls back
             // to the synchronous check in execute_command.
@@ -9500,6 +9567,26 @@ impl Nvn {
     }
 
     pub(super) fn resolve_storage(
+        &mut self,
+        core: &mut Guest,
+        range: Option<std::ops::Range<u64>>,
+    ) -> Result<(), String> {
+        // Clears already invalidated textures and updated resident mirrors
+        // in queue order. Wait only through the last overlapping transfer.
+        if let Some(backend) = self.gpu.as_ref()
+            && let Some(serial) = self.queue_access_serial(&backend.shared_clears, range.as_ref())
+        {
+            let backend = self.gpu.as_mut().unwrap();
+            backend.stat("stat: CPU reads waiting for shared clears", 1);
+            backend.renderer.wait_for(serial)?;
+        }
+        self.resolve_deferred_storage(core, range)
+    }
+
+    /// Resolve results needing CPU copy-back or texture invalidation.
+    /// A shared clear already invalidated its bindings and lands directly
+    /// in guest memory, so the requested fence provides its visibility.
+    pub(super) fn resolve_deferred_storage(
         &mut self,
         core: &mut Guest,
         range: Option<std::ops::Range<u64>>,
@@ -23420,22 +23507,22 @@ mod replay_input_wait_tests {
 
     #[test]
     fn queue_reads_only_block_intersecting_file_ranges_until_their_submission_ends() {
-        let mut reads = super::QueueReads::default();
+        let mut reads = super::QueueAccesses::default();
         let span = |file, start, end| super::SharedRange { file, start, end };
         reads.record(1, 2, &[span(1, 4, 6), span(2, 0, 20)]);
         reads.record(1, 3, &[span(1, 8, 10), span(1, 8, 10)]);
-        assert_eq!(reads.last_reader(1, span(1, 6, 8)), None);
-        assert_eq!(reads.last_reader(1, span(1, 0, 5)), Some(2));
-        assert_eq!(reads.last_reader(1, span(1, 5, 9)), Some(3));
-        assert_eq!(reads.last_reader(1, span(3, 5, 9)), None);
-        assert_eq!(reads.last_reader(2, span(2, 0, 1)), None);
+        assert_eq!(reads.last_access(1, span(1, 6, 8)), None);
+        assert_eq!(reads.last_access(1, span(1, 0, 5)), Some(2));
+        assert_eq!(reads.last_access(1, span(1, 5, 9)), Some(3));
+        assert_eq!(reads.last_access(1, span(3, 5, 9)), None);
+        assert_eq!(reads.last_access(2, span(2, 0, 1)), None);
         assert!(reads.pending(2));
         assert!(!reads.pending(3));
         reads.record(2, 3, &[span(1, 10, 14), span(1, 6, 9)]);
         assert_eq!(reads.0.len(), 1);
-        assert_eq!(reads.last_reader(2, span(1, 6, 7)), Some(3));
-        assert_eq!(reads.last_reader(2, span(1, 13, 14)), Some(3));
-        assert_eq!(reads.last_reader(2, span(1, 14, 15)), None);
+        assert_eq!(reads.last_access(2, span(1, 6, 7)), Some(3));
+        assert_eq!(reads.last_access(2, span(1, 13, 14)), Some(3));
+        assert_eq!(reads.last_access(2, span(1, 14, 15)), None);
         reads.record(3, 3, &[span(1, 8, 12)]);
         assert!(reads.0.is_empty());
     }
@@ -23499,6 +23586,90 @@ mod replay_input_wait_tests {
         nvn.wait_for_queue_reads("stat: test write", alias + 107..alias + 108)
             .unwrap();
         assert!(nvn.gpu.as_ref().unwrap().renderer.completed_serial() >= serial);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_clear_follows_readers_and_preserves_neighbors() {
+        use echora_guest::memory::{READ, STATE_NORMAL, WRITE};
+        let Some((mut nvn, _, gpu, _)) = uniform_fixture() else {
+            return;
+        };
+        let base = 0x10_0000;
+        let alias = 0x30_0000;
+        nvn.objects.get_mut(&1).unwrap().builder.insert(
+            "Flags".into(),
+            Args {
+                x: [0x22, 0, 0, 0],
+                ..Default::default()
+            },
+        );
+        let mut memory = Memory::new(1 << 39);
+        memory
+            .map(base, 4096, READ | WRITE, STATE_NORMAL, "clear")
+            .unwrap();
+        memory.write(base, &[0x55; 32]).unwrap();
+        let (file, offset) = memory.shared_span(base, 4096).unwrap();
+        let backend = nvn.gpu.as_mut().unwrap();
+        backend.shared_pieces.remove(&base);
+        for start in [base, alias] {
+            backend.shared_pools.insert(start, (4096, file, offset));
+            backend.record_pool_share(start, 4096);
+        }
+        let mut cpu = Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        nvn.page_table(&mut guest).unwrap();
+        if nvn.shared_table_range(gpu, base, 16).is_none() {
+            return;
+        }
+        eprintln!("checking shared clear on imported guest memory");
+        let sync = 0x1000;
+        nvn.initialize(sync, "Sync", BTreeMap::new()).unwrap();
+        nvn.signal_sync(sync, Args::default());
+        nvn.gpu.as_mut().unwrap().renderer.flush().unwrap();
+        let span = nvn.shared_guest_range(alias + 8, 4).unwrap();
+        let backend = nvn.gpu.as_mut().unwrap();
+        backend.renderer.upload_resident(base, 0, &[0; 16]).unwrap();
+        let serial = backend.renderer.recorded_serial();
+        backend
+            .queue_reads
+            .record(backend.renderer.completed_serial(), serial, &[span]);
+        assert!(!nvn.try_shared_clear(gpu, base, 8, 0).unwrap());
+        assert!(!nvn.try_shared_clear(gpu + 5, base + 5, 8, 0).unwrap());
+        let clear = command(
+            "nvnCommandBufferClearBuffer",
+            [0, gpu + 4, 8, 0x12345678, 0, 0, 0, 0],
+        );
+        nvn.execute_command(&clear, &mut guest).unwrap();
+        let backend = nvn.gpu.as_ref().unwrap();
+        assert_eq!(backend.stat_value("stat: shared buffer clears"), 1);
+        assert!(backend.renderer.completed_serial() < serial);
+        // Even a blocking wait for the earlier fence must leave the
+        // newer fill unsubmitted. A CPU read of the alias must see it.
+        guest.cpu.regs[0] = sync;
+        guest.cpu.regs[1] = u64::MAX;
+        assert!(nvn.call("nvnSyncWait", &mut guest).unwrap());
+        assert_eq!(guest.cpu.regs[0], 0);
+        assert!(nvn.gpu.as_ref().unwrap().renderer.flushes < serial);
+        assert!(nvn.queue_read_serial(alias + 4..alias + 8).is_some());
+        nvn.resolve_storage(&mut guest, Some(alias + 12..alias + 16))
+            .unwrap();
+        assert!(nvn.gpu.as_ref().unwrap().renderer.completed_serial() < serial);
+        nvn.resolve_storage(&mut guest, Some(alias + 4..alias + 12))
+            .unwrap();
+        for (i, expected) in [0x55555555, 0x12345678, 0x12345678, 0x55555555]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                guest.memory.read_u32(base + 4 * i as u64).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

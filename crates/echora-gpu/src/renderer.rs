@@ -2566,6 +2566,41 @@ impl Renderer {
         if length == 0 {
             return Ok(());
         }
+        self.fill_buffer(buffer, at, length, value)
+    }
+
+    /// Fill shared guest words in queue order. The caller tracks CPU access
+    /// until this submission completes, as for a shader store to the file.
+    pub fn fill_shared_file(
+        &mut self,
+        file: i32,
+        offset: u64,
+        length: u64,
+        value: u32,
+    ) -> Result<bool, String> {
+        if length == 0
+            || (offset | length) & 3 != 0
+            || length > MAX_SHARED_SPAN
+            || offset.checked_add(length).is_none()
+        {
+            return Ok(false);
+        }
+        let Some((buffer, at)) = self.import_file(file, offset, length)? else {
+            return Ok(false);
+        };
+        self.fill_buffer(buffer, at, length, value)?;
+        // Include transfer-only batches in the host visibility barrier.
+        self.graphics.guest_writes = true;
+        Ok(true)
+    }
+
+    fn fill_buffer(
+        &mut self,
+        buffer: vk::Buffer,
+        at: u64,
+        length: u64,
+        value: u32,
+    ) -> Result<(), String> {
         let commands = self.commands()?;
         let before = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)

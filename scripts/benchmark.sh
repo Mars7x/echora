@@ -160,6 +160,8 @@ if lookups is not None and reused is not None:
 pieces = notes.get("stat: replay thread pieces")
 if pieces is not None:
     print(f"Replay pieces {pieces:,}")
+print(f"Shared buffer clears {notes.get('stat: shared buffer clears', 0):,}, bytes {notes.get('stat: shared buffer bytes cleared', 0):,}")
+print(f"CPU reads waiting for shared clears {notes.get('stat: CPU reads waiting for shared clears', 0):,}")
 clears = notes.get("stat: replay deferred buffer clears", 0)
 print(f"Deferred buffer clears {clears:,}")
 waits = notes.get("stat: CPU writes waiting for queued reads", 0)

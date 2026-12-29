@@ -3589,7 +3589,14 @@ impl Nvn {
                     1,
                 );
             }
-            if let Err(message) = self.resolve_storage(core, None) {
+            // SyncWait below already waits through its own marker or
+            // submission. A later shared fill must not extend that fence.
+            let resolved = if name == "nvnSyncWait" {
+                self.resolve_deferred_storage(core, None)
+            } else {
+                self.resolve_storage(core, None)
+            };
+            if let Err(message) = resolved {
                 return Err(Trap::InvalidState {
                     message: format!("{name}: dispatch results: {message}"),
                 });
@@ -7076,6 +7083,12 @@ impl Nvn {
                     return Err(stop(format!("{size:#x}-byte clear")));
                 }
                 let to = self.gpu_to_guest(address, size).map_err(stop)?;
+                if self
+                    .try_shared_clear(address, to, size, value)
+                    .map_err(stop)?
+                {
+                    return self.gpu_clear_buffer(to..to + size, value).map_err(stop);
+                }
                 self.wait_for_queue_reads(
                     "stat: queued read waits before buffer clear",
                     to..to + size,

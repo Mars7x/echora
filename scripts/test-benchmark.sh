@@ -74,6 +74,9 @@ with open("synthetic report.json", "w") as f:
             "stat: replay deferred mapped uniform reads": 1817,
             "stat: replay thread us": 34_500_000,
             "stat: replay thread pieces": 279_328,
+            "stat: CPU reads waiting for shared clears": 12,
+            "stat: shared buffer clears": 800,
+            "stat: shared buffer bytes cleared": 3200,
             "stat: replay deferred buffer clears": 1_100,
             "stat: CPU writes waiting for queued reads": 1_024,
             "stat: CPU writes waiting for queued reads us": 1_752_148,
@@ -144,6 +147,8 @@ grep -Fxq 'Programs from binary 1,001 in 0.125 s' output
 grep -Fxq 'Programs from SPIR-V 0 in 0.000 s' output
 grep -Fxq 'Replay pieces 279,328' output
 grep -Fxq 'CPU writes waiting for queued GPU reads 1,024 in 1.752 s' output
+grep -Fxq 'CPU reads waiting for shared clears 12' output
+grep -Fxq 'Shared buffer clears 800, bytes 3,200' output
 grep -Fxq 'Deferred buffer clears 1,100' output
 grep -Fxq 'Queued read waits before uniform update 1,000' output
 grep -Fxq 'Queued read waits before counter report 24' output
