@@ -78,6 +78,9 @@ cut replay time from 1.305 to 0.925 ms in a CPU test with 8,192 vertex
 buffer binds among 65,536 commands. The saved routes use fewer vertex
 binds per command.
 
+Replay [reuses storage for texture pool lists](docs/research.md#reusing-texture-pool-list-storage)
+and releases the references after each draw, including interrupted draws.
+
 Echora also [remembers vertex layouts](docs/research.md#remembering-parsed-vertex-layouts)
 across draws. In a CPU test cycling through 48 layouts, preparing three
 attributes took 34 ns per draw, down from 352 ns. Gameplay timing is

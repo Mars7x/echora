@@ -42,6 +42,7 @@ pub(super) struct DrawBindings {
     textures: echora_gpu::FastMap<(usize, u32), (TextureSource, Sampler)>,
     read_spans: Vec<SharedRange>,
     stage_variants: Vec<Arc<Translated>>,
+    pool_lists: Vec<Arc<[echora_gpu::pool::PoolEntry]>>,
     /// Stage index, driver constant offset, GPU address and size.
     storage_entries: Vec<(usize, u32, u64, u64)>,
     storage: echora_gpu::FastMap<(usize, u32), Vec<u8>>,
@@ -64,6 +65,7 @@ impl DrawBindings {
         self.textures.clear();
         self.read_spans.clear();
         self.stage_variants.clear();
+        self.pool_lists.clear();
         self.storage_entries.clear();
         self.storage.clear();
         self.storage_in_place.clear();
@@ -13236,6 +13238,7 @@ impl Nvn {
             read_spans,
             textures,
             stage_variants,
+            pool_lists: lists,
             storage_entries,
             storage,
             storage_in_place,
@@ -13653,7 +13656,6 @@ impl Nvn {
         // Texture pool entries, for stages that read the pool.
         // One stage's list is shared as it is (unchanged lists are then
         // known without comparing); several are joined.
-        let mut lists = Vec::new();
         for (index, stage) in stages.iter().enumerate() {
             if stage.texture_pool_bindings != 0 {
                 let additional = self.shader_pool_handles(
@@ -16355,6 +16357,19 @@ fn draw_loop_trace_key(keys: (u64, u64), stage: usize) -> u64 {
 #[cfg(test)]
 mod binding_tests {
     use super::{DrawBindings, shader, vk};
+
+    #[test]
+    fn clearing_draw_bindings_releases_pool_lists_but_keeps_capacity() {
+        let mut bindings = DrawBindings::default();
+        let pool = std::sync::Arc::from(Vec::new());
+        bindings.pool_lists.push(std::sync::Arc::clone(&pool));
+        let capacity = bindings.pool_lists.capacity();
+        // An early return during stage setup leaves a partial list.
+        bindings.clear();
+        assert!(bindings.pool_lists.is_empty());
+        assert_eq!(std::sync::Arc::strong_count(&pool), 1);
+        assert_eq!(bindings.pool_lists.capacity(), capacity);
+    }
 
     #[test]
     fn next_draw_reuses_storage_without_inheriting_descriptors_or_writes() {

@@ -100,6 +100,10 @@ submission limit for both binaries. The larger batch reduces time
 spent waiting for software rendering during each timed loop. Leave
 the default submission limit in place for gameplay measurements.
 
+Run `cargo test -p echora-runtime --lib clearing_draw_bindings` to check
+that an interrupted draw releases its texture pool lists and keeps the
+outer vector's capacity.
+
 ### Timing indexed draws
 
 Use the same Vulkan driver for both builds. Run without validation

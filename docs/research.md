@@ -1719,6 +1719,29 @@ skipped GPU operations, stale submissions and sync timeouts. Both
 checkpoints retained their checksums. The new runner SHA-256 was
 `90b813da03db8a810815b9213f4b862c310b341993467c4859f62ed27e4f7739`.
 
+### Reusing texture pool list storage
+
+Replay collects a shared list of texture pool entries for each shader
+stage that reads the pool. A draw with one such stage passes its list
+straight through. Replay now keeps the outer vector's capacity between
+draws. Clearing the bindings releases any lists left by an early return.
+
+A local optimized CPU test collected empty shared slices of `PoolEntry`,
+checked allocation identity for one stage and checked reference counts
+after each pass. We alternated order on one CPU for 20 measured pairs
+after two warm-ups, with 500,000 iterations per pass.
+
+| Stages reading the pool | Fresh vector, median ns | Reused vector, median ns |
+| ---: | ---: | ---: |
+| 0 | 3.84 | 4.09 |
+| 1 | 16.01 | 5.64 |
+| 2 | 41.58 | 31.97 |
+
+This isolates list management. It excludes resolving handles, copying
+nonempty entries, moving the full binding state and rendering. The
+[vertex table experiment](#reusing-vertex-input-tables) remains reverted.
+Gameplay impact is unmeasured.
+
 ### Reusing vertex input tables
 
 In a diagnostic forest run starting at present 3,800, 942,157 of the
