@@ -49,7 +49,9 @@ took 49 ns, down from 150 ns.
 took 13–19% less CPU time on software Vulkan. In a separate test,
 [checking for a pending report](docs/research.md#looking-up-pending-visibility-reports)
 in a batch of 512 ordered writes fell from 231 ns to 10 ns.
-The gameplay figures above predate these CPU tests.
+When one of those writes [reused a destination](docs/research.md#repeated-visibility-report-destinations),
+recording the batch took 14 µs, down from 192 µs. The gameplay figures
+above predate these CPU tests.
 
 [Combining adjacent texture reads](docs/research.md#combining-adjacent-texture-reads)
 reduced the number of gather instructions in 28 captured shaders from

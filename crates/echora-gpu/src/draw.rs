@@ -2916,6 +2916,12 @@ pub(crate) mod tests {
             .tracked_sample_report(buffer, 16, 11)
             .unwrap()
             .unwrap();
+        // The following zero report supersedes this store, but both
+        // history entries must survive the same resolve.
+        let replaced = renderer
+            .tracked_sample_report(buffer, 32, 99)
+            .unwrap()
+            .unwrap();
         renderer.samples_reset().unwrap();
         let empty = renderer
             .tracked_sample_report(buffer, 32, 12)
@@ -2928,6 +2934,10 @@ pub(crate) mod tests {
         let token = renderer.read_resident(97, 0, 48).unwrap();
         renderer.flush().unwrap();
         let data = renderer.take_reads(&[token]);
+        assert_eq!(
+            renderer.completed_sample_count(replaced),
+            renderer.completed_sample_count(second)
+        );
         // The fence is complete, but the slot has yet to be reused.
         for (report, pair) in [first, second, empty]
             .into_iter()

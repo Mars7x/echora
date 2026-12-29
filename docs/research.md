@@ -4039,6 +4039,42 @@ also checks empty and overflowing ranges and reuse after submission.
 The distribution of batch sizes in gameplay and the effect on frame
 time remain unmeasured.
 
+### Repeated visibility report destinations
+
+One repeated address used to force a whole batch through separate
+count copies and timestamp updates. For aligned 16-byte reports, two
+destinations are identical or disjoint. Echora now scans backwards
+when order alone cannot prove uniqueness. Only the final report for
+each address stores its result there. The shader still computes every
+sum for callers holding earlier report IDs. Any intervening use that
+requires a resolve ends the batch. Partial overlaps still use ordered
+transfers.
+
+The previous range check selected between shader stores and copies.
+A truncated or retired destination could therefore reach the copy path.
+Recording now requires a live resident allocation with room for the
+whole pair before it changes query state. Already queued reports keep
+their allocation through fence completion. This check covers a renderer
+API error. We have no evidence the game passed such a destination or
+that this explains the Radeon read faults.
+
+We compared the [recording benchmark](development.md#testing-visibility-counter-order)
+with `e4409f8` on Lavapipe, pinned to one CPU over 12 alternating pairs.
+Each sample used the median of 31 batches of 512 resets and reports
+followed by one resolve. Every count and final timestamp matched on
+readback. Times exclude submission, execution and readback.
+
+| Distinct destinations | Previous µs | Revised µs |
+| ---: | ---: | ---: |
+| 512 | 12.06 | 11.67 |
+| 511 | 191.63 | 13.58 |
+| 128 | 149.57 | 13.21 |
+
+The benchmark uses zero counts. The draw test also checks that a
+nonzero count remains available by ID after a zero report replaces it.
+The frequency of repeated addresses per resolve in gameplay remains
+unknown.
+
 ### Binding resident visibility counters
 
 The room profile recorded 460,609 sample conditions. When a host-visible
@@ -4444,10 +4480,11 @@ and timestamp straight into a resident buffer. The renderer records the
 while it still owns the buffer. A retired allocation stays alive until
 the recording slot's fence signals.
 
-A dispatch gives no ordering guarantee between invocations. Every
-destination must be a separate 16-byte block with 16-byte alignment
-and a known address inside its allocation. If any report fails these
-checks, the entire batch uses ordered transfers. This preserves the order of
+A dispatch gives no ordering guarantee between invocations. The
+original implementation required separate aligned 16-byte blocks with
+known addresses inside their allocations. It used ordered transfers
+for all other batches. A [later change](#repeated-visibility-report-destinations)
+also handles identical destinations in the shader. This preserves the order of
 writes when one report starts inside another. The barrier
 also covers earlier GPU readers, including conditional rendering.
 

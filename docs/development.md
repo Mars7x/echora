@@ -404,6 +404,16 @@ ECHORA_GPU=1 cargo test --offline --locked \
   -p echora-gpu --lib pending_lookup_cost -- --ignored --nocapture
 ```
 
+Replace `pending_lookup_cost` with `report_resolve_cost` to measure
+[repeated destinations](research.md#repeated-visibility-report-destinations).
+Each row gives the number of distinct destinations and median nanoseconds
+to record 512 resets, reports and their combined resolve. The test reads
+back every destination after each batch, outside the timer.
+
+Run `cargo test -p echora-gpu --lib resident_reports_store` to check
+out-of-bounds and retired destinations, repeated stores, partial overlap
+and buffer replacement. This test can skip without buffer device addresses.
+
 Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib repeated_report_preserves`
 to verify [repeated writes](research.md#reusing-visible-buffers-for-counter-writes)
 in cached and uncached pools. The test writes 48 bytes from the CPU,

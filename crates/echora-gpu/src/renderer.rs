@@ -2039,17 +2039,25 @@ impl Renderer {
             .then(|| unsafe { self.gpu.device.get_buffer_device_address(&info) })
     }
 
-    /// A live, aligned, whole counter and timestamp with dedicated
-    /// backing. A handle held by a recorded report may retire before
-    /// submission. Its allocation lives through that submission's fence.
-    pub(crate) fn report_destination(&self, buffer: vk::Buffer, offset: u64) -> Option<u64> {
-        let &(address, size) = self.report_buffers.get(&buffer)?;
-        if address == 0 || offset.checked_add(16)? > size {
-            return None;
+    /// Validate both transfer and shader destinations before recording.
+    /// A retired allocation stays alive for already recorded reports only.
+    #[inline]
+    pub(crate) fn report_destination(
+        &self,
+        buffer: vk::Buffer,
+        offset: u64,
+    ) -> Result<Option<std::num::NonZeroU64>, String> {
+        let &(address, size) = self
+            .report_buffers
+            .get(&buffer)
+            .ok_or("sample report needs a live resident buffer")?;
+        if size.saturating_sub(offset) < 16 {
+            return Err("sample report outside resident buffer".into());
         }
-        let at = address.checked_add(offset)?;
-        at.checked_add(15)?;
-        at.is_multiple_of(16).then_some(at)
+        Ok(address
+            .checked_add(offset)
+            .filter(|at| address != 0 && at.is_multiple_of(16))
+            .and_then(std::num::NonZeroU64::new))
     }
 
     /// A shader can reach any byte of this mirror through the page table.

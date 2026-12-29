@@ -87,7 +87,7 @@ struct Pending {
     timestamp: u64,
     /// Direct output is optional. Transfers also handle arbitrary
     /// destinations, including unaligned and overlapping reports.
-    destination: Option<u64>,
+    destination: Option<std::num::NonZeroU64>,
 }
 
 pub(crate) struct Occlusion {
@@ -381,23 +381,23 @@ impl Occlusion {
             return 0;
         }
         let slot = self.slot(fence);
-        // A dispatch cannot order writes by invocation number. Every
-        // destination is a separate, aligned 16-byte block or we use
-        // the ordered transfers for the entire batch.
-        let direct = if self.ordered {
-            // All addresses are relative to the same live allocation.
-            self.pending
+        // Aligned pairs can only overlap by matching exactly. A partial
+        // overlap requires ordered transfers for the entire batch.
+        let direct = !self.pending.is_empty()
+            && self
+                .pending
                 .iter()
-                .all(|report| report.destination.is_some())
-        } else {
+                .all(|report| report.destination.is_some());
+        if direct && !self.ordered {
+            // Keep only the last store per address. Every plan still
+            // computes its own history sum in the original slot.
             self.destinations.clear();
-            !self.pending.is_empty()
-                && self.pending.iter().all(|report| {
-                    report
-                        .destination
-                        .is_some_and(|at| self.destinations.insert(at))
-                })
-        };
+            for report in self.pending.iter_mut().rev() {
+                if !self.destinations.insert(report.destination.unwrap().get()) {
+                    report.destination = None;
+                }
+            }
+        }
         let count = self.pending.len() as u32 + 1;
         let first = slot as u32 * PLANS + self.plan_next[slot];
         self.plan_next[slot] += count;
@@ -408,16 +408,17 @@ impl Occlusion {
             .0;
         let (last, reports) = entries.split_last_mut().unwrap();
         for (entry, report) in reports.iter_mut().zip(&self.pending) {
+            let destination = if direct {
+                report.destination.map_or(0, std::num::NonZeroU64::get)
+            } else {
+                0
+            };
             write_plan(
                 entry,
                 report.from,
                 report.to,
                 report.carry,
-                if direct {
-                    report.destination.unwrap()
-                } else {
-                    0
-                },
+                destination,
                 report.timestamp,
             );
         }
@@ -432,17 +433,14 @@ impl Occlusion {
             0,
         );
         let queries = self.ended - self.batch_from;
-        let push: Vec<u8> = [
+        let push = [
             self.plans_address + u64::from(first) * PLAN_BYTES as u64,
             self.results_address,
             self.sums_address + u64::from(first) * 8,
             self.accumulator_address,
+            u64::from(count), // u32 count followed by four padding bytes
         ]
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .chain(count.to_le_bytes())
-        .chain([0; 4])
-        .collect();
+        .map(u64::to_le_bytes);
         // A direct store must also follow prior readers and writers of
         // the destination, including a conditional render in this batch.
         let (before, to_compute, after, write_access) = if direct {
@@ -509,7 +507,7 @@ impl Occlusion {
                 self.layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
-                &push,
+                push.as_flattened(),
             );
             device.cmd_dispatch(commands, count.div_ceil(64), 1, 1);
             device.cmd_pipeline_barrier(
@@ -592,7 +590,13 @@ impl Occlusion {
                 &[],
             );
         }
-        let direct_reports = if direct { self.pending.len() } else { 0 };
+        let direct_reports = if !direct {
+            0
+        } else if self.ordered {
+            self.pending.len()
+        } else {
+            self.destinations.len()
+        };
         self.pending.clear();
         self.single_destination = None;
         self.ordered = false;
@@ -746,7 +750,7 @@ impl Renderer {
 
     /// ReportCounter(SAMPLES_PASSED, address): the count so far and
     /// `timestamp`, as NVNcounterData, into `buffer` at `offset` (the
-    /// guest memory's device copy; the count once the batch resolves).
+    /// live resident mirror of guest memory; the count once the batch resolves).
     /// Counting continues.
     pub fn samples_report(
         &mut self,
@@ -785,9 +789,9 @@ impl Renderer {
         if !offset.is_multiple_of(4) {
             return Err("a samples-passed report must be four-byte aligned".into());
         }
+        let destination = self.report_destination(buffer, offset)?;
         self.reserve_occlusion_space()?;
         self.finish_sample_segment()?;
-        let destination = self.report_destination(buffer, offset);
         let occlusion = self.occlusion.as_mut().expect("counter initialized");
         let id = if track {
             occlusion.history.issue()
@@ -1025,7 +1029,7 @@ fn sum_program() -> Vec<u32> {
     let out = main.value(&mut module, op::CONVERT_U_TO_PTR, global_u64, &[out_at]);
     let total = main.value(&mut module, op::LOAD, u64_type, &[sum]);
     main.emit(op::STORE, &[out, total, 2, 8]);
-    // A null address is a transfer plan or the accumulator entry.
+    // Null skips the guest store for transfers, superseded writes and the accumulator.
     let target_at = main.value(&mut module, op::I_ADD, u64_type, &[entry, sixteen64]);
     let target = load(&mut main, &mut module, target_at, global_u64, u64_type, 8);
     let direct = main.value(&mut module, op::I_NOT_EQUAL, bool_type, &[target, zero64]);
@@ -1057,6 +1061,38 @@ fn sum_program() -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "manual Vulkan visibility report resolve benchmark"]
+    fn report_resolve_cost() {
+        let gpu = crate::vulkan::Gpu::new().unwrap();
+        assert!(gpu.buffer_device_address);
+        let mut renderer = crate::renderer::Renderer::new(gpu).unwrap();
+        let (buffer, _) = renderer.resident_buffer(1, 8192).unwrap();
+        for slots in [512, 511, 128] {
+            let mut times = [0; 31];
+            for time in &mut times {
+                let start = std::time::Instant::now();
+                for i in 0..512 {
+                    renderer.samples_reset().unwrap();
+                    renderer.samples_report(buffer, i % slots * 16, i).unwrap();
+                }
+                let commands = renderer.commands().unwrap();
+                renderer.occlusion_resolve(commands);
+                *time = start.elapsed().as_nanos();
+                let token = renderer.read_resident(1, 0, slots * 16).unwrap();
+                renderer.flush().unwrap();
+                let data = renderer.take_reads(&[token]);
+                for (i, pair) in data[&token].chunks_exact(16).enumerate() {
+                    let last = 511 - (511 - i as u64) % slots;
+                    assert_eq!(pair[..8], [0; 8]);
+                    assert_eq!(pair[8..], last.to_le_bytes());
+                }
+            }
+            times.sort_unstable();
+            eprintln!("resolve-cost {slots} {}", times[15]);
+        }
+    }
+
     #[test]
     fn pending_lookup_matches_byte_ranges_across_batch_changes() {
         let Ok(gpu) = crate::vulkan::Gpu::new() else {
@@ -1182,10 +1218,15 @@ mod tests {
         let mut renderer = crate::renderer::Renderer::new(gpu).unwrap();
         let (one, _) = renderer.resident_buffer(1, 96).unwrap();
         let (two, _) = renderer.resident_buffer(2, 96).unwrap();
-        assert!(renderer.report_destination(one, 80).is_some());
-        assert!(renderer.report_destination(one, 84).is_none());
-        assert!(renderer.report_destination(one, u64::MAX).is_none());
-        assert!(renderer.report_destination(one, 4).is_none());
+        assert!(renderer.report_destination(one, 80).unwrap().is_some());
+        assert!(renderer.samples_report(one, 84, 0).is_err());
+        assert!(
+            renderer
+                .tracked_sample_report(one, u64::MAX - 3, 0)
+                .is_err()
+        );
+        assert!(renderer.occlusion.is_none());
+        assert!(renderer.report_destination(one, 4).unwrap().is_none());
         let count =
             |r: &crate::renderer::Renderer| r.counted("stat: reports stored by resolve shader");
         let stamp = |i: u64| 0x8bac_0020_8000_0abc_u64 + i;
@@ -1206,22 +1247,22 @@ mod tests {
         renderer.samples_report(one, 16, stamp(13)).unwrap();
         renderer.samples_report(one, 16, stamp(14)).unwrap();
         let c = renderer.read_resident(1, 0, 96).unwrap();
-        assert_eq!(count(&renderer), 12);
-        // A partial overwrite also takes the transfer path.
+        assert_eq!(count(&renderer), 13);
+        // A partial overwrite still takes the transfer path.
         renderer.samples_report(one, 32, stamp(15)).unwrap();
         renderer.samples_report(one, 36, stamp(16)).unwrap();
         let e = renderer.read_resident(1, 0, 96).unwrap();
-        assert_eq!(count(&renderer), 12);
+        assert_eq!(count(&renderer), 13);
         // Retired addresses are unavailable for new reports. The pending
         // write retains its allocation even when the same key is rebound.
         renderer.samples_report(one, 64, stamp(17)).unwrap();
         renderer.retire_resident_buffer(1);
-        assert!(renderer.report_destination(one, 64).is_none());
+        assert!(renderer.samples_report(one, 64, 0).is_err());
         let (other, _) = renderer.resident_buffer(1, 96).unwrap();
         assert_ne!(one, other);
         renderer.samples_report(other, 64, stamp(18)).unwrap();
         let f = renderer.read_resident(1, 64, 16).unwrap();
-        assert_eq!(count(&renderer), 14);
+        assert_eq!(count(&renderer), 15);
         renderer.flush().unwrap();
         let results = renderer.take_reads(&[a, b, c, e, f]);
         let pair = |i| [0_u64.to_le_bytes(), stamp(i).to_le_bytes()].concat();
