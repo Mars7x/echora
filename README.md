@@ -89,6 +89,11 @@ stability and gameplay speed with this change remain unverified.
 compare Radeon fault addresses with live and recently retired buffer
 ranges when the renderer can save a failure report.
 
+[Texture pool rotation](docs/research.md#tracking-changed-texture-slots)
+now checks only slots that may have changed since a spare set was used.
+With one change among 1,024 slots, a software Vulkan benchmark went
+from 15.99 to 1.37 µs per bind and rotation.
+
 The previous [completed Radeon runs](docs/research.md#shared-uniform-descriptor-bounds)
 averaged **21.93 FPS in the forest** and **23.59 FPS in the post-cutscene
 room**. Echora now checks the full range a shared uniform exposes to

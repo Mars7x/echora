@@ -116,6 +116,7 @@ with open("synthetic report.json", "w") as f:
         }}
     if case == "rotated":
         nvn["gpu_notes"]["stat: texture pool rotations"] = 12
+        nvn["gpu_notes"]["stat: texture pool descriptors synchronized"] = 1_045
     if case == "idle":
         nvn["gpu_notes"].update({"stat: submissions": 0,
                                  "stat: submit thread ns in vkQueueSubmit": 0,
@@ -193,6 +194,7 @@ grep -q '^3800–4600 ' output
 grep -q '^3800–3900 ' output
 grep -q '^3900–4600 ' output
 "$benchmark" --room rotated "start save" > output
+grep -Fxq 'Texture pool rotations 12, descriptors synchronized 1,045' output
 grep -Fxq 'Texture pool rewrite waits 0.000 s (0 active, 0 older spare)' output
 "$benchmark" --room idle "start save" > output
 if grep -Eq 'ms/frame|instructions/µs|µs/draw|µs/check|µs/submit|per submission|^3800–3900 ' output; then exit 1; fi

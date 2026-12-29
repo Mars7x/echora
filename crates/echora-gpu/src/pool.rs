@@ -15,7 +15,7 @@ use ash::vk::Handle;
 use echora_shader_abi::texture_pool as binding;
 
 use crate::draw::{ImageShape, Sampler, TextureRevision, TextureSource};
-use crate::fast_map::FastMap;
+use crate::fast_map::{FastMap, FastSet};
 use crate::renderer::{HostBuffer, Renderer, sampled_texture_type};
 use crate::shader::SampleType;
 use crate::vulkan::{SAMPLER_POOL_CAPACITY, TEXTURE_POOL_CAPACITY};
@@ -79,6 +79,9 @@ pub(crate) struct TexturePool {
     default_samplers: [vk::Sampler; 2],
     /// Only deviations from the initial null views and default samplers.
     written: FastMap<(u32, u32), u64>,
+    /// Slots that may differ from the active set. Store keys only, so a
+    /// spare never replays a retired view. FLAGS refers to numeric words.
+    dirty: FastSet<(u32, u32)>,
     /// Sampled-image bindings currently populated at each texture index.
     view_masks: FastMap<u32, u32>,
     /// The slots containing each image view, for retirement by handle.
@@ -89,6 +92,15 @@ pub(crate) struct TexturePool {
 }
 
 impl TexturePool {
+    fn write_numeric(&mut self, index: u32, numeric: u32) {
+        self.flags.write(index as usize * 4, &numeric.to_le_bytes());
+        if numeric != 0 {
+            self.numeric.insert(index, numeric);
+        } else {
+            self.numeric.remove(&index);
+        }
+    }
+
     /// Write the changed sampled views or samplers. A zero view clears
     /// a descriptor whose image was discarded.
     fn write_entries(&mut self, device: &ash::Device, changes: &[(u32, u32, u64)]) {
@@ -311,6 +323,7 @@ impl Renderer {
             numeric: FastMap::default(),
             default_samplers,
             written: FastMap::default(),
+            dirty: FastSet::default(),
             view_masks: FastMap::default(),
             view_slots: FastMap::default(),
             last_use: 0,
@@ -333,40 +346,44 @@ impl Renderer {
             if self.spare_texture_pools.len() >= self.texture_pool_spare_limit {
                 return false;
             }
-            let Ok(pool) = self.create_texture_pool() else {
+            let Ok(mut pool) = self.create_texture_pool() else {
                 self.texture_pool_spare_limit = self.spare_texture_pools.len();
                 return false;
             };
+            // New sets contain defaults. Existing spares have tracked all
+            // changes since they last matched the active set.
+            let active = self.texture_pool.as_ref().unwrap();
+            pool.dirty.extend(active.written.keys().copied());
+            pool.dirty
+                .extend(active.numeric.keys().map(|&index| (binding::FLAGS, index)));
             self.spare_texture_pools.push(pool);
             self.stat("stat: texture pool spares allocated", 1);
             self.spare_texture_pools.last_mut().unwrap()
         };
         let active = self.texture_pool.as_mut().unwrap();
         let mut changes = Vec::new();
-        for (&(array, index), &handle) in &active.written {
-            if spare.written.get(&(array, index)) != Some(&handle) {
-                changes.push((array, index, handle));
+        let mut dirty = std::mem::take(&mut spare.dirty);
+        for (array, index) in dirty.drain() {
+            if array == binding::FLAGS {
+                let numeric = active.numeric.get(&index).copied().unwrap_or_default();
+                if spare.numeric.get(&index).copied().unwrap_or_default() != numeric {
+                    spare.write_numeric(index, numeric);
+                }
+            } else {
+                let handle = active.written.get(&(array, index));
+                if handle != spare.written.get(&(array, index)) {
+                    changes.push((array, index, handle.copied().unwrap_or_default()));
+                }
             }
         }
-        for &(array, index) in spare.written.keys() {
-            if !active.written.contains_key(&(array, index)) {
-                changes.push((array, index, 0));
-            }
+        // Draining a sparse hash set still scans its capacity. Release
+        // oversized storage after a large initial copy or a long idle gap.
+        if dirty.capacity() <= 512 {
+            spare.dirty = dirty;
         }
         spare.write_entries(&self.gpu.device, &changes);
-        for (&index, &numeric) in &active.numeric {
-            if spare.numeric.get(&index) != Some(&numeric) {
-                spare
-                    .flags
-                    .write(index as usize * 4, &numeric.to_le_bytes());
-            }
-        }
-        for &index in spare.numeric.keys() {
-            if !active.numeric.contains_key(&index) {
-                spare.flags.write(index as usize * 4, &0u32.to_le_bytes());
-            }
-        }
-        spare.numeric.clone_from(&active.numeric);
+        // Both sets now match. The old active set will start tracking
+        // subsequent changes when it becomes a spare.
         std::mem::swap(active, spare);
         self.stat("stat: texture pool rotations", 1);
         self.stat(
@@ -640,15 +657,20 @@ impl Renderer {
         }
         // Targets read through the pool were maybe rendered just before.
         self.order_after_rendering(&targets)?;
+        if !changed.is_empty() || !flips.is_empty() {
+            for spare in &mut self.spare_texture_pools {
+                spare
+                    .dirty
+                    .extend(changed.iter().map(|&(array, index, _)| (array, index)));
+                spare
+                    .dirty
+                    .extend(flips.iter().map(|&(index, _)| (binding::FLAGS, index)));
+            }
+        }
         let pool = self.texture_pool.as_mut().unwrap();
         let set = pool.set;
         for (index, numeric) in flips {
-            pool.flags.write(index as usize * 4, &numeric.to_le_bytes());
-            if numeric != 0 {
-                pool.numeric.insert(index, numeric);
-            } else {
-                pool.numeric.remove(&index);
-            }
+            pool.write_numeric(index, numeric);
         }
         pool.write_entries(&self.gpu.device, &changed);
         if !complete {
@@ -701,6 +723,8 @@ impl Renderer {
     pub(crate) fn forget_pool_views(&mut self, views: &[vk::ImageView]) {
         self.pool_cache = None;
         self.pool_entry_memo.clear();
+        // Apply the same removal to every set. Equal slots stay equal,
+        // and differing slots are already marked dirty.
         for pool in self
             .texture_pool
             .iter_mut()
@@ -1262,6 +1286,118 @@ mod tests {
                 .written
                 .contains_key(&slot)
         );
+    }
+
+    #[test]
+    fn rotating_spares_match_current_views_samplers_and_numeric_flags() {
+        let Ok(gpu) = crate::vulkan::Gpu::new() else {
+            return;
+        };
+        if gpu.texture_pool_layout.is_none() || gpu.texture_pool_spares == 0 {
+            return;
+        }
+        let mut renderer = Renderer::new(gpu).unwrap();
+        renderer
+            .target(7, 4, 4, vk::Format::R8G8B8A8_UNORM)
+            .unwrap();
+        renderer.target(8, 4, 4, vk::Format::R32_UINT).unwrap();
+        let bind = |renderer: &mut Renderer, texture, source, min_filter| {
+            renderer
+                .bind_pool(
+                    &vec![PoolEntry {
+                        texture,
+                        sampler: texture,
+                        source,
+                        sampler_state: Sampler {
+                            min_filter,
+                            ..Default::default()
+                        },
+                    }]
+                    .into(),
+                )
+                .unwrap();
+        };
+        let rotate = |renderer: &mut Renderer| {
+            let pool = renderer.texture_pool.as_ref().unwrap();
+            let expected = pool.written.clone();
+            let numeric = pool.numeric.clone();
+            let flags = pool.flags.read_bytes(16);
+            let masks = pool.view_masks.clone();
+            assert!(renderer.rotate_texture_pool());
+            let current = renderer.texture_pool.as_ref().unwrap();
+            assert_eq!(current.written, expected);
+            assert_eq!(current.numeric, numeric);
+            assert_eq!(current.flags.read_bytes(16), flags);
+            assert_eq!(current.view_masks, masks);
+            assert!(current.dirty.is_empty());
+        };
+        let (linear, nearest) = (vk::Filter::LINEAR, vk::Filter::NEAREST);
+        bind(&mut renderer, 1, TextureSource::Target(8), nearest);
+        bind(&mut renderer, 2, TextureSource::Target(7), linear);
+        renderer.flush().unwrap();
+        rotate(&mut renderer);
+        // Leave one copy behind while the other two exchange roles.
+        if renderer.texture_pool_spare_limit == 2 {
+            renderer.commands().unwrap();
+            renderer.record_texture_pool_use();
+            rotate(&mut renderer);
+            renderer.record_texture_pool_use();
+        }
+        bind(&mut renderer, 1, TextureSource::Target(7), linear);
+        bind(&mut renderer, 2, TextureSource::Null, linear);
+        bind(&mut renderer, 3, TextureSource::Target(8), linear);
+        renderer.flush().unwrap();
+        rotate(&mut renderer);
+        bind(&mut renderer, 3, TextureSource::Target(7), nearest);
+        bind(&mut renderer, 3, TextureSource::Null, linear);
+        renderer.flush().unwrap();
+        let view = renderer.existing_target(7).unwrap().sampled_view;
+        renderer.forget_pool_views(&[view]);
+        // Force each idle spare to be chosen once.
+        for i in 0..renderer.spare_texture_pools.len() {
+            for pool in &mut renderer.spare_texture_pools {
+                pool.last_use = 0;
+            }
+            renderer.spare_texture_pools[i].last_use = renderer.completed_serial();
+            rotate(&mut renderer);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual texture pool rotation benchmark"]
+    fn texture_pool_rotation_cost() {
+        let gpu = crate::vulkan::Gpu::new().unwrap();
+        assert!(gpu.texture_pool_layout.is_some() && gpu.texture_pool_spares > 0);
+        let mut renderer = Renderer::new(gpu).unwrap();
+        for key in [7, 8] {
+            renderer
+                .target(key, 4, 4, vk::Format::R8G8B8A8_UNORM)
+                .unwrap();
+        }
+        let entry = |texture, key| PoolEntry {
+            texture,
+            sampler: 1,
+            source: TextureSource::Target(key),
+            sampler_state: Sampler::default(),
+        };
+        for slots in [32, 256, 1024] {
+            let entries = (1..=slots).map(|index| entry(index, 7)).collect::<Vec<_>>();
+            renderer.bind_pool(&entries.into()).unwrap();
+            renderer.flush().unwrap();
+            assert!(renderer.rotate_texture_pool());
+            let lists = [vec![entry(1, 8)].into(), vec![entry(1, 7)].into()];
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                for i in 0..4096 {
+                    renderer.bind_pool(&lists[i % 2]).unwrap();
+                    assert!(renderer.rotate_texture_pool());
+                }
+                eprintln!(
+                    "{slots} slots: {} ns/bind and rotation",
+                    start.elapsed().as_nanos() / 4096
+                );
+            }
+        }
     }
 
     #[test]

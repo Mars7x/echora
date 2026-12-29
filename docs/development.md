@@ -466,6 +466,9 @@ when the next batch is handed off, so the average can include work
 across the timing boundary. Compare runs with similar range counts.
 See [Vulkan submission on the spare core](research.md#vulkan-submission-on-the-spare-core).
 
+The rotation line reports switches to an idle set and the number of
+descriptor writes needed to bring those sets up to date. It excludes
+numeric flag words and the new bindings applied after each switch.
 The texture pool rewrite line measures time waiting for a descriptor
 set before replacing an entry. The active count includes waits for the
 currently bound set, which can submit the batch still being recorded.
@@ -481,6 +484,18 @@ the current default leaves the set untouched. Run
 `cargo test -p echora-gpu --lib pool::tests` on a Vulkan device with
 texture pool support to check the shader results and set reuse.
 The GPU tests can skip devices that lack the required features.
+
+To measure the CPU cost of changing one slot and rotating to an idle
+set, run the manual benchmark on a Vulkan device with a spare set.
+Use the same driver and optimization level for both builds.
+
+```sh
+cargo test --offline --locked --config 'profile.test.package.echora-gpu.opt-level=3' \
+  -p echora-gpu --lib texture_pool_rotation_cost -- --ignored --nocapture
+```
+
+It prints five passes at each pool size. The [rotation measurements](research.md#tracking-changed-texture-slots)
+exclude submissions and fence waits.
 
 The program creation lines report successful Vulkan program creations
 and elapsed seconds by source. Each linked group counts once. A binary

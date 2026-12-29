@@ -3414,6 +3414,35 @@ The cost of additional rotations and waits on the two saved routes
 remains unmeasured. The shader test reproduces a rendering error and
 does not establish the cause of the Radeon device loss.
 
+### Tracking changed texture slots
+
+Rotating a bindless set used to scan every populated descriptor in
+both sets, even for a single update. Each spare now remembers which
+slots changed while it was idle or in flight. When the set becomes
+available, the renderer reads the current values for those slots.
+Remembering only indices prevents a delayed update from restoring a
+retired image view. A new spare starts with all nondefault slots.
+Removing views from every set leaves equal slots equal.
+
+The [manual benchmark](development.md#repeatable-gameplay-benchmarks)
+alternates two render targets at slot 1 and rotates to an idle spare
+after each bind. The other slots reference the first target. Values
+are median nanoseconds per bind and rotation over five passes of
+4,096 iterations each on Lavapipe, with the GPU crate at opt-level 3.
+The control used the same benchmark on `8da7899`.
+
+| Texture slots | Full scan | Changed slots |
+| ---: | ---: | ---: |
+| 32 | 1,204 | 764 |
+| 256 | 4,530 | 927 |
+| 1,024 | 15,990 | 1,371 |
+
+This isolates a single update pattern. The result depends on the
+number of changed slots and aliases. Gameplay also includes submission,
+fence waits and shader execution. A separate regression compares
+descriptor handles, view masks, numeric classes and mapped flag bytes
+across rotations, including null bindings and view retirement.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
