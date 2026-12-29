@@ -2080,6 +2080,31 @@ despite using the local bytes. In the other direction, reserving too
 little could force a flush between uploads. Both steps now select the
 same source. We have no evidence linking this case to the Radeon fault.
 
+### Building the vertex fetch table
+
+For shaders that fetch their own vertex data, Echora now reuses the
+table allocation across draws. It walks the bits set in the shader's
+input mask and looks up current buffer addresses and sizes each time.
+Unused slots start empty, so a new shader cannot inherit an old
+binding. Diagnostic captures read the same table as the renderer.
+
+The [CPU benchmark](development.md#timing-vertex-fetch-table-setup)
+compared the previous allocation and scan with the new setup in 12
+pairs, alternating which build ran first. Times are medians in
+nanoseconds per draw. Percentages use the median reduction within
+each pair. All four cases improved in every pair.
+
+| Layout slots | Inputs read | Before | After | Time saved |
+| ---: | :--- | ---: | ---: | ---: |
+| 7 | 0, 3, 6 | 37.4 | 29.0 | 22.5% |
+| 8 | All | 77.3 | 70.2 | 9.3% |
+| 32 | 0, 31 | 51.0 | 25.6 | 49.8% |
+| 32 | All | 286.5 | 273.4 | 4.5% |
+
+These synthetic layouts isolate setup. They exclude uploads, GPU
+execution and presentation. The distribution of masks in gameplay
+has not been measured.
+
 ### Reading vertex data once
 
 The vertex shader used to fetch each component separately. Components

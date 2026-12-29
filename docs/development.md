@@ -206,6 +206,22 @@ snapshots and verifies the combined 128-slot limit. The test
 cached shader encoding for all 1,024 codes. It also checks that the
 decoder rejects two out-of-range codes.
 
+### Timing vertex fetch table setup
+
+Run this CPU test to measure how long it takes to build the table from
+a parsed layout and a live buffer binding.
+
+```sh
+cargo test --offline --locked --config 'profile.test.package.echora-runtime.opt-level=3' \
+  -p echora-runtime --lib vertex_fetch_setup_cost -- --ignored --nocapture
+```
+
+Each row reports the hexadecimal input mask and elapsed nanoseconds for
+32,768 draws. The test skips the first batch for each mask and prints
+eight more. Divide the median by 32,768 for nanoseconds per draw.
+The regular test `vertex_fetch_reuses_only_storage_across_draws` covers
+binding changes, missing inputs and recovery after a failed lookup.
+
 ### Timing vertex table uploads
 
 Run the [vertex table comparison](research.md#reusing-vertex-uploads)

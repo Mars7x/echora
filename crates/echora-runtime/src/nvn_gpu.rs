@@ -36,6 +36,7 @@ use super::{
 /// Reuse the allocation of the binding tables filled for each draw.
 #[derive(Debug, Default)]
 pub(super) struct DrawBindings {
+    vertex_fetch: Vec<echora_shader_abi::VertexAttribute>,
     uniforms: echora_gpu::FastMap<(usize, u32), Vec<u8>>,
     spare_uniforms: Vec<Vec<u8>>,
     guest_uniforms: echora_gpu::FastMap<(usize, u32), (u64, usize)>,
@@ -56,6 +57,7 @@ impl DrawBindings {
     /// Keep allocation capacity across draws. Clear all bindings even when
     /// a draw returns early, before the next program can reuse these slots.
     fn clear(&mut self) {
+        self.vertex_fetch.clear();
         self.spare_uniforms
             .extend(self.uniforms.drain().map(|(_, mut bytes)| {
                 bytes.clear();
@@ -10211,6 +10213,30 @@ impl Nvn {
         }
     }
 
+    /// Preserve shader location numbers, including holes and missing bindings.
+    /// Only the allocation survives a draw. Buffer addresses and sizes are live.
+    fn prepare_vertex_fetch(
+        &self,
+        layout: &ParsedVertexState,
+        mut loaded: u32,
+        entries: &mut Vec<echora_shader_abi::VertexAttribute>,
+    ) -> Result<(), String> {
+        entries.clear();
+        entries.resize(
+            (u32::BITS - loaded.leading_zeros()) as usize,
+            Default::default(),
+        );
+        while loaded != 0 {
+            let location = loaded.trailing_zeros() as usize;
+            let Some(attribute) = layout.attributes.get(location) else {
+                break;
+            };
+            entries[location] = self.fetch_entry(attribute, &layout.streams)?;
+            loaded &= loaded - 1;
+        }
+        Ok(())
+    }
+
     /// A vertex fetch table entry (`echora_shader_abi::VertexAttribute`)
     /// for an attribute state reading NVN `format`: its stream's bound
     /// buffer, stride and divisor. A stream with no buffer reads as
@@ -13372,6 +13398,7 @@ impl Nvn {
             color_formats[index] = self.color_view_format(index);
         }
         let DrawBindings {
+            vertex_fetch,
             uniforms,
             spare_uniforms,
             guest_uniforms,
@@ -13888,39 +13915,34 @@ impl Nvn {
         // no vertex data is copied.
         let pulling =
             !mesh_draw && stages[0].push_fields & echora_shader_abi::PUSH_VERTEX_FETCH != 0;
-        let mut vertex_fetch = Vec::new();
-        if pulling {
-            let locations = 32 - stages[0].loaded_generics.leading_zeros() as usize;
-            vertex_fetch = vec![echora_shader_abi::VertexAttribute::default(); locations];
-        }
         // Attributes the shader loads but the state leaves without a format
         // (0): read as (0, 0, 0, 1), the usual value of an attribute with no
         // vertex data (inferred; NVN's documentation is not public).
         let mut unformatted = Vec::new();
-        for (location, attribute) in parsed.attributes.iter().enumerate() {
-            if stages[0].loaded_generics >> location & 1 == 0 {
-                continue;
+        if pulling {
+            self.prepare_vertex_fetch(&parsed, stages[0].loaded_generics, vertex_fetch)?;
+        } else {
+            for (location, attribute) in parsed.attributes.iter().enumerate() {
+                if stages[0].loaded_generics >> location & 1 == 0 {
+                    continue;
+                }
+                let format = attribute.format;
+                if format == 0 {
+                    unformatted.push(location as u32);
+                    continue;
+                }
+                let vk_format =
+                    vk_format(format).ok_or_else(|| format!("vertex attribute format {format}"))?;
+                attributes.push(VertexAttribute {
+                    location: location as u32,
+                    stream: attribute.stream as u32,
+                    offset: attribute.offset as u32,
+                    format: vk_format,
+                });
             }
-            let format = attribute.format;
-            if pulling {
-                vertex_fetch[location] = self.fetch_entry(attribute, &parsed.streams)?;
-                continue;
-            }
-            if format == 0 {
-                unformatted.push(location as u32);
-                continue;
-            }
-            let vk_format =
-                vk_format(format).ok_or_else(|| format!("vertex attribute format {format}"))?;
-            attributes.push(VertexAttribute {
-                location: location as u32,
-                stream: attribute.stream as u32,
-                offset: attribute.offset as u32,
-                format: vk_format,
-            });
         }
         let (built, traced_variant) =
-            self.ensure_graphics_program(&program, variants, &vertex_fetch)?;
+            self.ensure_graphics_program(&program, variants, vertex_fetch)?;
         // The draw itself (a mesh pipeline's output is triangles).
         let mode = if mesh_draw { 4 } else { command.x[1] };
         // Quads (mode 7, GL order): drawn as two triangles each.
@@ -14939,11 +14961,6 @@ impl Nvn {
             }
             (stages.to_vec(), all, textures.clone(), page_table)
         });
-        let vertex_fetch_dump = if stage_dump.is_some() {
-            vertex_fetch.clone()
-        } else {
-            Vec::new()
-        };
         let program_keys = if draw_var(switches, "ECHORA_VERTEX_TRACE_BASE")
             .ok()
             .and_then(|value| value.parse::<i32>().ok())
@@ -14987,7 +15004,7 @@ impl Nvn {
             uniforms_in_place,
             fixed,
             page_table,
-            vertex_fetch,
+            vertex_fetch: std::mem::take(vertex_fetch),
             pool,
         };
         let mut colors_written = [0; MAX_COLOR_TARGETS];
@@ -15132,6 +15149,7 @@ impl Nvn {
                 eprintln!("draw dump {:016x}: {error}", keys.1);
             }
         }
+        *vertex_fetch = draw.vertex_fetch;
         if let Some(serial) = table_write_serial {
             if bounded_writes.is_some() {
                 backend.stat("stat: draws with bounded page table writes", 1);
@@ -15233,7 +15251,7 @@ impl Nvn {
                 uniforms,
                 textures,
                 *page_table,
-                (&vertex_fetch_dump, base_vertex, first_instance),
+                (vertex_fetch, base_vertex, first_instance),
             );
         }
         if let Some((stages, uniforms, textures, page_table)) = stage_dump.filter(|_| mesh_draw) {
@@ -16575,6 +16593,7 @@ mod binding_tests {
                 sample_type: shader::SampleType::Unsigned,
             });
         }
+        bindings.vertex_fetch.push(Default::default());
         let capacity = bindings.uniforms_in_place.capacity();
         bindings.clear();
         assert_eq!(bindings.spare_uniforms.len(), 1);
@@ -16582,6 +16601,8 @@ mod binding_tests {
         assert!(bindings.uniforms.is_empty() && bindings.guest_uniforms.is_empty());
         assert!(bindings.storage.is_empty() && bindings.storage_entries.is_empty());
         assert!(bindings.uniforms_in_place.is_empty() && bindings.storage_in_place.is_empty());
+        assert!(bindings.vertex_fetch.is_empty());
+        assert!(bindings.vertex_fetch.capacity() > 0);
         assert!(bindings.storage_written.is_empty());
         assert!(bindings.sampled_textures.iter().all(Vec::is_empty));
         assert!(capacity > 0);
@@ -20289,6 +20310,88 @@ mod pool_tests {
             .vertex_state_memo
             .lookup(&Default::default(), &Default::default());
         assert!(empty.streams.is_empty() && empty.attributes.is_empty());
+    }
+
+    fn fetch_fixture() -> (Nvn, super::ParsedVertexState) {
+        let mut nvn = Nvn::default();
+        nvn.render.bound_vertices.insert(
+            (0, 0),
+            crate::nvn::BindingArgs {
+                x: [1, 0, 0x1000, 0x10000, 0, 0],
+            },
+        );
+        let layout = super::ParsedVertexState {
+            attributes: (0..32)
+                .map(|i| super::ParsedAttribute::new(34, 0, i * 4))
+                .collect(),
+            streams: vec![super::ParsedStream {
+                stride: 128,
+                divisor: 0,
+            }],
+            ..Default::default()
+        };
+        (nvn, layout)
+    }
+
+    #[test]
+    fn vertex_fetch_reuses_only_storage_across_draws() {
+        let (mut nvn, mut layout) = fetch_fixture();
+        let mut entries = Vec::new();
+        nvn.prepare_vertex_fetch(&layout, u32::MAX, &mut entries)
+            .unwrap();
+        let storage = entries.as_ptr();
+        assert_eq!(entries.len(), 32);
+        assert_eq!(entries[31].address, 0x107c);
+
+        layout.attributes[1].encoded = None;
+        assert!(nvn.prepare_vertex_fetch(&layout, 3, &mut entries).is_err());
+        nvn.render.bound_vertices.insert(
+            (0, 0),
+            crate::nvn::BindingArgs {
+                x: [1, 0, 0x2000, 128, 0, 0],
+            },
+        );
+        nvn.prepare_vertex_fetch(&layout, 1 << 31, &mut entries)
+            .unwrap();
+        assert!(
+            entries[..31]
+                .iter()
+                .all(|entry| *entry == Default::default())
+        );
+        assert_eq!(entries[31].address, 0x207c);
+        assert_eq!(entries[31].size, 4);
+        layout.attributes.truncate(1);
+        nvn.prepare_vertex_fetch(&layout, 5, &mut entries).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].address, 0x2000);
+        assert_eq!(entries[2], Default::default());
+        nvn.prepare_vertex_fetch(&layout, 0, &mut entries).unwrap();
+        assert!(entries.is_empty());
+        assert_eq!(storage, entries.as_ptr());
+    }
+
+    #[test]
+    #[ignore = "manual vertex fetch setup benchmark"]
+    fn vertex_fetch_setup_cost() {
+        use std::hint::black_box;
+        let (nvn, mut layout) = fetch_fixture();
+        let mut entries = Vec::new();
+        for (count, mask) in [(32, u32::MAX), (32, 0x80000001), (8, 0xff), (7, 0x49)] {
+            layout.attributes.truncate(count);
+            for batch in 0..9 {
+                let start = std::time::Instant::now();
+                for _ in 0..32768 {
+                    nvn.prepare_vertex_fetch(black_box(&layout), black_box(mask), &mut entries)
+                        .unwrap();
+                    black_box(&entries);
+                    entries.clear();
+                }
+                let elapsed = start.elapsed();
+                if batch > 0 {
+                    eprintln!("fetch {mask:x} {}", elapsed.as_nanos());
+                }
+            }
+        }
     }
 
     #[test]

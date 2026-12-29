@@ -109,6 +109,11 @@ layouts, caching the format initially slowed setup by 5.4%. A follow-up
 and brought setup down from 342 to 275 ns in that test. Gameplay timing
 is still pending.
 
+[Reusing the vertex fetch table](docs/research.md#building-the-vertex-fetch-table)
+cut CPU setup from 37.4 to 29.0 ns per draw for three inputs in a
+seven-slot layout. The renderer still checks the current buffer address
+and size on each draw.
+
 [Reusing unchanged index bindings and shader constants](docs/research.md#repeated-indexed-draws)
 cut the CPU time to record a repeated draw from 5.30 to 5.09 µs in a
 software Vulkan test.
