@@ -3251,7 +3251,17 @@ Fourteen forest uniform updates waited a total of 47 ms for earlier
 GPU reads. Forest frames 3,800–3,899 averaged 15.795 FPS and the
 next 700 averaged 24.321 FPS. Guest execution took 25.948 ms/frame
 in the forest and 24.821 in the room. It overlaps replay. Both exceed
-the 16.67 ms target on each route. These are single runs.
+the 16.67 ms target on each route.
+
+We repeated the release runs in reverse order on `e0cd00c`. The room
+reached 23.571 FPS (p95 46.496 ms) with 21,302 submissions and 19.598 ms
+of replay per frame. The forest reached 22.037 FPS (p95 69.349 ms) with
+14,832 submissions and 29.193 ms of replay per frame. Its last 700
+frames averaged 23.530 FPS. Neither repeat paused at a clear or waited
+for GPU readers or shared fills. The room improved in both runs compared
+with the lock-release control. The forest repeat matched that control,
+so the forest gain is uncertain. Neither repeat reported skipped GPU
+operations, stale submissions or sync timeouts.
 
 Diagnostic repeats checked all 986 forest and 1,608 room page tables.
 None of the 2,400 consecutive thumbnails triggered the blackout or

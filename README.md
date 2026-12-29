@@ -76,9 +76,10 @@ memory range counts. The two forest runs with this placement averaged
 22.37 FPS. The room reached 23.59 FPS. Overall frame rates changed little.
 
 The latest [Radeon runs](docs/research.md#waiting-for-the-requested-fence-after-a-shared-clear)
-averaged **22.78 FPS in the forest** and **23.46 FPS in the post-cutscene
-room**, up from 22.05 and 22.79 FPS with the same saved routes. The
-forest averaged 24.32 FPS after the first 100 frames. Echora now clears
+measured **22.04–22.78 FPS in the forest** and **23.46–23.57 FPS in the
+post-cutscene room** across two runs per route. Both room runs improved
+on 22.79 FPS. The forest repeat matched the earlier 22.05 FPS. After
+the first 100 frames the forest ran at 23.53–24.32 FPS. Echora now clears
 eligible shared buffers on the GPU. Waiting for a fence lets later
 clears continue in the background. The intermittent Radeon crash
 remains under investigation.
