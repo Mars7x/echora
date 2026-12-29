@@ -2025,6 +2025,41 @@ one push per range across the first three draws. It checks a fresh
 submission, changes each part of the index binding independently,
 changes the page table and switches programs.
 
+### Recording draws with uploaded textures
+
+One instrumented forest run spent [4.35 ms per frame on texture
+binding](#buffer-lifetime-during-draw-preparation). This includes
+runtime work outside the renderer. A separate forest report counted
+4,715,638 binding cache hits and 529,093 misses. The
+[recording benchmark](development.md#timing-texture-descriptors) uses
+five uploaded textures to approximate the number of bindings on a draw.
+The shader does not sample them, so it measures descriptor preparation
+and draw recording without adding texture fetches.
+
+The renderer now takes the program's texture cache lock on the first
+upload and releases it after resolving the descriptors. It also keeps
+the descriptor set lock through replacement. Draws without sampled
+render targets skip the second scan for pending writes and the lookups
+for resolution scaling. Bindless lists still order their own targets.
+A Lavapipe test changes one sampler and replaces a different upload
+with a scaled target, then restores both. It checks the sampler cache,
+the scale bit and the output color.
+
+An initial version paired each borrowed cache with a texture revision.
+That version took 2.5% longer in 24 paired trials. Keeping the revision
+separate gave these results against `3d81686` with the benchmark added.
+
+| Layout | Pairs | Before ns/draw | After ns/draw | Median paired reduction | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Five textures | 24 | 1,766 | 1,709 | 2.9% | 19 |
+| No textures | 12 | 1,546 | 1,527 | 2.1% | 8 |
+
+Each pair alternated build order on CPUs 4–7 using Lavapipe with
+`ECHORA_SUBMIT_ITEMS=1000`. Each sample was the median of ten batches
+of 1,024 draws after a warm-up batch. The no-texture case shares the
+descriptor set change. These results cannot isolate the texture lock's
+contribution or establish an FPS gain on either saved route.
+
 ### Converting quads to triangles
 
 Echora emits triangles ABC and ACD directly from each complete quad.

@@ -1464,6 +1464,10 @@ impl Renderer {
         // written below.
         let mut scratch = std::mem::take(&mut self.graphics.scratch);
         scratch.textures.clear();
+        let mut samples_targets = false;
+        // Uploaded images share one program cache. Acquire it lazily so
+        // draws sampling only targets never have to lock it.
+        let mut texture_memo = None;
         let mut plans: Vec<BufferPlan<'_>> = relifetime(std::mem::take(&mut scratch.plans));
         let mut bytes = 0;
         let mut descriptors = [0u32; 4];
@@ -1478,10 +1482,15 @@ impl Renderer {
                                 descriptor.binding
                             ));
                         };
+                        samples_targets |= matches!(
+                            source,
+                            TextureSource::Target(_) | TextureSource::TargetView { .. }
+                        );
                         let slot = scratch.textures.len();
                         let upload = source.upload_revision();
                         let memoized = upload.and_then(|upload| {
-                            let memo = program.texture_memo.lock().unwrap();
+                            let memo = texture_memo
+                                .get_or_insert_with(|| program.texture_memo.lock().unwrap());
                             memo.get(slot)?
                                 .as_ref()
                                 .filter(|memo| {
@@ -1509,7 +1518,8 @@ impl Renderer {
                                     image_layout: vk::ImageLayout::GENERAL,
                                 };
                                 if let Some(upload) = upload {
-                                    let mut memo = program.texture_memo.lock().unwrap();
+                                    let memo =
+                                        texture_memo.as_mut().expect("upload cache acquired above");
                                     if memo.len() <= slot {
                                         memo.resize_with(slot + 1, || None);
                                     }
@@ -1582,6 +1592,7 @@ impl Renderer {
                 }
             }
         }
+        drop(texture_memo);
         bytes += draw
             .streams
             .iter()
@@ -1710,10 +1721,8 @@ impl Renderer {
         drop(buffer_plans);
         scratch.plans = relifetime(plans);
         self.lap("stat: renderer ns uniforms storage textures", &mut since);
-        let matching = program
-            .last_set
-            .lock()
-            .unwrap()
+        let mut last_set = program.last_set.lock().unwrap();
+        let matching = last_set
             .as_ref()
             .filter(|previous| {
                 previous.flush == self.flushes
@@ -1738,7 +1747,7 @@ impl Renderer {
             unsafe { self.gpu.device.update_descriptor_sets(&updates, &[]) };
             drop(updates);
             // The replaced set's list is the next draw's to fill.
-            let replaced = program.last_set.lock().unwrap().replace(DynamicSet {
+            let replaced = last_set.replace(DynamicSet {
                 flush: self.flushes,
                 set,
                 bindings: std::mem::take(&mut writes),
@@ -1748,6 +1757,7 @@ impl Renderer {
             }
             set
         };
+        drop(last_set);
         self.lap("stat: renderer ns descriptor set", &mut since);
         // Vertex streams and indices.
         scratch.vertex_buffers.clear();
@@ -1788,7 +1798,7 @@ impl Renderer {
                 }
                 TextureSource::Null | TextureSource::Upload { .. } => None,
             });
-        if self.rendering_pending(sampled) {
+        if samples_targets && self.rendering_pending(sampled) {
             self.memory_barrier()?;
         }
         // An indirect mesh draw's record holds one group count (NVN mesh
@@ -1908,7 +1918,14 @@ impl Renderer {
             blend_constants: fixed.blend_constants.map(f32::to_bits),
         };
         let rescaling = (!program.push_stages.is_empty()).then(|| {
-            let scaled = program.texture_bits.iter().map(|key| {
+            // Uploads and null descriptors have no render scale. Avoid
+            // looking every texture up again for upload-only draws.
+            let bits = if samples_targets {
+                program.texture_bits.as_slice()
+            } else {
+                &[]
+            };
+            let scaled = bits.iter().map(|key| {
                 draw.textures
                     .get(key)
                     .is_some_and(|(source, _)| self.samples_scaled(source))
@@ -2505,22 +2522,33 @@ pub(crate) mod tests {
 
     #[test]
     fn a_triangle_draws_with_a_uniform_color() {
-        triangle(false, false);
+        triangle(false, false, 0);
     }
 
     #[test]
     #[ignore = "manual indexed draw recording benchmark"]
     fn indexed_draw_recording_cost() {
-        triangle(true, false);
+        triangle(true, false, 0);
     }
 
     #[test]
     #[ignore = "manual vertex table upload benchmark"]
     fn vertex_table_recording_cost() {
-        triangle(true, true);
+        triangle(true, true, 0);
     }
 
-    fn triangle(benchmark: bool, pulled: bool) {
+    #[test]
+    fn cached_texture_slots_follow_sampler_and_target_changes() {
+        triangle(false, false, 5);
+    }
+
+    #[test]
+    #[ignore = "manual texture descriptor recording benchmark"]
+    fn texture_descriptor_recording_cost() {
+        triangle(true, false, 5);
+    }
+
+    fn triangle(benchmark: bool, pulled: bool, texture_count: u32) {
         let Ok(gpu) = Gpu::new() else {
             assert!(!benchmark, "benchmark requires Vulkan");
             return; // No device (CI).
@@ -2568,6 +2596,36 @@ pub(crate) mod tests {
         );
         let has_pool = renderer.gpu.texture_pool_layout.is_some();
         let fragment_data = Arc::get_mut(&mut fragment).unwrap();
+        // Extra layout bindings exercise descriptor preparation independently
+        // of fragment shader sampling cost.
+        let mut textures = crate::FastMap::default();
+        for binding in 4..4 + texture_count {
+            fragment_data.descriptors.push(Descriptor {
+                kind: DescriptorKind::Texture as u32,
+                binding,
+                count: 1,
+                texture_type: 2,
+                ..Default::default()
+            });
+            let source = TextureSource::Upload {
+                key: 1000 + u64::from(binding),
+                generation: 1,
+                width: 1,
+                height: 1,
+                shape: ImageShape::D2 { layers: 1 },
+                format: vk::Format::R8G8B8A8_UNORM,
+                texels: Arc::new(vec![binding as u8; 4]),
+                levels: Arc::from([UploadRegion {
+                    level: 0,
+                    layer: 0,
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                    offset: 0,
+                }]),
+            };
+            textures.insert((1, binding), (source, Sampler::default()));
+        }
         fragment_data.texture_pool_bindings = u32::from(has_pool);
         fragment_data.push_fields =
             echora_shader_abi::PUSH_PAGE_TABLE | echora_shader_abi::PUSH_PAGE_TABLE_READ_ONLY;
@@ -2634,7 +2692,7 @@ pub(crate) mod tests {
             uniforms: &black,
             guest_uniforms: &crate::FastMap::default(),
             read_guest: None,
-            textures: &crate::FastMap::default(),
+            textures: &textures,
             pool: Default::default(),
             storage: &crate::FastMap::default(),
             storage_in_place: &crate::FastMap::default(),
@@ -2693,6 +2751,45 @@ pub(crate) mod tests {
                     println!("record ns/draw {}", elapsed.as_nanos() / 1024);
                 }
             }
+            indices.destroy(&renderer.gpu.device);
+            renderer.destroy_program(program).unwrap();
+            return;
+        }
+        if texture_count != 0 {
+            renderer
+                .target(8, 16, 16, vk::Format::R8G8B8A8_UNORM)
+                .unwrap();
+            renderer
+                .clear_color(8, None, vk::ClearColorValue { float32: [0.0; 4] })
+                .unwrap();
+            renderer.draw(&draw).unwrap();
+            assert_eq!(renderer.graphics.rescaling.unwrap()[0], 0);
+            // Replace slot 2 while another upload changes its sampler.
+            let mut mixed = textures.clone();
+            mixed.get_mut(&(1, 6)).unwrap().0 = TextureSource::Target(8);
+            let sampler = &mut mixed.get_mut(&(1, 5)).unwrap().1;
+            sampler.mag_filter = vk::Filter::NEAREST;
+            sampler.min_filter = vk::Filter::NEAREST;
+            sampler.lod[2] = 0.5;
+            draw.textures = &mixed;
+            renderer.draw(&draw).unwrap();
+            assert_eq!(renderer.graphics.rescaling.unwrap()[0], 1 << 2);
+            {
+                let memo = program.texture_memo.lock().unwrap();
+                assert_eq!(memo.len(), 5);
+                assert_eq!(memo[1].as_ref().unwrap().sampler, mixed[&(1, 5)].1);
+            }
+            draw.textures = &textures;
+            renderer.draw(&draw).unwrap();
+            assert_eq!(renderer.graphics.rescaling.unwrap()[0], 0);
+            assert_eq!(
+                program.texture_memo.lock().unwrap()[1]
+                    .as_ref()
+                    .unwrap()
+                    .sampler,
+                textures[&(1, 5)].1
+            );
+            assert_eq!(renderer.read_target(7).unwrap()[0], [0.0, 1.0, 0.0, 1.0]);
             indices.destroy(&renderer.gpu.device);
             renderer.destroy_program(program).unwrap();
             return;

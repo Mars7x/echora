@@ -95,6 +95,10 @@ Vulkan test drew a strip with a 16-byte read from a 128 MiB range.
 keeps 16-bit indices, halving the upload for those draws. We haven't
 measured how often gameplay uses quads.
 
+Echora now [locks the texture cache once per draw](docs/research.md#recording-draws-with-uploaded-textures).
+Recording a draw with five uploaded textures took 1.71 µs, down from
+1.77 µs in a software Vulkan benchmark. Gameplay timing is pending.
+
 Texture cache checks now keep [readable bytes beside a gap](docs/research.md#texture-changes-beside-unreadable-pages).
 A regression test caught a four-byte texture whose first two bytes
 could change without invalidating the cached image.

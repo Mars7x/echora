@@ -87,6 +87,19 @@ ECHORA_GPU=1 cargo test --offline --locked -p echora-runtime --lib copied_indice
 The pixel test below also covers exact-end shared draws and a guest
 reader that checks the address and length of its only read.
 
+### Timing texture descriptors
+
+```sh
+cargo test --offline --locked -p echora-gpu --lib cached_texture_slots
+ECHORA_SUBMIT_ITEMS=1000 cargo test --offline --locked --config 'profile.test.package.echora-gpu.opt-level=3' -p echora-gpu --lib texture_descriptor_recording_cost -- --ignored --nocapture
+```
+
+Run the same benchmark with `indexed_draw_recording_cost` as the
+zero-texture control. Use the same Vulkan driver, CPU affinity and
+submission limit for both binaries. The larger batch reduces time
+spent waiting for software rendering during each timed loop. Leave
+the default submission limit in place for gameplay measurements.
+
 ### Timing indexed draws
 
 Use the same Vulkan driver for both builds. Run without validation
