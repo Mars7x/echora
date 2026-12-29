@@ -1752,6 +1752,40 @@ skipped GPU operations, stale submissions and sync timeouts. Both
 checkpoint checksums matched. The experimental runner SHA-256 was
 `fd000e74ed2e4c05d04dda2c9bbfeebbbf3f671bd9017d2157d11f72c79923f6`.
 
+### Remembering parsed vertex layouts
+
+The [earlier experiment](#reusing-vertex-input-tables) reused a mutable
+fetch table and saw slower room runs. This version keeps the normal
+per-draw table. It remembers up to 128 pairs of immutable attribute and
+stream snapshots, so switching from one layout to another and back can
+reuse both. Each entry retains its snapshots to prevent reuse of their
+addresses. Inserting a new pair at capacity clears the cache. Draws
+still read current buffer addresses and sizes, including zero bindings.
+
+The ten-bit format field now indexes a table built once with the same
+decoder used before. An unsupported format remains distinct from a
+zero format. The renderer avoids cloning both input snapshots on hits.
+
+We compared the [CPU setup benchmark](development.md#timing-vertex-layout-setup)
+with `17871a2` over eight pairs in alternating order on one CPU. Each
+pass looked up 24,576 layouts and built the fetch entries for locations
+0, 3 and 6 out of seven attributes. The table gives median ns per draw
+across runs, each using the median of nine passes.
+
+| Layouts | Consecutive draws per layout | Previous ns | Revised ns |
+| ---: | ---: | ---: | ---: |
+| 1 | 1 | 81.5 | 33.0 |
+| 8 | 3 | 166.8 | 32.2 |
+| 8 | 1 | 332.3 | 32.0 |
+| 48 | 1 | 351.6 | 33.5 |
+| 256 | 1 | 397.9 | 327.2 |
+
+The last case cycles through twice the cache capacity. These timings
+start with existing snapshots and exclude command replay, table uploads,
+GPU execution and waits. Given the earlier room slowdown, both saved
+routes still need a hardware comparison before attributing an FPS
+change to this work.
+
 ### Reusing vertex uploads
 
 When two draws use identical vertex fetch entries, the renderer now

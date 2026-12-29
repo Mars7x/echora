@@ -2177,6 +2177,14 @@ fn astc_vk_format(format: u32) -> Option<vk::Format> {
 /// How a vertex program pulling its inputs decodes an NVN vertex format
 /// (`echora_shader_abi::VertexFormat`); 0 (no format) reads as unbound.
 pub fn vertex_format(format: u32) -> Option<echora_shader_abi::VertexFormat> {
+    // The guest attribute word carries a ten-bit format. Keep unsupported
+    // codes distinct from format zero (an unbound input).
+    static FORMATS: std::sync::LazyLock<[Option<echora_shader_abi::VertexFormat>; 1024]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|code| decode_vertex_format(code as u32)));
+    FORMATS.get(format as usize).copied().flatten()
+}
+
+fn decode_vertex_format(format: u32) -> Option<echora_shader_abi::VertexFormat> {
     use echora_shader_abi::{VertexFormat, VertexLayout as L, VertexNumeric as N};
     if format == 0 {
         return Some(VertexFormat::default());
@@ -10067,45 +10075,6 @@ impl Nvn {
     /// for an attribute state reading NVN `format`: its stream's bound
     /// buffer, stride and divisor. A stream with no buffer reads as
     /// unbound.
-    /// The vertex attribute and stream snapshots bound now, parsed once
-    /// per pair of snapshots (`vertex_state_memo`): their props are
-    /// string-keyed maps, looked up per attribute and stream per draw.
-    fn parsed_vertex_state(
-        &mut self,
-        attributes: &StateSnapshots,
-        streams: &StateSnapshots,
-    ) -> Arc<ParsedVertexState> {
-        if let Some((known_attributes, known_streams, parsed)) = &self.vertex_state_memo
-            && known_attributes.ptr_eq(attributes)
-            && known_streams.ptr_eq(streams)
-        {
-            return parsed.clone();
-        }
-        let value = |props: &BTreeMap<String, super::Args>, key: &str| {
-            props.get(key).map_or(0, |args| args.x[0])
-        };
-        let parsed = Arc::new(ParsedVertexState {
-            attributes: attributes
-                .iter()
-                .map(|props| ParsedAttribute {
-                    format: value(props, "Format") as u32,
-                    stream: value(props, "StreamIndex"),
-                    // SetFormat(state, format, relative offset).
-                    offset: props.get("Format").map_or(0, |args| args.x[1]),
-                })
-                .collect(),
-            streams: streams
-                .iter()
-                .map(|props| ParsedStream {
-                    stride: value(props, "Stride"),
-                    divisor: value(props, "Divisor"),
-                })
-                .collect(),
-        });
-        self.vertex_state_memo = Some((attributes.clone(), streams.clone(), parsed.clone()));
-        parsed
-    }
-
     fn fetch_entry(
         &self,
         attribute: &ParsedAttribute,
@@ -13726,21 +13695,17 @@ impl Nvn {
             backend.stat("stat: draw uniform bytes", uniform_bytes);
         }
         // Vertex input from the snapshot states and bound streams.
-        let attribute_states = self
-            .render
-            .state
-            .get("BindVertexAttribState")
-            .map(|bind| bind.states.clone())
-            .unwrap_or_default();
-        let stream_states = self
-            .render
-            .state
-            .get("BindVertexStreamState")
-            .map(|bind| bind.states.clone())
-            .unwrap_or_default();
-        let value = |props: &BTreeMap<String, super::Args>, key: &str| {
-            props.get(key).map_or(0, |args| args.x[0])
+        let empty = StateSnapshots::default();
+        let states = |key: &str| {
+            self.render
+                .state
+                .get(key)
+                .map_or(&empty, |bind| &bind.states)
         };
+        let parsed = self.vertex_state_memo.lookup(
+            states("BindVertexAttribState"),
+            states("BindVertexStreamState"),
+        );
         let mut attributes = Vec::new();
         // Vertex pulling (a Rust-translated vertex program): the program
         // fetches its inputs through the page table from this table, and
@@ -13756,7 +13721,6 @@ impl Nvn {
         // (0): read as (0, 0, 0, 1), the usual value of an attribute with no
         // vertex data (inferred; NVN's documentation is not public).
         let mut unformatted = Vec::new();
-        let parsed = self.parsed_vertex_state(&attribute_states, &stream_states);
         for (location, attribute) in parsed.attributes.iter().enumerate() {
             if stages[0].loaded_generics >> location & 1 == 0 {
                 continue;
@@ -14073,12 +14037,13 @@ impl Nvn {
                 .any(|key| key == format!("{:016x}", keys.0) || key == format!("{:016x}", keys.1))
         }) {
             for index in 0..16 {
-                let (Some(bind), Some(props)) =
-                    (self.render.vertex_buffer(index), stream_states.get(index))
-                else {
+                let (Some(bind), Some(props)) = (
+                    self.render.vertex_buffer(index),
+                    parsed.snapshots.1.get(index),
+                ) else {
                     continue;
                 };
-                let stride = value(props, "Stride");
+                let stride = parsed.streams[index].stride;
                 if bind.x[2] == 0 {
                     continue;
                 }
@@ -14100,7 +14065,7 @@ impl Nvn {
             eprintln!(
                 "fetch beyond present {} attributes {:?}",
                 self.presented_frames,
-                attribute_states.iter().take(4).collect::<Vec<_>>()
+                parsed.snapshots.0.iter().take(4).collect::<Vec<_>>()
             );
         }
         if shifted {
@@ -15978,6 +15943,15 @@ mod vertex_format_tests {
     use echora_shader_abi::{VertexLayout as L, VertexNumeric as N};
 
     #[test]
+    fn all_vertex_format_codes_match_the_decoder() {
+        for code in 0..1024 {
+            assert_eq!(vertex_format(code), super::decode_vertex_format(code));
+        }
+        assert_eq!(vertex_format(1024), None);
+        assert_eq!(vertex_format(u32::MAX), None);
+    }
+
+    #[test]
     fn vertex_formats_decode_by_name() {
         let decoded =
             |format| vertex_format(format).map(|f| (f.components, f.layout, f.numeric, f.bgra));
@@ -16175,7 +16149,7 @@ pub(super) fn bind_key(kind: &'static str, stage: Option<u64>, slot: u64) -> &'s
     })
 }
 
-/// A vertex attribute's props (`parsed_vertex_state`): SetFormat's
+/// A vertex attribute's props (`VertexLayouts`): SetFormat's
 /// format and relative offset, and its stream.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ParsedAttribute {
@@ -16184,7 +16158,7 @@ pub(super) struct ParsedAttribute {
     offset: u64,
 }
 
-/// A vertex stream's props (`parsed_vertex_state`).
+/// A vertex stream's props (`VertexLayouts`).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ParsedStream {
     stride: u64,
@@ -16285,9 +16259,63 @@ mod vertex_stream_range_tests {
     }
 }
 
+/// Immutable vertex input layouts shared across draws and queue switches.
+/// Buffer bindings stay live and are read separately on every draw.
+#[derive(Debug, Default)]
+pub(super) struct VertexLayouts {
+    entries: HashMap<(usize, usize), Arc<ParsedVertexState>>,
+}
+
+impl VertexLayouts {
+    fn lookup(
+        &mut self,
+        attributes: &StateSnapshots,
+        streams: &StateSnapshots,
+    ) -> Arc<ParsedVertexState> {
+        // Nonempty snapshots retain their immutable backing arrays while
+        // cached. Empty snapshots all describe the same layout.
+        let key = (attributes.as_ptr() as usize, streams.as_ptr() as usize);
+        if let Some(parsed) = self.entries.get(&key) {
+            return parsed.clone();
+        }
+        // Match the recording worker's cache limit. Different workers can
+        // record different snapshots even for the same guest bytes.
+        if self.entries.len() == 128 {
+            self.entries.clear();
+        }
+        let value = |props: &BTreeMap<String, super::Args>, key: &str| {
+            props.get(key).map_or(0, |args| args.x[0])
+        };
+        let parsed = Arc::new(ParsedVertexState {
+            snapshots: (attributes.clone(), streams.clone()),
+            attributes: attributes
+                .iter()
+                .map(|props| {
+                    let format = props.get("Format");
+                    ParsedAttribute {
+                        format: format.map_or(0, |args| args.x[0] as u32),
+                        stream: value(props, "StreamIndex"),
+                        offset: format.map_or(0, |args| args.x[1]),
+                    }
+                })
+                .collect(),
+            streams: streams
+                .iter()
+                .map(|props| ParsedStream {
+                    stride: value(props, "Stride"),
+                    divisor: value(props, "Divisor"),
+                })
+                .collect(),
+        });
+        self.entries.insert(key, parsed.clone());
+        parsed
+    }
+}
+
 /// The vertex attribute and stream snapshots' props a draw reads.
 #[derive(Debug)]
 pub(super) struct ParsedVertexState {
+    snapshots: (StateSnapshots, StateSnapshots),
     attributes: Vec<ParsedAttribute>,
     streams: Vec<ParsedStream>,
 }
@@ -19908,6 +19936,128 @@ mod pool_tests {
     use crate::nvn::{Args, Command, Guest, GuestMemory};
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    #[test]
+    fn vertex_layouts_reuse_only_matching_snapshots_and_refresh_bindings() {
+        use crate::nvn::decode_vertex_states;
+        let mut nvn = Nvn::default();
+        let attributes = |offset: u32| {
+            decode_vertex_states(
+                &((34u32 << 21) | (offset << 7) | 0x40).to_le_bytes(),
+                true,
+                4,
+            )
+        };
+        let streams = |stride: u32| {
+            decode_vertex_states(
+                &[stride.to_le_bytes(), 3u32.to_le_bytes()].as_flattened(),
+                false,
+                8,
+            )
+        };
+        let a = attributes(4);
+        let b = streams(24);
+        let first = nvn.vertex_state_memo.lookup(&a, &b);
+        let wider = nvn.vertex_state_memo.lookup(&a, &streams(48));
+        let shifted = nvn.vertex_state_memo.lookup(&attributes(12), &b);
+        assert_eq!(wider.streams[0].stride, 48);
+        assert_eq!(shifted.attributes[0].offset, 12);
+        assert!(Arc::ptr_eq(
+            &first,
+            &nvn.vertex_state_memo.lookup(&a.clone(), &b)
+        ));
+        for (address, size) in [(0x2000, 256), (0x3000, 12), (0, 0)] {
+            nvn.render.bound_vertices.insert(
+                (0, 0),
+                crate::nvn::BindingArgs {
+                    x: [1, 0, address, size, 0, 0],
+                },
+            );
+            let layout = nvn.vertex_state_memo.lookup(&a, &b);
+            let entry = nvn
+                .fetch_entry(&layout.attributes[0], &layout.streams)
+                .unwrap();
+            if address == 0 {
+                assert_eq!((entry.address, entry.size), (0, 0));
+            } else {
+                assert_eq!((entry.address, entry.size), (address + 4, size as u32 - 4));
+                assert_eq!((entry.stride, entry.divisor), (24, 3));
+            }
+        }
+        for i in 0..256 {
+            let layout = nvn.vertex_state_memo.lookup(&attributes(i), &b);
+            assert_eq!(layout.attributes[0].offset, u64::from(i));
+            assert!(nvn.vertex_state_memo.entries.len() <= 128);
+        }
+        let rebuilt = nvn.vertex_state_memo.lookup(&a, &b);
+        assert!(!Arc::ptr_eq(&first, &rebuilt));
+        assert_eq!(rebuilt.attributes[0].offset, 4);
+        let empty = nvn
+            .vertex_state_memo
+            .lookup(&Default::default(), &Default::default());
+        assert!(empty.streams.is_empty() && empty.attributes.is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual vertex input setup benchmark"]
+    fn vertex_layout_cost() {
+        use crate::nvn::decode_vertex_states;
+        use std::hint::black_box;
+        let mut nvn = Nvn::default();
+        let mut memory = echora_guest::memory::Memory::new(1 << 39);
+        let mut cpu = echora_guest::cpu::Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        nvn.execute_command(
+            &Command {
+                name: "nvnCommandBufferBindVertexBuffer",
+                x: [1, 0, 0x1000, 0x10000, 0, 0, 0, 0],
+                v: [0; 8],
+                captured: Vec::new(),
+                states: Default::default(),
+            },
+            &mut guest,
+        )
+        .unwrap();
+        let layouts: Vec<_> = (0..256u32)
+            .map(|i| {
+                let attributes = [34u32, 0, 0, 37, 0, 0, 17]
+                    .map(|format| ((format << 21) | (i << 7) | 0x40).to_le_bytes());
+                let streams = [(32 + i).to_le_bytes(), 0u32.to_le_bytes()];
+                (
+                    decode_vertex_states(attributes.as_flattened(), true, 4),
+                    decode_vertex_states(streams.as_flattened(), false, 8),
+                )
+            })
+            .collect();
+        for (count, repeat) in [(1, 1), (8, 3), (8, 1), (48, 1), (256, 1)] {
+            let mut times = [0; 9];
+            for elapsed in &mut times {
+                let now = std::time::Instant::now();
+                let mut sum = 0;
+                for i in 0..24576 {
+                    let (attrs, streams) = black_box(&layouts[i / repeat % count]);
+                    let layout = nvn.vertex_state_memo.lookup(attrs, streams);
+                    for index in [0, 3, 6] {
+                        let entry = nvn
+                            .fetch_entry(&layout.attributes[index], &layout.streams)
+                            .unwrap();
+                        sum += entry.address + u64::from(entry.stride + entry.format + entry.size);
+                    }
+                }
+                *elapsed = now.elapsed().as_nanos();
+                black_box(sum);
+            }
+            times.sort_unstable();
+            eprintln!(
+                "layout-cost {count} {repeat} {:.2}",
+                times[4] as f64 / 24576.
+            );
+        }
+    }
 
     #[test]
     fn vertex_bindings_survive_queue_switches_and_replay_pauses() {

@@ -73,6 +73,11 @@ cut replay time from 1.305 to 0.925 ms in a CPU test with 8,192 vertex
 buffer binds among 65,536 commands. The saved routes use fewer vertex
 binds per command.
 
+Echora also [remembers vertex layouts](docs/research.md#remembering-parsed-vertex-layouts)
+across draws. In a CPU test cycling through 48 layouts, preparing three
+attributes took 34 ns per draw, down from 352 ns. Gameplay timing is
+still pending.
+
 [Reusing unchanged index bindings and shader constants](docs/research.md#repeated-indexed-draws)
 cut the CPU time to record a repeated draw from 5.30 to 5.09 µs in a
 software Vulkan test.

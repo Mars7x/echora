@@ -1125,15 +1125,9 @@ pub struct Nvn {
     /// The present ECHORA_TASK_DUMP=first dumps (the first with a mesh draw).
     #[serde(skip)]
     task_dump_present: Option<u64>,
-    /// The last vertex attribute and stream snapshots a draw read, with
-    /// their props parsed (`parsed_vertex_state`), the snapshots kept
-    /// alive so their addresses name them.
+    /// Parsed immutable layouts, keyed by the two retained snapshots.
     #[serde(skip)]
-    vertex_state_memo: Option<(
-        StateSnapshots,
-        StateSnapshots,
-        std::sync::Arc<gpu::ParsedVertexState>,
-    )>,
+    vertex_state_memo: gpu::VertexLayouts,
     #[serde(skip)]
     program_memo: (
         (u64, u64),

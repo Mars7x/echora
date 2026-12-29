@@ -73,6 +73,24 @@ in nanoseconds per draw. Each batch starts with one untimed draw, times
 1,024 more and flushes after the timer stops. Compare the medians across
 alternating runs. See the [recording results](research.md#repeated-indexed-draws).
 
+### Timing vertex layout setup
+
+Run the [layout benchmark](research.md#remembering-parsed-vertex-layouts)
+to measure CPU work before vertex table uploads. No Vulkan device is
+needed. Each row gives the number of layouts, consecutive draws per
+layout and median nanoseconds per draw.
+
+```sh
+cargo test --offline --locked --config 'profile.test.package.echora-runtime.opt-level=3' \
+  --config 'profile.test.package.echora-gpu.opt-level=3' -p echora-runtime --lib \
+  vertex_layout_cost -- --ignored --nocapture
+```
+
+Run `cargo test -p echora-runtime --lib vertex_layouts_reuse` to check
+snapshot changes, eviction, rebinding and unbinding. The test
+`all_vertex_format_codes_match_the_decoder` checks the entire ten-bit
+format field and two out-of-range codes.
+
 ### Timing vertex table uploads
 
 Run the [vertex table comparison](research.md#reusing-vertex-uploads)
