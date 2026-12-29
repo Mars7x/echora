@@ -3526,6 +3526,23 @@ checks updates before and after index invalidation, adjacent writes,
 replacement at the same address and a partial overwrite of two reports.
 The effect on gameplay remains unmeasured.
 
+### Visibility reports used by shaders
+
+On Lavapipe a compute shader read the initial value 1 from a storage
+buffer after a visibility report should have written timestamp 42 there.
+The report was still queued on the CPU when the shader ran. A Vulkan
+memory barrier cannot make a write visible until it has been recorded.
+
+Draws and dispatches now check in-place storage ranges and indirect
+counts against pending 16-byte reports. An overlap records the resolve
+before the consumer without waiting for the CPU to read the result.
+When all reports target one buffer, other buffers skip the range scan.
+
+The compute regression now reads 42. A disjoint dispatch leaves the
+next report queued, then an indirect dispatch reads three workgroups
+from its timestamp. This tests explicit bindings on software Vulkan.
+The effect on gameplay speed and Radeon device loss remains unknown.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

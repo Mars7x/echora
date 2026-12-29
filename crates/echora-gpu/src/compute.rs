@@ -139,6 +139,13 @@ impl Renderer {
             }
         }
         self.bound_submission()?;
+        self.prepare_report_inputs(
+            dispatch
+                .storage_in_place
+                .values()
+                .copied()
+                .chain(dispatch.indirect.map(|(buffer, at)| (buffer, at, 12))),
+        )?;
         let program = dispatch.program;
         let stage = program.stages.first().ok_or("program has no stages")?;
         // The texture pool's entries (writing them may flush).
@@ -607,6 +614,74 @@ mod tests {
             }
             renderer.destroy_program(program).unwrap();
         }
+    }
+
+    #[test]
+    fn dispatch_sees_pending_reports_in_storage_and_indirect_counts() {
+        let Ok(gpu) = Gpu::new() else { return };
+        if gpu.shader_objects().is_err() || !gpu.buffer_device_address {
+            return;
+        }
+        let mut renderer = Renderer::new(gpu).unwrap();
+        let code = spirv(
+            "@group(0) @binding(0) var<storage, read> words: array<u32>;
+             @group(0) @binding(1) var<storage, read_write> result: array<u32>;
+             @compute @workgroup_size(1) fn main(@builtin(workgroup_id) id: vec3<u32>,
+                 @builtin(num_workgroups) grid: vec3<u32>) {
+                 if any(id != vec3<u32>(0)) { return; }
+                 result[0] = words[2]; result[1] = grid.x;
+             }",
+            naga::ShaderStage::Compute,
+        );
+        let descriptors = [0, 1].map(|binding| Descriptor {
+            kind: DescriptorKind::StorageBuffer as u32,
+            binding,
+            count: 1,
+            flags: binding,
+            ..Default::default()
+        });
+        let program = renderer
+            .create_program(vec![translated(Stage::Compute, code, descriptors.into())])
+            .unwrap();
+        let (buffer, _) = renderer.resident_buffer(1, 64).unwrap();
+        let mut dispatch = Dispatch {
+            program: &program,
+            groups: [1; 3],
+            storage: HashMap::from_iter([(1, vec![0; 8])]),
+            storage_in_place: HashMap::from_iter([(0, (buffer, 0, 16))]),
+            uniforms: HashMap::default(),
+            textures: HashMap::default(),
+            images: HashMap::default(),
+            image_formats: HashMap::default(),
+            indirect: None,
+            page_table: Default::default(),
+            pool: Default::default(),
+        };
+        renderer.fill_resident(1, 0, 64, 1).unwrap();
+        renderer.samples_reset().unwrap();
+        renderer.samples_report(buffer, 0, 42).unwrap();
+        let first = renderer.dispatch_deferred(&dispatch).unwrap()[0].1;
+        // Only the indirect grid overlaps the next report. Its timestamp
+        // supplies x and y, while z stays at the original 1.
+        renderer.samples_report(buffer, 32, (1 << 32) | 3).unwrap();
+        // A dispatch using the same buffer outside the pending range
+        // must leave that report batched.
+        let unrelated = renderer.dispatch_deferred(&dispatch).unwrap()[0].1;
+        assert!(renderer.occlusion.as_ref().unwrap().pending_at(buffer, 32));
+        dispatch.indirect = Some((buffer, 40));
+        let second = renderer.dispatch_deferred(&dispatch).unwrap()[0].1;
+        renderer.flush().unwrap();
+        let reads = renderer.take_reads(&[first, unrelated, second]);
+        renderer.destroy_program(program).unwrap();
+        assert_eq!(reads[&unrelated], reads[&first]);
+        assert_eq!(
+            reads[&first],
+            [42u32, 1].map(u32::to_le_bytes).as_flattened()
+        );
+        assert_eq!(
+            reads[&second],
+            [42u32, 3].map(u32::to_le_bytes).as_flattened()
+        );
     }
 
     #[test]

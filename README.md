@@ -33,8 +33,9 @@ uses a copy of each save.
 
 **Radeon stability** remains unresolved. Two later [room runs](docs/research.md#room-device-loss-during-loading)
 lost the device during loading. Since then, software Vulkan tests have
-verified fixes for [texture bindings](docs/research.md#first-writes-to-bindless-texture-slots)
-and [visibility counters](docs/research.md#ordering-counter-reports-before-buffer-writes).
+verified fixes for [texture bindings](docs/research.md#first-writes-to-bindless-texture-slots),
+[counter writes](docs/research.md#ordering-counter-reports-before-buffer-writes)
+and [shaders reading stale counts](docs/research.md#visibility-reports-used-by-shaders).
 [Recording counter reports](docs/research.md#recording-repeated-visibility-reports)
 also got faster in isolation. Gameplay measurements for these changes
 are pending.

@@ -109,6 +109,9 @@ pub(crate) struct Occlusion {
     batch_from: u32,
     reset_from: Option<u32>,
     pending: Vec<Pending>,
+    /// When a batch targets just one buffer, unrelated bindings can
+    /// skip the scan of individual 16-byte reports.
+    single_destination: Option<vk::Buffer>,
     destinations: crate::fast_map::FastSet<u64>,
     ended: u32,
     /// Each slot's plan entries and sums used so far (both reset with the
@@ -156,6 +159,7 @@ impl Occlusion {
             batch_from: 0,
             reset_from: None,
             pending: Vec::new(),
+            single_destination: None,
             destinations: Default::default(),
             ended: 0,
             plan_next: [0; crate::renderer::SLOTS],
@@ -300,6 +304,7 @@ impl Occlusion {
     pub(crate) fn pending_overlaps(&self, buffer: vk::Buffer, offset: u64, length: u64) -> bool {
         let end = offset.saturating_add(length);
         length != 0
+            && self.single_destination.is_none_or(|only| only == buffer)
             && self.pending.iter().any(|report| {
                 report.buffer == buffer
                     && report.offset < end
@@ -566,6 +571,7 @@ impl Occlusion {
         }
         let direct_reports = if direct { self.pending.len() } else { 0 };
         self.pending.clear();
+        self.single_destination = None;
         self.reset_from = None;
         self.batch_from = self.ended;
         direct_reports
@@ -764,6 +770,11 @@ impl Renderer {
         } else {
             None
         };
+        if occlusion.pending.is_empty() {
+            occlusion.single_destination = Some(buffer);
+        } else if occlusion.single_destination != Some(buffer) {
+            occlusion.single_destination = None;
+        }
         occlusion.pending.push(Pending {
             destination,
             id,
@@ -775,6 +786,23 @@ impl Renderer {
             timestamp,
         });
         Ok(id)
+    }
+
+    /// Resolve before the first overlapping shader binding or indirect
+    /// count read. A dispatch barrier alone cannot publish queued reports.
+    pub(crate) fn prepare_report_inputs(
+        &mut self,
+        mut ranges: impl Iterator<Item = (vk::Buffer, u64, u64)>,
+    ) -> Result<(), String> {
+        if let Some(queries) = &self.occlusion
+            && !queries.pending.is_empty()
+            && ranges.any(|(buffer, at, len)| queries.pending_overlaps(buffer, at, len))
+        {
+            let commands = self.commands()?;
+            self.end_condition();
+            self.occlusion_resolve(commands);
+        }
+        Ok(())
     }
 
     /// Write pending reports outside rendering before a condition begins.
@@ -1058,6 +1086,9 @@ mod tests {
                 .samples_report(two, (5 - i) * 16, stamp(6 + i))
                 .unwrap();
         }
+        let queries = renderer.occlusion.as_ref().unwrap();
+        assert!(queries.pending_at(one, 0));
+        assert!(queries.pending_at(two, 0));
         let a = renderer.read_resident(1, 0, 96).unwrap();
         let b = renderer.read_resident(2, 0, 96).unwrap();
         assert_eq!(count(&renderer), 12);

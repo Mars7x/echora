@@ -1331,6 +1331,15 @@ impl Renderer {
         let mut since = profile.then(std::time::Instant::now);
         let scale = self.attachment_scale(draw.colors, draw.depth)?;
         self.bound_submission()?;
+        if !draw.storage_in_place.is_empty()
+            || matches!(draw.mesh, Some(MeshGroups::Indirect { .. }))
+        {
+            let indirect = match draw.mesh {
+                Some(MeshGroups::Indirect { buffer, offset }) => Some((buffer, offset, 4)),
+                _ => None,
+            };
+            self.prepare_report_inputs(draw.storage_in_place.values().copied().chain(indirect))?;
+        }
         self.lap("stat: renderer ns submission", &mut since);
         let program = draw.program;
         // The texture pool's entries (writing them may flush).

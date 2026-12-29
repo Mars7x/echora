@@ -174,6 +174,11 @@ of a count and an upload crossing the last four bytes of a timestamp.
 Adjacent writes must leave the counter pending. See the
 [ordering regression](research.md#ordering-counter-reports-before-buffer-writes).
 
+Run `cargo test -p echora-gpu --lib dispatch_sees_pending` with shader
+objects and buffer device addresses enabled. The test skips if either is
+unavailable. It checks [storage and indirect reads](research.md#visibility-reports-used-by-shaders)
+and confirms that disjoint reads leave the batch open.
+
 To measure [counter recording](research.md#recording-repeated-visibility-reports)
 on a Vulkan device, run the manual test below. It checks the timestamps
 after each batch, outside the timer. Use the same driver for comparisons.
