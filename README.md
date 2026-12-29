@@ -304,6 +304,9 @@ rates still varied more than those savings. Forest draw recording
 alone averaged 16.70–17.00 ms against the 16.67 ms frame budget.
 [Prefetching texture samples on AVX2](docs/research.md#reading-texture-samples-ahead-on-avx2)
 reduced average check time by 2.7% in the forest and 1.5% in the room.
+[Sampling 8 and 16 MiB textures](docs/research.md#sampling-larger-textures-on-avx2)
+took about 9% less time in a separate CPU test. Gameplay timing for
+these sizes is pending.
 [Draw timing](docs/research.md#draw-timing-and-the-frame-budget)
 keeps fractional microseconds until the report.
 [Reusing descriptor update storage](docs/research.md#reusing-vulkan-descriptor-update-storage)

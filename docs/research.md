@@ -3261,6 +3261,37 @@ All four runs completed without device loss, skipped GPU operations,
 stale submissions or sync timeouts. Every measured interval exceeded
 16.67 ms. Both save checksums matched.
 
+### Sampling larger textures on AVX2
+
+The live sampler now uses 32-bit offsets for contiguous textures through
+16 MiB on AVX2 hosts. The largest numerator, 255 times the distance from
+the first to the last chunk, fits in 32 bits. A compile-time check ties
+that bound to the sample count. The two loops compile separately so only
+the one for textures through 1 MiB prefetches. Both read the same 256
+chunks of 64 bytes. Larger textures above 16 MiB keep the 64-bit path.
+
+We compared the [sampling benchmark](development.md#testing-texture-cache-checks)
+against `ddaf63c` in a standalone optimized harness using the runtime
+functions and release dependencies. Each of 16 pairs alternated order on
+one CPU. Each run used the median of nine passes of 2,048 checks rotating
+through a 64 MiB mapping. Times are median nanoseconds per check.
+
+| Live size | Previous | Revised |
+| --- | ---: | ---: |
+| 64 KiB | 685.5 | 682.0 |
+| 1 MiB | 707.0 | 704.0 |
+| 2 MiB | 790.5 | 773.5 |
+| 4 MiB | 800.0 | 793.5 |
+| 8 MiB | 813.5 | 738.5 |
+| 16 MiB | 795.5 | 724.5 |
+| 16 MiB + 1 byte | 796.0 | 795.5 |
+
+The median paired reduction was 9.3% at 8 MiB and 9.0% at 16 MiB.
+The reference test checks the hash against individual reads with an
+unaligned start and a final chunk ending at the mapping boundary.
+The frequency of checks at these sizes on the saved routes is unknown.
+
+
 ### Replay costs and buffer retirement during loading
 
 We ran both saves with `ECHORA_NVN_PROFILE=1` after changing replay

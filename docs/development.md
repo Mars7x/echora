@@ -422,6 +422,9 @@ cargo test --offline --locked \
 
 Each row gives the memory mode, texture size in bytes and median ns
 per check. The `true` rows rotate through fully mapped live memory.
+The live cases include both AVX2 paths and the fallback one byte above
+16 MiB. The reference test compares unaligned reads through the last
+byte of the mapping on both sides of this boundary.
 The `false` rows use checked memory with the second half missing.
 
 ## Testing texture gathers
