@@ -2548,6 +2548,46 @@ or sync timeouts. These observations establish that a submission can
 intervene during loading. They do not show that the submitted batch
 would have released a buffer still needed by a draw.
 
+### Avoiding redundant work on counter reports
+
+A samples-passed report overwrites all 16 bytes of its destination.
+The GPU path now resolves the guest address once. For host-visible
+pools it removes the overwritten range from pending uploads and
+returns without looking for older data there. The private mirror
+still receives pending bytes elsewhere in the pool. The Radeon
+regression writes adjacent reports out of order and checks pending
+ranges in private, CPU-cached and CPU-uncached pools.
+
+The profiler ran forest then room on `24d0623` and room then forest
+after the change. The timings include all ReportCounter commands.
+
+| Route | Earlier calls | Earlier ns/call | Revised calls | Revised ns/call |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 873,469 | 1,108 | 849,910 | 1,069 |
+| Room | 1,052,799 | 1,040 | 1,052,181 | 999 |
+
+At the revised counts the difference amounts to about 0.042 ms per
+forest frame and 0.027 ms per room frame. During the revised room
+load, one submission started with buffers held. The revised forest
+load recorded none. Both routes have now exercised this sequence
+across the two builds.
+
+With command profiling disabled we observed the following runs in order.
+
+| Route | FPS | p95 ms | Draws | Replay ms/frame | Shared ranges/submit | Guest instructions (billions) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 21.409 | 74.079 | 1,137,501 | 30.437 | 152 | 39.678 |
+| Room | 23.497 | 48.520 | 1,374,235 | 20.480 | 96 | 61.077 |
+| Forest repeat | 22.620 | 63.190 | 1,098,224 | 29.180 | 99 | 34.789 |
+
+The first 100 forest intervals averaged 13.567 and 16.078 FPS.
+The remaining 700 averaged 23.337 and 24.016 FPS. The two trials
+differ in guest work, draw count and shared ranges. The per-call
+savings do not establish an overall frame rate gain. Every measured
+interval exceeded the 60 Hz budget. All seven runs finished without
+device loss, skipped GPU operations, stale submissions or sync
+timeouts. Both checkpoint checksums matched.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

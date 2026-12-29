@@ -11582,18 +11582,20 @@ impl Nvn {
         // (an occlusion report a condition reads) is newest in the GPU
         // copy already: neither copied back nor uploaded over again (each
         // round trip is a submission and a wait, hundreds a frame).
-        let gpu_newer = self
-            .gpu
-            .as_ref()
-            .unwrap()
-            .resident
-            .get(&base)
-            .is_some_and(|pool| {
-                let at = pool.gpu_dirty.partition_point(|dirty| dirty.end <= guest);
-                pool.gpu_dirty
-                    .get(at)
-                    .is_some_and(|dirty| dirty.start <= guest && guest + length <= dirty.end)
-            });
+        let gpu_newer = uncached
+            && !overwritten
+            && self
+                .gpu
+                .as_ref()
+                .unwrap()
+                .resident
+                .get(&base)
+                .is_some_and(|pool| {
+                    let at = pool.gpu_dirty.partition_point(|dirty| dirty.end <= guest);
+                    pool.gpu_dirty
+                        .get(at)
+                        .is_some_and(|dirty| dirty.start <= guest && guest + length <= dirty.end)
+                });
         if uncached && !gpu_newer && !overwritten {
             self.resolve_resident(core, Some(guest..guest + length))?;
         }
@@ -11656,6 +11658,12 @@ impl Nvn {
         }
         if overwritten {
             remove_range(&mut pool.guest_dirty, guest..guest + length);
+            // A host-visible report overwrites the whole binding. We just
+            // removed exactly the bytes that an upload would consider.
+            // Private mirrors still need the rest of the pool uploaded.
+            if flags & 6 != 0 {
+                return Ok((buffer, guest - base));
+            }
         } else if uncached && !gpu_newer {
             add_range(&mut pool.guest_dirty, guest..guest + length);
         }
@@ -14799,10 +14807,18 @@ fn remove_range(ranges: &mut Vec<std::ops::Range<u64>>, range: std::ops::Range<u
         return false;
     }
     let low = ranges.partition_point(|existing| existing.end <= range.start);
-    let high = ranges.partition_point(|existing| existing.start < range.end);
-    if low >= high {
+    let Some(first) = ranges.get_mut(low) else {
+        return false;
+    };
+    if first.start >= range.end {
         return false;
     }
+    // Successive report writes often trim the front of the same range.
+    if range.start <= first.start && range.end < first.end {
+        first.start = range.end;
+        return true;
+    }
+    let high = low + 1 + ranges[low + 1..].partition_point(|existing| existing.start < range.end);
     let remaining = [
         ranges[low].start..range.start,
         range.end..ranges[high - 1].end,
@@ -22912,6 +22928,35 @@ mod replay_input_wait_tests {
             .state
             .insert("GpuAddress".into(), args([address, 0, 0, 0]));
         Some((nvn, memory, base, address))
+    }
+
+    #[test]
+    fn overwritten_reports_leave_other_guest_bytes_pending_only_on_visible_pools() {
+        for flags in [0x21, 0x22, 0x24] {
+            let Some((mut nvn, mut memory, base, _)) = counter_fixture(flags) else {
+                return;
+            };
+            let mut cpu = Cpu::default();
+            let mut core = Guest {
+                cpu: &mut cpu,
+                memory: GuestMemory::Checked(&mut memory),
+                counter: None,
+            };
+            for offset in [16, 32, 0] {
+                nvn.resident_pool_binding_for(&mut core, base + offset, 16, true)
+                    .unwrap()
+                    .unwrap();
+            }
+            let pool = &nvn.gpu.as_ref().unwrap().resident[&base];
+            if flags == 0x21 {
+                assert!(pool.guest_dirty.is_empty());
+            } else {
+                assert_eq!(
+                    pool.guest_dirty.as_slice(),
+                    std::slice::from_ref(&(base + 48..base + 16384))
+                );
+            }
+        }
     }
 
     #[test]

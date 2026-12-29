@@ -75,12 +75,13 @@ reduced time per submission by 12% in a forest comparison with matching
 memory range counts. The two forest runs with this placement averaged
 22.37 FPS. The room reached 23.59 FPS. Overall frame rates changed little.
 
-The latest [saved-route comparison](docs/research.md#reading-texture-samples-ahead-on-avx2)
-measured **22.68 FPS in the forest** and **23.52 FPS in the room**.
-Prefetching texture samples on AVX2 reduced average check time by
-2.7% and 1.5% respectively. Guest work varied between runs, so the
-FPS gain from prefetching alone is uncertain. Forest draw recording
-averaged 16.87 ms against the full 16.67 ms frame budget.
+The latest [counter report tests](docs/research.md#avoiding-redundant-work-on-counter-reports)
+measured **21.41 and 22.62 FPS in the forest** and **23.50 FPS in the room**.
+Counter reports cost about 4% less per call on both routes. Frame
+rates still varied more than those savings. Forest draw recording
+alone averaged 16.70–17.00 ms against the 16.67 ms frame budget.
+[Prefetching texture samples on AVX2](docs/research.md#reading-texture-samples-ahead-on-avx2)
+reduced average check time by 2.7% in the forest and 1.5% in the room.
 [Draw timing](docs/research.md#draw-timing-and-the-frame-budget)
 keeps fractional microseconds until the report.
 [Reusing descriptor update storage](docs/research.md#reusing-vulkan-descriptor-update-storage)

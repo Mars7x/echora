@@ -6916,7 +6916,6 @@ impl Nvn {
                 if debug_var_os("ECHORA_GPU_FLOW").is_some() {
                     self.gpu_note(format!("counter report of type {}", command.x[1]));
                 }
-                let to = self.gpu_to_guest(command.x[2], 16).map_err(stop)?;
                 let timestamp = core.counter()?;
                 // ECHORA_SAMPLES_PASSED_FORCE=N (debugging): every
                 // SAMPLES_PASSED report says N (which consumer reads them).
@@ -6925,6 +6924,7 @@ impl Nvn {
                         .ok()
                         .and_then(|value| value.parse::<u64>().ok())
                 {
+                    let to = self.gpu_to_guest(command.x[2], 16).map_err(stop)?;
                     self.wait_for_queue_reads(to..to + 16).map_err(stop)?;
                     self.resolve_storage(core, Some(to..to + 16))
                         .map_err(|message| stop(format!("{}: {message}", command.name)))?;
@@ -6952,6 +6952,7 @@ impl Nvn {
                         command.x[1], command.x[2]
                     );
                 }
+                let to = self.gpu_to_guest(command.x[2], 16).map_err(stop)?;
                 // Written on the CPU: earlier GPU writes to the slot land
                 // first, so this one is the newest.
                 self.wait_for_queue_reads(to..to + 16).map_err(stop)?;
