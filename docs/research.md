@@ -1191,6 +1191,40 @@ inputs took 0.16% and 0.22% longer respectively. Instruction totals and
 result checksums matched the interpreter. We kept the existing checks.
 These timings measure translated calls in isolation.
 
+### Three-byte comparisons
+
+A survey of the cached game translation found nine plain three-pair
+comparisons still using byte loads. This is a count of generated sites.
+The forest samples for the two heavily used eight-byte functions do
+not tell us how often the shorter sequences run.
+
+On x86-64 the plain three-byte path can now read a word from each page
+and ignore the spare byte. Either address in the last three bytes of a
+page keeps the scalar path. The interpreter test covers both emitters,
+mismatches in each lane, instruction budgets, host checks and the page
+edge. It also checks that two matching triples with different fourth
+bytes take the equal path.
+
+We timed the [synthetic calls](development.md#timing-byte-comparisons)
+at optimization level 1 with debug assertions and overflow checks off.
+After two warm-up pairs, 20 pairs alternated build order on CPU 4.
+Each process checked the instruction totals and result digest against
+the interpreter. Median nanoseconds per translated call follow.
+
+| Inputs | Scalar | Word |
+| --- | ---: | ---: |
+| Fixed left address | 34.35 | 28.98 |
+| Rotating addresses | 34.34 | 28.92 |
+| Equal | 33.76 | 28.69 |
+| Early mismatch | 34.83 | 29.56 |
+
+An exploratory layout that also contained a five-byte fixture gave
+only 0.8–1.6% median paired savings on the three-byte rows. The final
+fixture gave 14.9–15.7%. Code layout and the surrounding dispatch
+affect these timings. Neither measures gameplay. The five-byte variant
+showed no consistent gain. Two SSE2 variants for eight-byte comparisons
+were slower across all input groups, so those paths remain unchanged.
+
 ### Selecting the last byte of an equal word
 
 We tested a change to the [short-circuit comparison](codegen-speed.md#short-circuit-byte-comparisons)

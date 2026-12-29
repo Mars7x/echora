@@ -311,10 +311,11 @@ impl Run {
     fn word_arm(&self, out: &mut String) {
         use echora_guest::memory::PAGE_SIZE;
         let width = self.pairs.len();
-        if !matches!(width, 4 | 8) {
+        let first = self.pairs[0];
+        let plain_three = width == 3 && !first.test_zero && first.result.is_none();
+        if !plain_three && !matches!(width, 4 | 8) {
             return;
         }
-        let first = self.pairs[0];
         let rest = self.pairs[1];
         if self
             .pairs
@@ -326,9 +327,10 @@ impl Run {
         {
             return;
         }
-        let bits = width * 8;
+        let load_bytes = width.next_power_of_two();
+        let bits = load_bytes * 8;
         let mask = PAGE_SIZE - 1;
-        let last = PAGE_SIZE - width as u64;
+        let last = PAGE_SIZE - load_bytes as u64;
         let ones = (u64::MAX / 255) >> (64 - bits);
         let highs = ones << 7;
         for (name, load) in [("left", first.a), ("right", first.b)] {
@@ -341,6 +343,15 @@ impl Run {
         }
         writeln!(out, "                if cfg!(target_arch = \"x86_64\") && ((left & {mask}) <= {last}) & ((right & {mask}) <= {last}) {{").unwrap();
         writeln!(out, "                    let x = m.memory.load_u{bits}(left);\n                    let y = m.memory.load_u{bits}(right);").unwrap();
+        if plain_three {
+            // Force a stop in byte two even when all three compare equal.
+            // The spare byte is on the same page and cannot select a lane.
+            out.push_str(
+                "                    let shift = ((x ^ y) | (1 << 16)).trailing_zeros() & !7;\n",
+            );
+            writeln!(out, "                    break 'bytes (((x >> shift) & 255) as u64, ((y >> shift) & 255) as u64, ((shift >> 3) as u64 + 1) * {}, 16u8);\n                }}", first.normal_steps).unwrap();
+            return;
+        }
         // Subtracting 1 in each byte finds zero bytes. A borrow can
         // mark higher bytes too, but only the first exit is observable.
         if first.test_zero {

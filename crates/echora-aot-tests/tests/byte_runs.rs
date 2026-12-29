@@ -108,15 +108,15 @@ fn exercise(
 #[test]
 fn matches_each_exit_and_sliced_execution() {
     // Each form must actually be fused, including in the function body.
-    const { assert!(windows::RUNS >= 10) };
-    const { assert!(structured::RUNS >= windows::RUNS + 8) };
+    const { assert!(windows::RUNS >= 11) };
+    const { assert!(structured::RUNS >= windows::RUNS + 9) };
     windows::install();
     structured::install();
     let code = WORDS
         .iter()
         .flat_map(|word| word.to_le_bytes())
         .collect::<Vec<_>>();
-    let mut m = Machine::with_layout(BASE, &code, 0x2000, DATA, DATA_SIZE);
+    let mut m = Machine::with_layout(BASE, &code, 0x3000, DATA, DATA_SIZE);
     let mut random = Random(0x77f0_abec_45af_49ab);
     let mut state = State {
         x: [0; 31],
@@ -158,13 +158,22 @@ fn matches_each_exit_and_sliced_execution() {
         if [lifted::LOOP, lifted::SPLIT].contains(&entry) {
             continue;
         }
-        let width = if mode < 4 { 4 } else { 8 };
+        let width = match mode {
+            0..=3 => 4,
+            4..=7 => 8,
+            8 => 3,
+            _ => unreachable!(),
+        };
         for position in 0..width {
             for (a, b) in [(0, 0), (0, 1), (1, 0), (255, 1), (2, 254), (129, 129)] {
                 let mut left = [113, 0xff, 1, 0x88, 0x11, 0xff, 1, 1];
                 let mut right = left;
                 left[position] = a;
                 right[position] = b;
+                // A wider load must never compare a fourth byte.
+                if width == 3 {
+                    right[3] ^= 0xff;
+                }
                 let length = if a != b || (a == 0 && mode % 4 >= 2) {
                     position + 1
                 } else {
@@ -184,6 +193,11 @@ fn matches_each_exit_and_sliced_execution() {
                             4093
                         } else {
                             31
+                        };
+                        let length = if width == 3 && guarded == 2 {
+                            4
+                        } else {
+                            length
                         };
                         state.memory[start..start + length].copy_from_slice(&bytes[..length]);
                         state.x[side] = DATA + start as u64;
@@ -206,15 +220,24 @@ fn matches_each_exit_and_sliced_execution() {
 #[test]
 #[ignore = "manual comparison timing"]
 fn byte_comparison_cost() {
+    // Eight pairs with result selection, termination and a conditional compare.
+    time_comparison(ENTRIES[7], 8);
+}
+
+#[test]
+#[ignore = "manual three-byte comparison timing"]
+fn three_byte_cost() {
+    time_comparison(ENTRIES[8], 3);
+}
+
+fn time_comparison(entry: u64, width: usize) {
     use std::hint::black_box;
     structured::install();
     let code = WORDS
         .iter()
         .flat_map(|word| word.to_le_bytes())
         .collect::<Vec<_>>();
-    let mut m = Machine::with_layout(BASE, &code, 0x2000, DATA, DATA_SIZE);
-    // Eight pairs with result selection, termination and a conditional compare.
-    let entry = ENTRIES[7];
+    let mut m = Machine::with_layout(BASE, &code, 0x3000, DATA, DATA_SIZE);
     let left = [0x75u8; 8];
     let mut random = Random(0x347ae123);
     m.memory.write(DATA, &left).unwrap();
@@ -228,17 +251,20 @@ fn byte_comparison_cost() {
     state.x[5] = 1;
     state.memory[..8].copy_from_slice(&left);
     for group in ["fixed", "mixed", "equal", "early", "terminator"] {
+        if width == 3 && group == "terminator" {
+            continue;
+        }
         let mut expected_steps = 0;
         let mut expected_digest = 0u64;
         let addresses: Vec<_> = (0..256)
             .map(|i| {
                 let mut right = left;
                 let position = match group {
-                    "equal" => 8,
+                    "equal" => width as u64,
                     "early" => random.next() % 2,
-                    _ => random.next() % 9,
+                    _ => random.next() % (width as u64 + 1),
                 };
-                if position < 8 {
+                if position < width as u64 {
                     right[position as usize] = if random.next() & 1 != 0 { 0xf2 } else { 0x30 };
                 }
                 let mut input = left;

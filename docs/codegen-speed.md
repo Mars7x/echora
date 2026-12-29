@@ -2366,7 +2366,14 @@ result selection, zero-result branches and conditional flag values. A
 zero-result branch can sit in a neighboring dispatch window. The test and
 both loads must still be in the original window for the window optimization.
 
-On x86-64 the four- and eight-pair forms can each use one load per input
+On x86-64 plain three-pair comparisons use two four-byte loads, one
+per input. A set bit at the start of the third byte in the difference
+mask caps the selected lane at the third pair. The fourth byte never
+affects flags, registers, branch choice or instruction count. Both page
+checks cover all four bytes. Comparisons with a terminator test or
+result selection still use scalar loads for three pairs.
+
+The four- and eight-pair forms on x86-64 can each use one load per input
 when both loads stay on their respective starting pages. The first differing
 byte or tested terminator chooses the exit. This can fetch extra bytes of
 ordinary RAM on the same page. At a page edge, and on other architectures,

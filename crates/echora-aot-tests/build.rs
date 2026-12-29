@@ -1049,19 +1049,23 @@ fn main() {
     }
 }
 
-/// Unrolled four-byte and eight-byte comparisons for tests/byte_runs.rs. A call to
+/// Unrolled byte comparisons for tests/byte_runs.rs. A call to
 /// each variant makes it eligible for the structured emitter as well.
 fn byte_run_code(out: &mut String) {
     const BASE: u64 = 0x280_0000;
     let mut words = Vec::new();
     let mut entries = Vec::new();
-    for width in [4, 8] {
+    for width in [4, 8, 3] {
         for (select, clear, terminate, ccmp) in [
             (false, false, false, false),
             (true, false, false, false),
             (true, true, true, false),
             (true, true, true, true),
         ] {
+            // The three-byte form only widens plain comparisons.
+            if width == 3 && select {
+                continue;
+            }
             // Keep the comparisons together within one dispatch window.
             words.resize(words.len().next_multiple_of(128), 0xd503_201f);
             // Put the last case's zero-result arms in a separate window.

@@ -318,6 +318,12 @@ totals with the interpreter before timing 2,048 passes over 256 pairs.
 Compare the same row across builds with identical compiler settings.
 Run the regular `byte_runs` tests too for individual exits and slicing.
 
+For the [three-byte comparison](research.md#three-byte-comparisons),
+replace `byte_comparison_cost` with `three_byte_cost`. The plain comparison
+has no terminator test, so it reports four rows. The interpreter test
+includes inputs with a different fourth byte and cases with exactly
+three accessible bytes at the end of either mapping.
+
 ## Testing worker scheduling
 
 Run `cargo test -p echora-runtime --lib worker_wakes_match` to compare

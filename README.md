@@ -396,6 +396,9 @@ now keep the full live mapping when a shorter pool shares its start.
 Those Radeon tests measured **21.50–22.63 FPS in the forest** and
 **23.73–23.76 FPS in the room**. Neither route exercised this layout
 during the timed windows.
+On x86-64, [three-byte comparisons](docs/research.md#three-byte-comparisons)
+can use one load per input when both loads stay within their pages.
+Their effect on gameplay remains unmeasured.
 See the
 [frame trace](docs/research.md#guest-and-replay-overlap) for how much
 time guest code and GPU replay spend running together.
