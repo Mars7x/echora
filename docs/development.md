@@ -373,6 +373,29 @@ has no terminator test, so it reports four rows. The interpreter test
 includes inputs with a different fourth byte and cases with exactly
 three accessible bytes at the end of either mapping.
 
+## Timing processor queries
+
+```sh
+cargo test --offline --locked -p echora-runtime --lib processor_queries_preserve
+cargo test --offline --locked -p echora-runtime --lib \
+  --config 'profile.test.package.echora-runtime.opt-level=3' \
+  processor_query_cost -- --ignored --nocapture
+```
+
+The first test forces two equal-priority threads through worker zero.
+It checks handoffs with and without a preemption request, the processor
+number, optional profiling and the address of the core used by the
+fault watcher. The benchmark pins one guest thread to guest core zero.
+It prints worker count and nanoseconds for 50,000 calls. Discard the
+untimed output about core size. The first pass of eight is omitted.
+Use the median of the remaining seven and alternate build order.
+Keep scheduler overrides and tracing disabled for the
+[comparison](research.md#passing-guest-cpu-state-to-the-scheduler).
+
+`Machine::core` is now a `Box<Core>`. Generated dispatch still accepts
+`&mut Core`. Callers that take ownership of the field can keep the box
+or move out its value with `*machine.core`.
+
 ## Testing worker scheduling
 
 Run `cargo test -p echora-runtime --lib worker_wakes_match` to compare

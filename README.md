@@ -38,6 +38,12 @@ during a draw, Echora now preserves that draw’s data. We haven’t
 linked this failure to the Radeon crashes. Both saved routes still
 need hardware testing.
 
+[Guest CPU handoffs](docs/research.md#passing-guest-cpu-state-to-the-scheduler)
+now swap pointers while the scheduler holds the machine lock. In a
+processor query benchmark, six workers took 377 ns per call, down
+from 461 ns. A single worker took 167 ns, up from 162 ns. The saved
+routes have no new FPS measurement yet.
+
 [Replaying texture and buffer bindings](docs/research.md#single-slot-binding-replay)
 took 16.6% less CPU time in a test of 65,536 mixed commands.
 [Tracking texture changes by stage](docs/research.md#tracking-texture-changes-by-stage)

@@ -978,6 +978,37 @@ The longer run averaged 21.130 FPS with a 55.944 ms 95th percentile.
 All 1,600 intervals missed the 60 Hz budget. The ten-frame window
 checks accounting only.
 
+### Passing guest CPU state to the scheduler
+
+A room profile recorded 793,972 processor queries on guest thread 85.
+Of the 22,073 calls that handed execution to another guest thread,
+9,104 did so without a pending preemption request. Answering those
+calls outside the scheduler would miss those handoffs.
+
+Each parallel worker now owns a boxed core. Entering and leaving the
+scheduler exchanges pointers under the machine lock. Previously both
+exchanges moved the 2,128-byte core, including the CPU registers and
+recent instruction history. The worker keeps the same core address
+throughout the exchange. Scheduling, trace recording and guest step
+accounting still run on each call.
+
+The [processor query benchmark](development.md#timing-processor-queries)
+ran 12 alternating pairs with CPUs 2–7 available. The runtime used
+optimization level 3 with test assertions enabled. Each batch includes
+worker startup and shutdown as well as the calls. Only one guest thread
+was runnable, so the test excludes contention from other active guests.
+
+| Workers | Previous ns/call | Boxed ns/call | Faster pairs |
+| ---: | ---: | ---: | ---: |
+| 1 | 162.2 | 167.0 | 0/12 |
+| 2 | 497.6 | 374.1 | 12/12 |
+| 6 | 461.1 | 377.5 | 12/12 |
+
+One worker runs the serial path and never exchanges cores. It took
+2.8% longer. Median paired time fell by 24.8% with two workers and
+18.1% with six. The change favors parallel gameplay. These timings
+do not predict the frame rate or account for Radeon stability.
+
 ### Choosing which workers to wake
 
 After a guest thread returns to the scheduler, the worker holding the

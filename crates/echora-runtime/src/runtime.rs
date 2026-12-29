@@ -229,7 +229,9 @@ struct ZstdCallProfile {
 
 pub struct Machine {
     /// CPU, memory and per-instruction accounting used by generated code.
-    pub core: Core,
+    /// Keep the allocation stable while a parallel worker lends its core
+    /// to the machine. Each boundary swaps ownership twice under the lock.
+    pub core: Box<Core>,
     /// NVN owns GPU imports and releases them before guest memory is dropped.
     pub nvn: crate::nvn::Nvn,
     /// Mappings, permissions and checked host-side access to guest memory;
@@ -410,7 +412,7 @@ impl Machine {
         let current_thread_id = layout.main_thread_id;
         let main_thread_effective_priority = layout.main_thread_priority;
         let memory = Memory::new(layout.address_space_end);
-        let mut core = Core::new(memory.view());
+        let mut core = Box::new(Core::new(memory.view()));
         core.max_steps = max_steps;
         core.current_thread_id = current_thread_id;
         let mut nvn = crate::nvn::Nvn::default();
@@ -2904,9 +2906,9 @@ impl Machine {
             core.physical_counter = machine.core.physical_counter.clone();
             core
         };
-        let placeholder = idle(self);
+        let placeholder = Box::new(idle(self));
         let mut cores = vec![std::mem::replace(&mut self.core, placeholder)];
-        cores.extend((1..workers).map(|_| idle(self)));
+        cores.extend((1..workers).map(|_| Box::new(idle(self))));
         // Submitted work runs on a thread of its own (unless ECHORA_REPLAY_INLINE)
         // (through its own view of guest memory) while guest threads go on.
         let replay_core = crate::nvn::Nvn::replay_thread().then(|| idle(self));
@@ -2970,7 +2972,7 @@ impl Machine {
             replay_idle: parking_lot::Condvar::new(),
             replay_failed: std::sync::Mutex::new(None),
         };
-        let finished: Vec<(Core, Option<Trap>)> = std::thread::scope(|scope| {
+        let finished: Vec<(Box<Core>, Option<Trap>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = cores
                 .into_iter()
                 .enumerate()
@@ -5389,7 +5391,7 @@ fn audio_thread(shared: &Shared) {
 
 /// One host thread running guest threads.
 struct Worker {
-    core: Core,
+    core: Box<Core>,
     /// The machine's step count when this core last left it; the core's
     /// own count past that is what it executed since.
     synced: u64,
@@ -5681,7 +5683,7 @@ impl Worker {
         mut self,
         shared: &Shared,
         dispatch: &(impl Fn(&mut Core) -> Result<(), Trap> + Sync),
-    ) -> (Core, Option<Trap>) {
+    ) -> (Box<Core>, Option<Trap>) {
         use std::sync::atomic::Ordering;
         let _watch = crate::fault::watch(&self.core);
         crate::fault::precise_timers();
@@ -6459,7 +6461,7 @@ impl Worker {
         shared: &Shared,
         mut machine: std::sync::MutexGuard<&mut Machine>,
         trap: Trap,
-    ) -> (Core, Option<Trap>) {
+    ) -> (Box<Core>, Option<Trap>) {
         shared
             .stop
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -6593,7 +6595,7 @@ mod tests {
             .stop
             .store(true, std::sync::atomic::Ordering::Release);
         let mut worker = Worker {
-            core,
+            core: Box::new(core),
             synced: 0,
             active: true,
             index: 0,
@@ -6951,6 +6953,46 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual processor query benchmark"]
+    fn processor_query_cost() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const CALLS: u64 = 50_000;
+        eprintln!("core bytes {}", std::mem::size_of::<Core>());
+        for workers in [1, 2, 6] {
+            for pass in 0..8 {
+                let mut m = thread_machine();
+                m.layout.workers = workers;
+                m.layout.parallel_slice = 50_000;
+                m.core.max_steps = u64::MAX;
+                m.main_thread_affinity = (0, 1);
+                m.memory
+                    .map(0x1000, PAGE_SIZE, READ | EXECUTE, STATE_CODE, "guest code")
+                    .unwrap();
+                let remaining = AtomicU64::new(CALLS);
+                let start = std::time::Instant::now();
+                let result = m.run_generated(|core| {
+                    if core.cpu.pc == 0x1004 {
+                        assert_eq!(core.cpu.regs[0], 0);
+                    }
+                    if remaining.fetch_sub(1, Ordering::Relaxed) == 0 {
+                        return Err(Trap::Exit { code: 0 });
+                    }
+                    core.cpu.pc = 0x1000;
+                    core.steps += 1;
+                    Err(Trap::SupervisorCall { number: 0x10 })
+                });
+                let elapsed = start.elapsed();
+                assert!(matches!(result, Err(Trap::Exit { code: 0 })), "{result:?}");
+                assert_eq!(m.core.steps, CALLS);
+                assert_eq!(m.boundary_kinds[0x10], CALLS);
+                if pass > 0 {
+                    eprintln!("query {workers} {}", elapsed.as_nanos());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn processor_queries_preserve_equal_priority_handoffs_and_report_the_request_flag() {
         for profile in [false, true] {
             let mut m = thread_machine();
@@ -6970,21 +7012,28 @@ mod tests {
             m.core.cpu.regs[0] = u64::from(handle);
             m.svc(9).unwrap();
 
-            let result = m.run_generated(|core| match core.cpu.pc {
-                0x1000 => Err(Trap::SupervisorCall { number: 0x10 }),
-                0x1100 => {
-                    core.preempt
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    Err(Trap::SupervisorCall { number: 0x10 })
+            // Both guest threads run on worker zero. The fault watcher
+            // must see that worker's core through both handoffs and exit.
+            let watched = std::ptr::from_ref(&*m.core).addr();
+            let result = m.run_generated(|core| {
+                assert_eq!(std::ptr::from_ref(&*core).addr(), watched);
+                match core.cpu.pc {
+                    0x1000 => Err(Trap::SupervisorCall { number: 0x10 }),
+                    0x1100 => {
+                        core.preempt
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        Err(Trap::SupervisorCall { number: 0x10 })
+                    }
+                    0x1004 => {
+                        assert_eq!(core.current_thread_id, main_id);
+                        assert_eq!(core.cpu.regs[0], 0);
+                        Err(Trap::Exit { code: 0 })
+                    }
+                    pc => panic!("unexpected guest PC {pc:#x}"),
                 }
-                0x1004 => {
-                    assert_eq!(core.current_thread_id, main_id);
-                    assert_eq!(core.cpu.regs[0], 0);
-                    Err(Trap::Exit { code: 0 })
-                }
-                pc => panic!("unexpected guest PC {pc:#x}"),
             });
             assert!(matches!(result, Err(Trap::Exit { code: 0 })));
+            assert_eq!(std::ptr::from_ref(&*m.core).addr(), watched);
             let queries: Vec<_> = m
                 .svc_trace
                 .iter()
