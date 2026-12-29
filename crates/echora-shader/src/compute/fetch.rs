@@ -160,22 +160,18 @@ impl Emitter {
             let thirty_two = e.constant64(32);
             let offset = e.value(op::I_MUL, u64, &[location64, thirty_two]);
             let entry = e.value(op::I_ADD, u64, &[table, offset]);
-            let word_pointer = e.module.pointer(storage::PHYSICAL_STORAGE_BUFFER, e.u32);
-            let words: Vec<u32> = (0..6u64)
-                .map(|n| {
-                    let at = e.constant64(n * 4);
-                    let address = e.value(op::I_ADD, u64, &[entry, at]);
-                    let pointer = e.value(op::CONVERT_U_TO_PTR, word_pointer, &[address]);
-                    e.value(op::LOAD, e.u32, &[pointer, ALIGNED, 4])
-                })
-                .collect();
-            let (address, stride, divisor, format, size) = (
-                e.join(words[0], words[1]),
-                words[2],
-                words[3],
-                words[4],
-                words[5],
-            );
+            // Load the six live words without touching the two reserved
+            // words. Keep the same four-byte alignment as scalar reads.
+            let (head, head_ty) = e.device_pointer(entry, 4);
+            let head = e.value(op::LOAD, head_ty, &[head, ALIGNED, 4]);
+            let sixteen = e.constant64(16);
+            let tail = e.value(op::I_ADD, u64, &[entry, sixteen]);
+            let (tail, tail_ty) = e.device_pointer(tail, 2);
+            let tail = e.value(op::LOAD, tail_ty, &[tail, ALIGNED, 4]);
+            let [low, high, stride, divisor] =
+                [0, 1, 2, 3].map(|i| e.value(op::COMPOSITE_EXTRACT, e.u32, &[head, i]));
+            let address = e.join(low, high);
+            let [format, size] = [0, 1].map(|i| e.value(op::COMPOSITE_EXTRACT, e.u32, &[tail, i]));
             let seven = e.constant(7);
             let components = e.value(op::BITWISE_AND, e.u32, &[format, seven]);
             let formatted = e.value(op::I_NOT_EQUAL, e.bool, &[components, zero]);

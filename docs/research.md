@@ -1885,6 +1885,26 @@ words in total. Shader read counts exclude driver optimizations and
 caching. These tests do not establish a frame rate gain or link the
 previous reads to the Radeon fault.
 
+### Loading vertex attributes in two vectors
+
+Each 32-byte attribute table entry has 24 bytes of input data and eight
+reserved bytes. The vertex shader now loads the address, stride and
+divisor together, then the format and size together. Both vector loads
+keep the four-byte alignment guarantee. The table layout and the number
+of bytes read are unchanged.
+
+The [vertex simulator test](development.md#testing-vertex-reads) counted
+two physical loads per listed attribute in place of six across 357 format
+and stream-length combinations. An unbound entry with just 24 accessible
+bytes returned the default vector. On Lavapipe the aligned and unaligned
+page-crossing position tests produced the same pixels.
+
+All 7,679 saved stages translated. The 1,862 changed modules passed
+`spirv-val --target-env vulkan1.3` and shrank from 38,768,314 to
+38,691,515 SPIR-V words in total. Drivers can combine or split loads
+during compilation. Radeon instruction counts, frame times and stability
+remain unverified.
+
 ### Why the starting room instruction count varies
 
 Across ten runs of presents 4,000–5,600, thread 85 executed 63.77 to

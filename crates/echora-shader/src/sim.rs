@@ -9596,14 +9596,14 @@ mod tests {
                 let words = if used == 0 { 0 } else { (1 + used).div_ceil(4) };
                 assert_eq!(
                     report.physical_reads,
-                    6 + pages + words,
+                    2 + pages + words,
                     "{format:?}, {available} bytes"
                 );
             }
-            inputs
-                .memory
-                .insert(table, VertexAttribute::default().to_bytes().to_vec());
+            // Only the first 24 bytes of the table entry are live.
+            inputs.memory.insert(table, vec![0; 24]);
             let unbound = machine.simulate(&inputs);
+            assert_eq!(unbound.physical_reads, 2);
             let got: Vec<u32> = (0..4u8)
                 .map(|n| unbound.invocations[0][&registers[&n]][0] as u32)
                 .collect();

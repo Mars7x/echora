@@ -382,7 +382,7 @@ The test uses checked guest memory with the GPU backend disabled.
 
 Run `cargo test -p echora-shader --lib vertex_pulling_decodes` with
 `spirv-val` installed. The simulator checks the decoded components and
-counts the six attribute table reads, up to two page table reads and
+counts the two vector loads from the attribute table, up to two page table reads and
 up to five data reads for a [partial vertex element](research.md#reading-vertex-data-once).
 The test maps adjacent guest pages to separate allocations and also
 checks each page missing in turn.

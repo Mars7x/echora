@@ -911,7 +911,7 @@ impl Emitter {
     }
 
     /// A pointer to `count` words at a device address.
-    fn device_pointer(&mut self, device: u32, count: u32) -> (u32, u32) {
+    pub(super) fn device_pointer(&mut self, device: u32, count: u32) -> (u32, u32) {
         let ty = if count == 1 {
             self.u32
         } else {
