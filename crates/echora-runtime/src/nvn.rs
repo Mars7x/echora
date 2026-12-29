@@ -354,19 +354,95 @@ pub(crate) struct ReplayInputWait {
 #[derive(Debug)]
 struct CommandList {
     commands: std::sync::Arc<Vec<Command>>,
-    last_used: u64,
+    position: usize,
     submissions: u32,
     small: bool,
 }
 
-impl CommandList {
-    fn new(commands: Vec<Command>, last_used: u64) -> Self {
-        let small = commands.len() <= SMALL_COMMAND_LIST;
+#[derive(Debug, Default)]
+struct OrderNode {
+    prev: usize,
+    next: usize,
+    handle: u64,
+    clock: u64,
+}
+
+/// One node per live list. Slots 0 and 1 anchor circular queues for large
+/// and small lists respectively. Moving a list touches only its neighbors,
+/// so replay never has to scan stale entries under the publication lock.
+#[derive(Debug)]
+struct CommandOrder {
+    nodes: Vec<OrderNode>,
+    free: Vec<usize>,
+}
+
+impl Default for CommandOrder {
+    fn default() -> Self {
         Self {
+            nodes: vec![
+                OrderNode::default(),
+                OrderNode {
+                    prev: 1,
+                    next: 1,
+                    ..Default::default()
+                },
+            ],
+            free: Vec::new(),
+        }
+    }
+}
+
+impl CommandOrder {
+    fn record(&mut self, handle: u64, commands: Vec<Command>, clock: u64) -> CommandList {
+        let position = self.free.pop().unwrap_or_else(|| {
+            self.nodes.push(OrderNode::default());
+            self.nodes.len() - 1
+        });
+        let list = CommandList {
+            small: commands.len() <= SMALL_COMMAND_LIST,
             commands: std::sync::Arc::new(commands),
-            last_used,
             submissions: 0,
-            small,
+            position,
+        };
+        self.nodes[position].handle = handle;
+        self.append(&list, clock);
+        list
+    }
+
+    fn append(&mut self, list: &CommandList, clock: u64) {
+        let head = usize::from(list.small);
+        let tail = self.nodes[head].prev;
+        let node = &mut self.nodes[list.position];
+        node.clock = clock;
+        node.prev = tail;
+        node.next = head;
+        self.nodes[tail].next = list.position;
+        self.nodes[head].prev = list.position;
+    }
+
+    fn unlink(&mut self, position: usize) {
+        debug_assert!(position >= 2);
+        let OrderNode { prev, next, .. } = self.nodes[position];
+        self.nodes[prev].next = next;
+        self.nodes[next].prev = prev;
+    }
+
+    fn touch(&mut self, list: &CommandList, clock: u64) {
+        self.unlink(list.position);
+        self.append(list, clock);
+    }
+
+    fn oldest(&self, prefer_large: bool) -> Option<u64> {
+        let large = self.nodes[0].next;
+        let small = self.nodes[1].next;
+        if large != 0
+            && (prefer_large || small == 1 || self.nodes[large].clock <= self.nodes[small].clock)
+        {
+            Some(self.nodes[large].handle)
+        } else if small != 1 {
+            Some(self.nodes[small].handle)
+        } else {
+            None
         }
     }
 }
@@ -401,10 +477,8 @@ struct CommandLists {
     #[serde(skip)]
     archived_lists: FastMap<u64, ArchivedList>,
     restored_command_lists: u64,
-    /// Recent (clock, handle) entries, oldest first, separated by list
-    /// size so the command limit can skip short lists in constant time.
     #[serde(skip)]
-    command_list_use: [VecDeque<(u64, u64)>; 2],
+    command_list_use: CommandOrder,
     /// The command buffer that recorded each live or archived handle.
     #[serde(skip)]
     list_recorders: FastMap<u64, u64>,
@@ -1719,18 +1793,17 @@ impl CommandLists {
             });
         // The list recorded there before is replaced.
         self.archived_lists.remove(&handle);
-        if let Some(old) = self.command_lists.remove(&handle) {
-            self.command_list_commands -= old.commands.len();
+        if let Some(old) = self.remove_command_list(handle) {
             release_list(old.commands);
         }
         self.list_recorders.insert(handle, this);
         self.command_list_clock += 1;
         self.command_list_commands += commands.len();
-        let list = CommandList::new(commands, self.command_list_clock);
-        let small = list.small;
+        let list = self
+            .command_list_use
+            .record(handle, commands, self.command_list_clock);
         let commands = list.commands.clone();
         self.command_lists.insert(handle, list);
-        self.note_command_list_use(handle, small);
         self.trim_command_lists(COMMAND_LIST_LIMIT, command_limit(), present);
         (handle, commands)
     }
@@ -1748,15 +1821,23 @@ impl CommandLists {
                 let commands = self.archived_lists.remove(&handle)?.unpack();
                 self.command_list_commands += commands.len();
                 self.restored_command_lists += 1;
-                (entry.insert(CommandList::new(commands, 0)), true)
+                self.command_list_clock += 1;
+                (
+                    entry.insert(self.command_list_use.record(
+                        handle,
+                        commands,
+                        self.command_list_clock,
+                    )),
+                    true,
+                )
             }
         };
         list.submissions = list.submissions.saturating_add(1);
-        self.command_list_clock += 1;
-        list.last_used = self.command_list_clock;
+        if !restored {
+            self.command_list_clock += 1;
+            self.command_list_use.touch(list, self.command_list_clock);
+        }
         let commands = list.commands.clone();
-        let small = list.small;
-        self.note_command_list_use(handle, small);
         // Restores alone (a scene that records nothing new) would grow the
         // lists past the cap for good. They are trimmed at twice the cap,
         // so lists used every frame are not archived and restored in turn;
@@ -1768,62 +1849,12 @@ impl CommandLists {
         Some(commands)
     }
 
-    fn note_command_list_use(&mut self, handle: u64, small: bool) {
-        self.command_list_use[usize::from(small)].push_back((self.command_list_clock, handle));
-        self.prune_command_list_use();
-    }
-
-    fn prune_command_list_use(&mut self) {
-        let lists = &self.command_lists;
-        if lists.is_empty() {
-            for order in &mut self.command_list_use {
-                order.clear();
-            }
-        } else if self
-            .command_list_use
-            .iter()
-            .map(VecDeque::len)
-            .sum::<usize>()
-            > lists.len().saturating_mul(2).saturating_add(256)
-        {
-            // Retire stale entries in batches, keeping the cost bounded
-            // even when a long-idle list remains at the front.
-            for order in &mut self.command_list_use {
-                order.retain(|&(clock, handle)| {
-                    lists
-                        .get(&handle)
-                        .is_some_and(|list| list.last_used == clock)
-                });
-            }
-        }
-    }
-
-    fn pop_oldest_command_list_use(&mut self, prefer_large: bool) -> Option<u64> {
-        let [large, small] = &mut self.command_list_use;
-        let lists = &self.command_lists;
-        let live_front = |order: &mut VecDeque<(u64, u64)>| {
-            while let Some(&(clock, handle)) = order.front() {
-                if lists
-                    .get(&handle)
-                    .is_some_and(|list| list.last_used == clock)
-                {
-                    return Some(clock);
-                }
-                order.pop_front();
-            }
-            None
-        };
-        let oldest_large = live_front(large);
-        if prefer_large && oldest_large.is_some() {
-            return large.pop_front().map(|(_, handle)| handle);
-        }
-        let oldest_small = live_front(small);
-        let order = match (oldest_large, oldest_small) {
-            (Some(large_clock), Some(small_clock)) if small_clock < large_clock => small,
-            (Some(_), _) => large,
-            (None, _) => small,
-        };
-        order.pop_front().map(|(_, handle)| handle)
+    fn remove_command_list(&mut self, handle: u64) -> Option<CommandList> {
+        let list = self.command_lists.remove(&handle)?;
+        self.command_list_use.unlink(list.position);
+        self.command_list_use.free.push(list.position);
+        self.command_list_commands -= list.commands.len();
+        Some(list)
     }
 
     fn trim_command_lists(&mut self, list_limit: usize, command_limit: usize, present: u64) {
@@ -1833,7 +1864,7 @@ impl CommandLists {
         // instead considers lists of every size in their use order.
         while self.command_lists.len() > list_limit || self.command_list_commands > command_limit {
             let prefer_large = self.command_lists.len() <= list_limit;
-            let Some(oldest) = self.pop_oldest_command_list_use(prefer_large) else {
+            let Some(oldest) = self.command_list_use.oldest(prefer_large) else {
                 break;
             };
             let list = self
@@ -1843,24 +1874,20 @@ impl CommandLists {
             if list.submissions > 1 {
                 list.submissions = 1;
                 self.command_list_clock += 1;
-                list.last_used = self.command_list_clock;
-                let small = list.small;
-                self.note_command_list_use(oldest, small);
+                self.command_list_use.touch(list, self.command_list_clock);
                 continue;
             }
-            let list = self.command_lists.remove(&oldest).unwrap().commands;
+            let list = self.remove_command_list(oldest).unwrap().commands;
             self.capped_command_lists += 1;
             if debug_var_os("ECHORA_LIST_LOG").is_some()
                 && let Some(bind) = big_vertex_bind(&list)
             {
                 eprintln!("list archived present {present} handle {oldest:#x} bind {bind:x?}");
             }
-            self.command_list_commands -= list.len();
             self.archived_lists
                 .insert(oldest, ArchivedList::pack(&list));
             release_list(list);
         }
-        self.prune_command_list_use();
     }
 }
 
@@ -4120,10 +4147,7 @@ impl Nvn {
             "nvnDeviceFinalizeCommandHandle" => {
                 self.object(this, "Device").map_err(invalid)?;
                 let mut lists = self.lists.lock();
-                if let Some(list) = lists.command_lists.remove(&x[1]) {
-                    lists.command_list_commands -= list.commands.len();
-                    lists.prune_command_list_use();
-                } else if lists.archived_lists.remove(&x[1]).is_none() {
+                if lists.remove_command_list(x[1]).is_none() && lists.archived_lists.remove(&x[1]).is_none() {
                     return Err(invalid(format!("unknown command handle {:#x}", x[1])));
                 }
                 lists.list_recorders.remove(&x[1]);
@@ -14041,10 +14065,7 @@ mod tests {
                 [0, pool, 0, 0, 0, 0, 0, 0],
             ),
         ];
-        nvn.lists
-            .lock()
-            .command_lists
-            .insert(handle, CommandList::new(list, 0));
+        nvn.lists.lock().seed(handle, list);
         guest.memory.write_u64(address + 16, handle).unwrap();
         call(
             &mut nvn,
@@ -14998,13 +15019,7 @@ mod tests {
             assert!(nvn.lists.lock().use_command_list(handle, 0).is_none());
         }
         assert_eq!(nvn.lists.lock().command_list_commands, 0);
-        assert!(
-            nvn.lists
-                .lock()
-                .command_list_use
-                .iter()
-                .all(VecDeque::is_empty)
-        );
+        assert_eq!(nvn.lists.lock().command_list_use.oldest(false), None);
     }
 
     #[test]
@@ -15185,24 +15200,19 @@ mod tests {
         ] {
             let mut nvn = Nvn::default();
             let mut commands = Vec::new();
-            for (clock, handle) in [(1, 10), (2, 20)] {
+            for handle in [10, 20] {
                 commands.push(handle);
-                nvn.lists.lock().command_lists.insert(
+                nvn.lists.lock().seed(
                     handle,
-                    CommandList::new(
-                        vec![Command {
-                            name: "nvnCommandBufferSetScissor",
-                            x: [0, handle, 2, 3, 4, 0, 0, 0],
-                            v: [0; 8],
-                            captured: Vec::new(),
-                            states: StateSnapshots::default(),
-                        }],
-                        clock,
-                    ),
+                    vec![Command {
+                        name: "nvnCommandBufferSetScissor",
+                        x: [0, handle, 2, 3, 4, 0, 0, 0],
+                        v: [0; 8],
+                        captured: Vec::new(),
+                        states: StateSnapshots::default(),
+                    }],
                 );
-                nvn.lists.lock().command_list_use[1].push_back((clock, handle));
             }
-            nvn.lists.lock().command_list_clock = 2;
             let caller = Command {
                 name,
                 x: [0; 8],
@@ -15212,8 +15222,8 @@ mod tests {
             };
             nvn.execute(&caller, &mut guest).unwrap();
             assert_eq!(nvn.render.scissor, Some([20, 2, 3, 4]));
-            assert_eq!(nvn.lists.lock().command_lists[&10].last_used, 3);
-            assert_eq!(nvn.lists.lock().command_lists[&20].last_used, 4);
+            assert_eq!(nvn.lists.lock().last_used(10), 3);
+            assert_eq!(nvn.lists.lock().last_used(20), 4);
 
             nvn.render.scissor = None;
             nvn.pending
@@ -15227,52 +15237,97 @@ mod tests {
                 });
             nvn.run_queue(1, &mut guest, false).unwrap();
             assert_eq!(nvn.render.scissor, Some([20, 2, 3, 4]));
-            assert_eq!(nvn.lists.lock().command_lists[&20].last_used, 5);
-            assert_eq!(nvn.lists.lock().command_lists[&10].last_used, 6);
-            assert_eq!(
-                nvn.lists.lock().pop_oldest_command_list_use(false),
-                Some(20)
-            );
-            assert_eq!(
-                nvn.lists.lock().pop_oldest_command_list_use(false),
-                Some(10)
-            );
-            assert_eq!(nvn.lists.lock().pop_oldest_command_list_use(false), None);
+            assert_eq!(nvn.lists.lock().last_used(20), 5);
+            assert_eq!(nvn.lists.lock().last_used(10), 6);
+            assert_eq!(nvn.lists.lock().command_list_use.oldest(false), Some(20));
             assert_eq!(nvn.lists.lock().command_lists[&10].submissions, 2);
             assert_eq!(nvn.lists.lock().command_lists[&20].submissions, 2);
         }
     }
 
+    impl CommandLists {
+        fn seed(&mut self, handle: u64, commands: Vec<Command>) {
+            self.remove_command_list(handle);
+            self.command_list_clock += 1;
+            self.command_list_commands += commands.len();
+            let list = self
+                .command_list_use
+                .record(handle, commands, self.command_list_clock);
+            self.command_lists.insert(handle, list);
+        }
+
+        fn last_used(&self, handle: u64) -> u64 {
+            self.command_list_use.nodes[self.command_lists[&handle].position].clock
+        }
+    }
+
     #[test]
-    fn command_list_use_pruning_keeps_idle_and_replaced_handles_in_order() {
+    fn command_list_order_recycles_slots_and_keeps_idle_handles() {
         let mut nvn = CommandLists::default();
-        let record = |nvn: &mut CommandLists, handle| {
-            nvn.command_list_clock += 1;
-            nvn.command_lists
-                .insert(handle, CommandList::new(Vec::new(), nvn.command_list_clock));
-            nvn.note_command_list_use(handle, true);
-        };
         for handle in 1..=4 {
-            record(&mut nvn, handle);
+            nvn.seed(handle, vec![]);
         }
         for _ in 0..800 {
             assert!(nvn.use_command_list(2, 0).is_some());
+            nvn.seed(1, vec![]);
         }
-        assert!(
-            nvn.command_list_use
-                .iter()
-                .map(VecDeque::len)
-                .sum::<usize>()
-                < 100
-        );
-        nvn.command_lists.remove(&3);
-        record(&mut nvn, 1);
-        assert!(nvn.use_command_list(2, 0).is_some());
+        assert_eq!(nvn.command_list_use.nodes.len(), 6);
+        nvn.remove_command_list(3);
+        nvn.use_command_list(2, 0).unwrap();
+        for h in [4, 1, 2] {
+            assert_eq!(nvn.command_list_use.oldest(false), Some(h));
+            nvn.remove_command_list(h);
+        }
+        assert_eq!(nvn.command_list_use.oldest(false), None);
+    }
 
-        assert_eq!(nvn.pop_oldest_command_list_use(false), Some(4));
-        assert_eq!(nvn.pop_oldest_command_list_use(false), Some(1));
-        assert_eq!(nvn.pop_oldest_command_list_use(false), Some(2));
-        assert_eq!(nvn.pop_oldest_command_list_use(false), None);
+    #[test]
+    fn command_order_matches_clock_scan_under_mixed_churn() {
+        let mut lists = CommandLists::default();
+        let fixture = Command {
+            name: "nvnCommandBufferSetScissor",
+            x: [0; 8],
+            v: [0; 8],
+            captured: Vec::new(),
+            states: StateSnapshots::default(),
+        };
+        let mut live = std::collections::BTreeMap::new();
+        let mut seed = 12345u32;
+        for clock in 1..=10000 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let handle = u64::from(seed >> 26);
+            match (seed >> 16) % 5 {
+                0 => {
+                    live.remove(&handle);
+                    lists.remove_command_list(handle);
+                }
+                1 | 2 => {
+                    let entry = live.get_mut(&handle);
+                    assert_eq!(lists.use_command_list(handle, 0).is_some(), entry.is_some());
+                    if let Some((_, last)) = entry {
+                        *last = clock;
+                    }
+                }
+                op => {
+                    let small = op == 3;
+                    live.insert(handle, (small, clock));
+                    lists.seed(
+                        handle,
+                        vec![fixture.clone(); if small { 1 } else { SMALL_COMMAND_LIST + 1 }],
+                    );
+                }
+            }
+            for prefer_large in [false, true] {
+                let expected = live
+                    .iter()
+                    .min_by_key(|&(_, &(small, last))| (prefer_large && small, last))
+                    .map(|(&h, _)| h);
+                assert_eq!(lists.command_list_use.oldest(prefer_large), expected);
+            }
+            let order = &lists.command_list_use;
+            assert_eq!(order.nodes.len(), live.len() + order.free.len() + 2);
+            assert!(order.nodes.len() <= 66);
+        }
     }
 
     #[test]
@@ -15294,12 +15349,7 @@ mod tests {
         };
         let mut nvn = CommandLists::default();
         let record = |nvn: &mut CommandLists, handle, count| {
-            nvn.command_list_clock += 1;
-            nvn.command_list_commands += count;
-            let list = CommandList::new(vec![fixture.clone(); count], nvn.command_list_clock);
-            let small = list.small;
-            nvn.command_lists.insert(handle, list);
-            nvn.note_command_list_use(handle, small);
+            nvn.seed(handle, vec![fixture.clone(); count]);
         };
         for handle in 1..=4 {
             record(&mut nvn, handle, 3);
@@ -15309,7 +15359,7 @@ mod tests {
         assert_eq!(nvn.command_list_commands, 12);
         assert_eq!(nvn.command_list_clock, 5);
         assert!(nvn.archived_lists.contains_key(&5));
-        assert_eq!(nvn.command_lists[&1].last_used, 1);
+        assert_eq!(nvn.last_used(1), 1);
 
         // The small lists have exceeded the command budget by themselves.
         // A reused list gets a second chance, and the next oldest remains

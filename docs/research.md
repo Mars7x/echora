@@ -2588,6 +2588,53 @@ interval exceeded the 60 Hz budget. All seven runs finished without
 device loss, skipped GPU operations, stale submissions or sync
 timeouts. Both checkpoint checksums matched.
 
+### Command list eviction without cache scans
+
+Recording and replay share a lock on the command list cache. Previously
+each submission added an entry to one of two queues. Once their combined
+length exceeded twice the number of live lists plus 256, the caller
+checked every entry against the handle map while holding the lock.
+A single idle handle could keep older entries in the queue.
+
+Each live handle now has one reusable slot. Recording and replay move
+that slot to the tail of its size class. Finalizing, replacing or
+archiving a handle returns its slot to a free list. Command pressure
+still favors evicting large lists, handle pressure compares both queues
+by age, and reused lists still get a second chance.
+
+An isolated optimized Rust benchmark populated 58,536 six-command lists
+and timed 8,192 batches of 512 cache hits. Each lookup advanced by 97
+handles modulo the working set, cloned the command reference and dropped
+it. The test ran twice per build in old/new/new/old order.
+
+| Working set | Build | Total ms | Median batch µs | p99 µs | Slowest batch µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2,048 | Previous | 107–108 | 8 | 15–16 | 748–803 |
+| 2,048 | Indexed queues | 76–79 | 9 | 12–13 | 18–32 |
+| 58,536 | Previous | 127–129 | 9 | 16–17 | 676–710 |
+| 58,536 | Indexed queues | 86–89 | 10 | 14–15 | 26–44 |
+
+The median batch cost rose slightly. Removing the intermittent scans
+reduced total time and the longest observed pauses. This test isolates
+cache hits and excludes contention, recording and Vulkan work.
+
+The same release build ran both saved routes on Radeon.
+
+| Route | FPS | p95 ms | Draws | Replay ms/frame | Shared ranges/submit | Guest instructions (billions) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 22.647 | 62.854 | 1,095,506 | 28.762 | 137 | 35.542 |
+| Room | 23.559 | 48.688 | 1,375,595 | 20.896 | 99 | 62.721 |
+
+The first 100 forest intervals averaged 16.041 FPS and the remaining
+700 averaged 24.063 FPS. Compared with the previous forest repeat,
+replay fell by 0.418 ms per frame. Room replay rose by 0.416 ms.
+The workloads differed and neither result establishes a frame rate
+gain. Forest draw recording alone took 16.704 ms per frame. All 2,400
+intervals exceeded the 60 Hz budget. Both runs finished without device
+loss, skipped GPU operations, stale submissions or sync timeouts.
+The checkpoint checksums matched. The intermittent Radeon fault
+remains unconfirmed as fixed.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
