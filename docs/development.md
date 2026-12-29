@@ -705,9 +705,11 @@ ECHORA_GPU=1 cargo test --offline --locked \
 ```
 
 Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib adjacent_reports_use_history`
-to check a mixture of adjacent and isolated reports. The test removes
-the middle ID on its second pass and verifies that replay copies the
-whole batch from the mirror.
+to check a mixture of adjacent and isolated reports both with queued
+work and after a flush. Each case runs with intact history and then
+with the middle ID removed. The latter must copy the whole batch from
+the mirror. To reproduce the [completed report comparison](research.md#looking-up-completed-reports-once),
+omit the GPU crate optimization override in the benchmark above.
 
 To measure [pending report lookups](research.md#looking-up-pending-visibility-reports)
 on a device with buffer addresses, run the command below. Each row gives

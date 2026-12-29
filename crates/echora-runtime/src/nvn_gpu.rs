@@ -9983,6 +9983,11 @@ impl Nvn {
 
         // The common layout has a gap between reports. Adjacent reports
         // merge into a single dirty range but still have independent IDs.
+        // Before waiting for outstanding work, check that all reports
+        // exist. Otherwise record the mirror reads in the same submission.
+        // Once the queue has finished, gathering the results can perform
+        // the lookup and fall back without introducing another wait.
+        let pending = backend.renderer.recorded_serial() > backend.renderer.completed_serial();
         let mut adjacent = false;
         let counters = batches.iter().all(|(base, ranges)| {
             let pool = &backend.resident[base];
@@ -9990,14 +9995,15 @@ impl Nvn {
                 && ranges.iter().all(|&(offset, length)| {
                     let start = base + offset;
                     if length == 16 {
-                        return pool.reports.contains_key(&start);
+                        return !pending || pool.reports.contains_key(&start);
                     }
                     adjacent = true;
                     length.is_multiple_of(16)
                         && length / 16 <= pool.reports.len() as u64
-                        && (start..start + length)
-                            .step_by(16)
-                            .all(|at| pool.reports.contains_key(&at))
+                        && (!pending
+                            || (start..start + length)
+                                .step_by(16)
+                                .all(|at| pool.reports.contains_key(&at)))
                 })
         });
         let reports = if counters {
@@ -25939,7 +25945,7 @@ mod replay_input_wait_tests {
             memory: GuestMemory::Checked(&mut memory),
             counter: None,
         };
-        for pass in 0..2 {
+        for pass in 0..4 {
             for offset in [32, 0, 16, 64] {
                 nvn.gpu_samples_reset().unwrap();
                 assert!(
@@ -25947,7 +25953,12 @@ mod replay_input_wait_tests {
                         .unwrap()
                 );
             }
-            if pass == 1 {
+            if pass >= 2 {
+                let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
+                renderer.flush().unwrap();
+                assert_eq!(renderer.recorded_serial(), renderer.completed_serial());
+            }
+            if pass % 2 == 1 {
                 // A missing middle ID must send the entire request to the mirror.
                 nvn.gpu
                     .as_mut()
@@ -25967,10 +25978,13 @@ mod replay_input_wait_tests {
                 );
             }
             let backend = nvn.gpu.as_ref().unwrap();
-            assert_eq!(backend.stat_value("stat: resident readback batches"), pass);
+            assert_eq!(
+                backend.stat_value("stat: resident readback batches"),
+                pass.div_ceil(2)
+            );
             assert_eq!(
                 backend.stat_value("stat: resident ranges from completed sample reports"),
-                2
+                2 * (pass / 2 + 1)
             );
         }
     }

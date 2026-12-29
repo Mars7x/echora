@@ -171,6 +171,10 @@ and [copying results back](docs/research.md#copying-completed-reports-back)
 got faster in isolated tests. [Adjacent visibility reports](docs/research.md#adjacent-visibility-reports)
 can now share a single write to guest memory. Copying 512 adjacent reports
 took 7.20 µs on software Vulkan, down from 24.66 µs.
+In a separate test, [looking up completed reports once](docs/research.md#looking-up-completed-reports-once)
+saved 4.8–5.7% of copy time for spaced reports and 16.1% for adjacent
+reports after the GPU finished.
+
 [Reusing unchanged guest memory mappings](docs/research.md#reusing-the-guest-memory-index)
 cut the time to replay 400,000 recorded forest lookups from 4.38 to
 2.47 ms, including index updates. [Pool release](docs/research.md#releasing-imported-buffer-ranges)

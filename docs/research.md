@@ -5149,6 +5149,32 @@ recovered all 815,046 ranges from history with no readback batches.
 There is no evidence that adjacent reports dominated that route or that
 these savings translate directly to higher FPS.
 
+### Looking up completed reports once
+
+When work is outstanding, checking each report ID before waiting lets
+Echora queue a read from the GPU mirror in the same submission if any
+ID is missing. Once the queue has finished, that check duplicates the
+lookup that collects each count and timestamp. Echora now skips the
+first lookup in that case. It still gathers all results before writing
+guest memory. A missing or expired ID sends the whole batch to the mirror.
+
+The [copy benchmark](development.md#testing-visibility-counter-order)
+compared this change with `d6d9465` on one CPU using Lavapipe. Only
+the runtime crate used optimization level 3. After two warmup pairs,
+12 pairs alternated execution order. Each run verified every timestamp
+and reported the median of 41 batches of 512 reports after a flush.
+
+| Spacing in bytes | Recording stride | Before (µs) | After (µs) | Median paired reduction |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 1 | 13.88 | 13.24 | 5.3% |
+| 32 | 47 | 14.08 | 13.45 | 4.8% |
+| 32 | 511 | 13.99 | 13.19 | 5.7% |
+| 16 | 1 | 9.65 | 8.12 | 16.1% |
+
+All 12 pairs improved in every case. The saved profiles count ranges
+recovered from history but do not distinguish how often the queue had
+already finished. Gameplay impact remains unmeasured.
+
 ### Storage buffer offset alignment
 
 NVN starts storage bindings at a 16-byte guest boundary. Vulkan applies
