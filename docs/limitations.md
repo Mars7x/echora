@@ -228,8 +228,10 @@ synthetic fixtures and runs without the game files.
   [present 3,314](research.md#forest-device-loss-before-the-timing-window)
   before the measured window. A texture lookup experiment also failed
   during loading at [present 2,704](research.md#buffer-lifetime-during-draw-preparation).
-  We reverted both experiments. The buffer lifetime fix has software
-  Vulkan coverage and awaits Radeon gameplay verification. A separate
+  We reverted both experiments. The lifetime tests passed on Radeon and
+  software Vulkan. Both [guarded routes](research.md#radeon-checks-after-the-buffer-lifetime-fix)
+  completed without recording a buffer retirement during binding
+  preparation in either timing window. A separate
   regression test now checks the full
   last page of a short GPU-only pool on Radeon. Another checks that
   [recorded draws keep their page mappings](research.md#page-mappings-before-submission)

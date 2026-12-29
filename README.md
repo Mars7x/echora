@@ -96,8 +96,9 @@ Two builds encountered a [Radeon GPU memory fault](docs/research.md#private-pool
 at forest present 3,893. A [third failure during load](docs/research.md#forest-device-loss-before-the-timing-window)
 occurred at present 3,314. A [fourth fault](docs/research.md#buffer-lifetime-during-draw-preparation)
 occurred at 2,704. Echora now holds replaced buffers while a draw or
-dispatch prepares its inputs. Software Vulkan tests cover the lifetime
-fix. The cause of the Radeon faults remains open. The
+dispatch prepares its inputs. Both [guarded Radeon runs](docs/research.md#radeon-checks-after-the-buffer-lifetime-fix)
+completed. Neither timed window exercised the fix, so the cause of
+the Radeon faults remains open. The
 [page table check](docs/development.md#checking-gpu-page-mappings)
 can stop a diagnostic run if a new table points outside known allocations.
 [Both saved routes](docs/research.md#page-table-checks-on-radeon) completed

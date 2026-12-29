@@ -2463,8 +2463,24 @@ The renderer now holds these buffers until it can retire them with
 the consumer's slot. A second test covers an import superseded during
 preparation and an idle flush. The [tests and counter](development.md#buffer-lifetime-during-command-preparation)
 track this specific lifetime issue. The failed run does not establish
-that it caused the Radeon fault. The corrected build still needs
-both saved routes on Radeon.
+that it caused the Radeon fault. The follow-up runs are below.
+
+### Radeon checks after the buffer lifetime fix
+
+Both lifetime tests passed on the RX 9070 XT at `60a9209`. We ran the
+room then the forest with page checks and top-of-pipe progress markers
+inside rendering passes. Both routes finished without device loss,
+skipped GPU operations, stale submissions or sync timeouts.
+
+| Route | Diagnostic FPS | Page tables checked / built | Buffers held during preparation |
+| --- | ---: | ---: | ---: |
+| Room | 22.801 | 1,631 / 1,631 | 0 |
+| Forest | 21.003 | 997 / 997 | 0 |
+
+These counters cover the timing windows. The profiling reset discards
+the loading phase, including presents 2,704 and 3,314 where two earlier
+runs failed. A clean run cannot establish whether the fix prevented
+a failure there. Leave diagnostics off for performance comparisons.
 
 ### Where the image memory went
 
