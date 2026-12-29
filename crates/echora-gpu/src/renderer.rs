@@ -4410,12 +4410,18 @@ impl Renderer {
             }
         };
         for index in 0..self.spares.len() {
-            if self.spares[index].in_flight && signaled(self, &self.spares[index])? {
-                self.swap_with(index);
-                let finished = self.finish_current(true);
-                self.swap_with(index);
-                finished?;
+            if !self.spares[index].in_flight {
+                continue;
             }
+            // Spares are oldest first. The queue can advance between probes.
+            // Retiring a later slot would let wait_for skip earlier readbacks.
+            if !signaled(self, &self.spares[index])? {
+                return Ok(());
+            }
+            self.swap_with(index);
+            let finished = self.finish_current(true);
+            self.swap_with(index);
+            finished?;
         }
         if self.slot.in_flight && signaled(self, &self.slot)? {
             self.finish_current(true)?;
@@ -14748,6 +14754,44 @@ mod submission_timeline_tests {
         let stats = renderer.take_stats();
         assert!(!stats.contains_key("stat: slot reuse ns submitter"));
         assert!(!stats.contains_key("stat: slot reuse ns fence"));
+    }
+
+    #[test]
+    fn fence_poll_does_not_skip_an_earlier_read() {
+        let Ok(gpu) = Gpu::new() else {
+            return;
+        };
+        let mut renderer = Renderer::new(gpu).unwrap();
+        renderer.resident_buffer(1, 4).unwrap();
+        let tokens = [0x11, 0x22].map(|byte| {
+            renderer.upload_resident(1, 0, &[byte; 4]).unwrap();
+            let token = renderer.read_resident(1, 0, 4).unwrap();
+            renderer.submit_frame().unwrap();
+            token
+        });
+        if let Some(submitter) = &renderer.submitter {
+            submitter.progress.wait(submitter.handed).unwrap();
+        }
+        let last = renderer.recorded_serial();
+        let before = renderer.completed_serial();
+        // Simulate the queue finishing between the first and second probes.
+        let first = std::cell::Cell::new(true);
+        renderer
+            .poll_completed_fences(|device, fence| {
+                if first.replace(false) {
+                    return Ok(false);
+                }
+                // SAFETY: the submitter released the live fence before polling.
+                unsafe { device.wait_for_fences(&[fence], true, u64::MAX)? };
+                Ok(true)
+            })
+            .unwrap();
+        assert!(!first.get());
+        assert_eq!(renderer.completed_serial(), before);
+        renderer.wait_for(last).unwrap();
+        let reads = renderer.take_reads(&tokens);
+        assert_eq!(reads[&tokens[0]], [0x11; 4]);
+        assert_eq!(reads[&tokens[1]], [0x22; 4]);
     }
 
     #[test]

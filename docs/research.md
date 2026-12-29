@@ -2999,6 +2999,37 @@ All ten runs including the slot comparison finished without device
 loss, skipped GPU operations, stale submissions or sync timeouts.
 Both saves retained their checksums.
 
+### Collecting readbacks in submission order
+
+A nonblocking fence poll can see the first submission still running
+and the next one already done if the GPU catches up between the two
+probes. Previously the renderer collected the second readback and
+advanced the completed serial past the first. A subsequent wait for
+either serial could then return with the first readback still pending.
+
+The regression test submits two different four-byte values and queues
+a read after each write. It reports the first fence as pending and
+waits for any subsequent probe to signal. Before the fix the completed
+serial jumped from zero to two. Polling now stops at the first pending
+submission. Waiting for the second serial then returns both values in
+their original tokens. The test also passed on Radeon. We have no
+evidence that this race caused the earlier device losses.
+
+Radeon runs with page checks and asynchronous 160×90 capture enabled
+gave the following results. Guest execution and replay can overlap.
+
+| Route | FPS | p95 ms | Guest thread 85 ms/frame | Replay ms/frame | Tables checked |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 22.304 | 63.829 | 26.692 | 29.495 | 915 of 915 |
+| Room | 23.303 | 46.739 | 24.803 | 20.918 | 1,607 of 1,607 |
+
+The first 100 forest frames averaged 16.067 FPS and the next 700
+averaged 23.613 FPS. No interval on either route met the 60 Hz budget.
+Both runs completed without device loss, skipped operations, stale
+submissions or sync timeouts. None of the 2,400 captures triggered the
+blackout or tile flash checks. The largest forest dip again occurred
+at present 3,888. Both checkpoint checksums matched.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

@@ -137,7 +137,10 @@ completed. A [loading profile](docs/research.md#replay-costs-and-buffer-retireme
 recorded one forest submission while buffers were held.
 [Texture views now survive intervening submissions](docs/research.md#texture-view-lifetime-during-command-preparation)
 as well. The room load recorded one submission while replaced textures
-were held. The cause of the Radeon faults remains open. The
+were held. [Fence polling](docs/research.md#collecting-readbacks-in-submission-order)
+now collects deferred reads in submission order, even when the GPU
+finishes several batches during a poll. The cause of the Radeon faults
+remains open. The
 [page table check](docs/development.md#checking-gpu-page-mappings)
 can stop a diagnostic run if a new table points outside known allocations.
 [Both saved routes](docs/research.md#page-table-checks-on-radeon) completed
