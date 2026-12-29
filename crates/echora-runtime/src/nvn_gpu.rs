@@ -1622,6 +1622,22 @@ impl Backend {
         Ok(())
     }
 
+    /// Whether GPU writes not yet in guest memory overlap `range` (what
+    /// `resolve_storage` would bring back there).
+    fn gpu_writes_pending(&self, range: &std::ops::Range<u64>) -> bool {
+        let overlaps =
+            |written: &std::ops::Range<u64>| written.start < range.end && range.start < written.end;
+        if self.in_place_writes.iter().any(overlaps)
+            || self
+                .pending_storage
+                .iter()
+                .any(|(_, guest, ..)| overlaps(guest))
+        {
+            return true;
+        }
+        self.resident_writes_pending(range)
+    }
+
     /// Whether a resident GPU copy holds bytes newer than guest memory
     /// anywhere in this range.
     fn resident_writes_pending(&self, range: &std::ops::Range<u64>) -> bool {
@@ -5014,7 +5030,8 @@ impl Nvn {
         // but all its bindings still resolve to the same source and sampler.
         self.evict_bindings();
         let key = self.pool_list_stamp(nvn);
-        if let Some(mut cached) = self.pool_entry_cache.remove(&nvn) {
+        let (mut handles, mut extra) = if let Some(mut cached) = self.pool_entry_cache.remove(&nvn)
+        {
             let previous = cached.stamp;
             if cached.additional == additional
                 && (previous.0, previous.2, previous.3) == (key.0, key.2, key.3)
@@ -5063,9 +5080,14 @@ impl Nvn {
                     backend.stat(name, 1);
                 }
             }
-        }
-        let stage = u64::from(nvn);
-        let mut handles: Vec<u64> = self.render.bound_textures.handles(stage).collect();
+            // The renderer can still hold the old entries. Only the private
+            // handle arrays are available for reuse.
+            (cached.handles, cached.additional)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        handles.clear();
+        handles.extend(self.render.bound_textures.handles(u64::from(nvn)));
         handles.extend_from_slice(additional);
         // A dynamically indexed shader can read slot zero even if no stage
         // binding listed it. Preserve an explicit registration over the default.
@@ -5099,11 +5121,13 @@ impl Nvn {
         // the loop, so any such change has it checked or made again.
         let started = self.pool_list_stamp(nvn);
         let mut entries = Vec::with_capacity(handles.len());
-        let mut resolved_handles = Vec::with_capacity(handles.len());
         let mut cacheable = true;
-        for handle in handles {
+        for index in 0..handles.len() {
+            let handle = handles[index];
+            // Compact in place. An unresolved handle leaves the output
+            // index unchanged so the next handle replaces it.
+            handles[entries.len()] = handle;
             if self.is_default_null_texture(handle) {
-                resolved_handles.push(handle);
                 entries.push(echora_gpu::pool::PoolEntry {
                     texture: 0,
                     sampler: (handle >> echora_shader_abi::SAMPLER_INDEX_SHIFT & 0xfff) as u32,
@@ -5113,7 +5137,6 @@ impl Nvn {
                 continue;
             }
             if let Some((source, sampler_state, _)) = self.memoized_binding(handle) {
-                resolved_handles.push(handle);
                 entries.push(echora_gpu::pool::PoolEntry {
                     texture: (handle & u64::from(echora_shader_abi::TEXTURE_INDEX_MASK)) as u32,
                     sampler: (handle >> echora_shader_abi::SAMPLER_INDEX_SHIFT & 0xfff) as u32,
@@ -5135,7 +5158,6 @@ impl Nvn {
             let (_, memoized) =
                 self.remember_binding(handle, texture, source.clone(), sampler_state, storage);
             cacheable &= memoized;
-            resolved_handles.push(handle);
             entries.push(echora_gpu::pool::PoolEntry {
                 texture: (handle & u64::from(echora_shader_abi::TEXTURE_INDEX_MASK)) as u32,
                 sampler: (handle >> echora_shader_abi::SAMPLER_INDEX_SHIFT & 0xfff) as u32,
@@ -5151,13 +5173,16 @@ impl Nvn {
                 .stat("stat: pool entry lists changed while made", 1);
         }
         if cacheable {
+            handles.truncate(list.len());
+            extra.clear();
+            extra.extend_from_slice(additional);
             self.pool_entry_cache.insert(
                 nvn,
                 super::CachedPoolEntries {
                     stamp: started,
                     entries: list.clone(),
-                    handles: resolved_handles,
-                    additional: additional.to_vec(),
+                    handles,
+                    additional: extra,
                 },
             );
         }
@@ -9042,7 +9067,7 @@ impl Nvn {
     ) -> Option<T> {
         let now = self.gpu_writes_now();
         let frame = self.presented_frames;
-        let entry = self.binding_memo.1.get(&handle)?;
+        let entry = self.binding_memo.1.get_mut(&handle)?;
         // The common case: checked at this present and GPU-write generation.
         if entry.present == frame && entry.gpu_writes == now {
             return Some(read(entry));
@@ -9058,16 +9083,15 @@ impl Nvn {
             return None;
         }
         if entry.gpu_writes != now
-            && entry.backing.as_ref().is_some_and(|backing| {
-                backing
-                    .pieces()
-                    .iter()
-                    .any(|(_, range)| self.gpu_writes_pending(range))
-            })
+            && let Some(backing) = &entry.backing
+            && let Some(backend) = &self.gpu
+            && backing
+                .pieces()
+                .iter()
+                .any(|(_, range)| backend.gpu_writes_pending(range))
         {
             return None;
         }
-        let entry = self.binding_memo.1.get_mut(&handle)?;
         entry.gpu_writes = now;
         entry.present = frame;
         Some(read(entry))
@@ -9239,23 +9263,10 @@ impl Nvn {
         });
     }
 
-    /// Whether GPU writes not yet in guest memory overlap `range` (what
-    /// `resolve_storage` would bring back there).
     fn gpu_writes_pending(&self, range: &std::ops::Range<u64>) -> bool {
-        let Some(backend) = self.gpu.as_ref() else {
-            return false;
-        };
-        let overlaps =
-            |written: &std::ops::Range<u64>| written.start < range.end && range.start < written.end;
-        if backend.in_place_writes.iter().any(overlaps)
-            || backend
-                .pending_storage
-                .iter()
-                .any(|(_, guest, ..)| overlaps(guest))
-        {
-            return true;
-        }
-        backend.resident_writes_pending(range)
+        self.gpu
+            .as_ref()
+            .is_some_and(|backend| backend.gpu_writes_pending(range))
     }
 
     /// Submission covering possible page-table writes to a mapped input.
@@ -24146,6 +24157,67 @@ mod pool_tests {
     }
 
     #[test]
+    #[ignore = "manual texture pool list benchmark"]
+    fn pool_list_cost() {
+        let mut nvn = Nvn {
+            gpu: Some(Backend::create(None).unwrap().expect("requires Vulkan")),
+            gpu_checked: true,
+            ..Nvn::default()
+        };
+        let mut cpu = echora_guest::cpu::Cpu::default();
+        let mut memory = echora_guest::memory::Memory::new(1 << 39);
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        for handle in 1..=10 {
+            nvn.binding_memo.1.insert(
+                handle,
+                memo_binding(
+                    handle,
+                    TextureSource::Target(handle),
+                    Some(TextureBacking::linear(4096 * handle, 4096)),
+                ),
+            );
+            if handle <= 8 {
+                nvn.render
+                    .bound_textures
+                    .insert((0, handle - 1), [handle, 0, 0]);
+            }
+        }
+        nvn.gpu.as_mut().unwrap().in_place_writes.push(0..4096);
+        for mode in ["reuse", "write", "rebind"] {
+            let mut times = [0; 9];
+            const CALLS: u64 = 8192;
+            for elapsed in &mut times {
+                let mut sum = 0;
+                let start = std::time::Instant::now();
+                for i in 0..CALLS {
+                    let extra = match mode {
+                        "write" => {
+                            nvn.gpu.as_mut().unwrap().gpu_writes += 1;
+                            9
+                        }
+                        "rebind" => 9 + i % 2,
+                        _ => 9,
+                    };
+                    let list = nvn.pool_entries(&mut core, 0, &[extra]).unwrap();
+                    assert_eq!(list.len(), 9);
+                    sum += u64::from(list[8].texture);
+                }
+                *elapsed = start.elapsed().as_nanos();
+                assert_eq!(
+                    sum,
+                    9 * CALLS + if mode == "rebind" { CALLS / 2 } else { 0 }
+                );
+            }
+            times.sort_unstable();
+            println!("pool-list {mode} {:.2}", times[4] as f64 / CALLS as f64);
+        }
+    }
+
+    #[test]
     fn pool_list_is_reused_only_while_bindings_stay_current() {
         let Ok(Some(backend)) = Backend::create(None) else {
             return;
@@ -24203,8 +24275,20 @@ mod pool_tests {
         assert_eq!(including_dynamic[1].texture, dynamic as u32);
         let same = nvn.pool_entries(&mut core, 0, &[dynamic]).unwrap();
         assert!(Arc::ptr_eq(&including_dynamic, &same));
+        // Only 19 and 20 resolve. An earlier missing handle must not shift
+        // the handles associated with the two entries during revalidation.
+        let additional = [3, dynamic, dynamic, 21];
+        let compact = nvn.pool_entries(&mut core, 0, &additional).unwrap();
+        assert_eq!(nvn.pool_entry_cache[&0].handles, [handle, dynamic]);
+        assert_eq!(nvn.pool_entry_cache[&0].additional, additional);
+        nvn.gpu.as_mut().unwrap().gpu_writes += 1;
+        let checked = nvn.pool_entries(&mut core, 0, &additional).unwrap();
+        assert!(Arc::ptr_eq(&compact, &checked));
         let static_only = nvn.pool_entries(&mut core, 0, &[]).unwrap();
         assert_eq!(static_only.len(), 1);
+        assert_eq!(nvn.pool_entry_cache[&0].handles, [handle]);
+        assert!(nvn.pool_entry_cache[&0].additional.is_empty());
+        assert_eq!(compact[1].texture, dynamic as u32);
 
         let backend = nvn.gpu.as_mut().unwrap();
         backend.in_place_writes.push(4096..4100);

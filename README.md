@@ -81,6 +81,10 @@ binds per command.
 Replay [reuses storage for texture pool lists](docs/research.md#reusing-texture-pool-list-storage)
 and releases the references after each draw, including interrupted draws.
 
+In a CPU test with nine textures, [rechecking a list after unrelated GPU
+writes](docs/research.md#rechecking-texture-bindings) took 8.8% less time.
+Rebuilding it with a different handle took 21.6% less time.
+
 Echora also [remembers vertex layouts](docs/research.md#remembering-parsed-vertex-layouts)
 across draws. In a CPU test cycling through 48 layouts, preparing three
 attributes took 34 ns per draw, down from 352 ns.

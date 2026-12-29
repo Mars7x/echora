@@ -104,6 +104,23 @@ Run `cargo test -p echora-runtime --lib clearing_draw_bindings` to check
 that an interrupted draw releases its texture pool lists and keeps the
 outer vector's capacity.
 
+### Timing texture pool lists
+
+Run the following with a Vulkan driver available. Lavapipe works for
+both tests. The benchmark times CPU replay without submitting draws.
+
+```sh
+ECHORA_GPU=1 cargo test --offline --locked -p echora-runtime --lib pool_list_is_reused
+ECHORA_GPU=1 cargo test --offline --locked \
+  --config 'profile.test.package.echora-runtime.opt-level=3' \
+  --config 'profile.test.package.echora-gpu.opt-level=3' \
+  -p echora-runtime --lib pool_list_cost -- --ignored --nocapture
+```
+
+The three rows give median nanoseconds per list with unchanged bindings,
+an unrelated pending write and a changing ninth handle. The regression
+test also checks missing handles, duplicates and overlapping writes.
+
 ### Timing indexed draws
 
 Use the same Vulkan driver for both builds. Run without validation

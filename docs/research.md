@@ -1742,6 +1742,32 @@ nonempty entries, moving the full binding state and rendering. The
 [vertex table experiment](#reusing-vertex-input-tables) remains reverted.
 Gameplay impact is unmeasured.
 
+### Rechecking texture bindings
+
+The forest profile recorded 4,669,830 texture binding cache hits and
+518,460 misses across 800 frames. After a GPU write, replay now checks
+the pending ranges and updates the cached binding in one lookup.
+If the write overlaps the texture, replay still resolves the binding
+again. When a stage needs a new list, it reuses the two private handle
+arrays and removes unresolved handles in place. Earlier draws retain
+their shared entries.
+
+The [pool list benchmark](development.md#timing-texture-pool-lists) uses
+eight fixed handles and one additional handle. We compared against
+`eec92c4` with Lavapipe on one CPU, alternating order for 12 pairs
+after two warm-up pairs. Each run used nine passes of 8,192 calls and
+checked the list length and sum of final texture IDs.
+
+| Operation | Previous median ns | Revised median ns | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Reuse an unchanged list | 24.24 | 23.94 | 8/12 |
+| Recheck after an unrelated GPU write | 236.70 | 216.22 | 12/12 |
+| Alternate the ninth handle | 504.38 | 395.05 | 12/12 |
+
+The median paired reductions were 8.8% for rechecks and 21.6% for
+changing handles. These are CPU costs for synthetic bindings. The
+profile counts include other paths, and gameplay impact remains unmeasured.
+
 ### Reusing vertex input tables
 
 In a diagnostic forest run starting at present 3,800, 942,157 of the
