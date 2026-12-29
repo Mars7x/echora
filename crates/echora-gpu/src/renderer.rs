@@ -5350,18 +5350,21 @@ impl Renderer {
                 .retire(&mut self.slot, (buffer, memory));
             return Ok(None);
         };
-        let (replaced, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.addressed)
-            .into_iter()
-            .partition(|entry| {
-                entry.file == file
-                    && start <= entry.start
-                    && entry.start + entry.size <= start + span
-            });
-        self.addressed = kept;
-        if !replaced.is_empty() {
-            self.stat("stat: page-table spans joined", replaced.len() as u64);
+        // Only starts inside the new span can be completely covered.
+        // Keep the sorted allocation and the order of surviving aliases.
+        let first = self.addressed.partition_point(|entry| entry.start < start);
+        let after = self
+            .addressed
+            .partition_point(|entry| entry.start < start + span);
+        let previous = self.superseded.len();
+        self.superseded
+            .extend(self.addressed.extract_if(first..after, |entry| {
+                entry.file == file && entry.start + entry.size <= start + span
+            }));
+        let joined = self.superseded.len() - previous;
+        if joined != 0 {
+            self.stat("stat: page-table spans joined", joined as u64);
         }
-        self.superseded.extend(replaced);
         let at = self.addressed.partition_point(|entry| entry.start <= start);
         self.addressed.insert(
             at,
@@ -5542,7 +5545,10 @@ impl Renderer {
     /// Stop sharing a backing file's range `[offset, offset + length)`:
     /// its pages may be released (a udmabuf would keep the old ones).
     pub fn release_file_range(&mut self, file: i32, offset: u64, length: u64) {
-        let end = offset + length;
+        if length == 0 {
+            return;
+        }
+        let end = offset.saturating_add(length);
         self.packed.retain(|group| {
             if group.file != file {
                 return true;
@@ -5569,11 +5575,17 @@ impl Renderer {
                 true
             }
         });
-        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.addressed)
-            .into_iter()
-            .partition(|entry| entry.overlaps(file, offset, end));
-        self.addressed = kept;
-        for entry in gone {
+        // The live imports are sorted by file offset and capped at
+        // MAX_SHARED_SPAN. Keep their allocation across pool recreation.
+        let earliest = offset.saturating_sub(MAX_SHARED_SPAN);
+        let first = self
+            .addressed
+            .partition_point(|entry| entry.start < earliest);
+        let after = self.addressed.partition_point(|entry| entry.start < end);
+        for entry in self
+            .addressed
+            .extract_if(first..after, |entry| entry.overlaps(file, offset, end))
+        {
             if let Some(map) = &mut self.fault_map {
                 map.retire("import", entry.address, entry.size, self.flushes);
             }
@@ -5585,11 +5597,10 @@ impl Renderer {
         }
         // Joined-away spans of the range keep old pages too: the table is
         // built whole before more work is recorded.
-        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.superseded)
-            .into_iter()
-            .partition(|entry| entry.overlaps(file, offset, end));
-        self.superseded = kept;
-        for entry in gone {
+        for entry in self
+            .superseded
+            .extract_if(.., |entry| entry.overlaps(file, offset, end))
+        {
             if let Some(map) = &mut self.fault_map {
                 map.retire("import", entry.address, entry.size, self.flushes);
             }
@@ -5597,13 +5608,10 @@ impl Renderer {
             self.binding_retirements
                 .retire(&mut self.slot, (entry.buffer, entry.memory));
         }
-        let (dropped, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.shared)
-            .into_iter()
-            .partition(|&((backing, start, span), _, _)| {
-                backing == file && start < end && offset < start + span
-            });
-        self.shared = kept;
-        for ((_, _, span), buffer, memory) in dropped {
+        for ((_, _, span), buffer, memory) in self.shared.extract_if(.., |entry| {
+            let (backing, start, span) = entry.0;
+            backing == file && start < end && offset < start + span
+        }) {
             self.shared_bytes -= span;
             self.binding_retirements
                 .retire(&mut self.slot, (buffer, memory));
@@ -11753,6 +11761,69 @@ mod tests {
         let mut actual = vec![0; expected.len()];
         backing.read_exact_at(&mut actual, 0).unwrap();
         assert_eq!(actual.iter().zip(&expected).position(|(a, b)| a != b), None);
+    }
+
+    #[test]
+    fn releasing_part_of_an_import_preserves_neighbors_and_holds_bindings() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        if !renderer.gpu.buffer_device_address {
+            return;
+        }
+        let page = 4096;
+        let mut storage = |key, file, start| {
+            renderer.resident_buffer(key, page).unwrap();
+            let (buffer, memory, size) = renderer.resident.remove(&key).unwrap();
+            renderer.report_buffers.remove(&buffer);
+            AddressedSpan {
+                file,
+                start,
+                size,
+                buffer,
+                memory,
+                address: renderer.buffer_address(buffer).unwrap(),
+                #[cfg(target_os = "linux")]
+                imported: 0,
+            }
+        };
+        let left = storage(1, 7, 0);
+        let middle = storage(2, 7, page);
+        let alias = storage(3, 8, page);
+        let right = storage(4, 7, 2 * page);
+        let old = storage(5, 7, page);
+        let shared = storage(6, 7, page);
+        renderer.addressed.extend([left, middle, alias, right]);
+        renderer.superseded.push(old);
+        renderer
+            .shared
+            .push(((7, page, page), shared.buffer, shared.memory));
+        renderer.shared_bytes = page;
+        let allocation = renderer.addressed.as_ptr();
+        renderer.begin_buffer_bindings();
+        renderer.release_file_range(7, page + 8, 0);
+        assert_eq!(renderer.addressed.len(), 4);
+        renderer.release_file_range(7, page + 8, page - 8);
+        assert_eq!(renderer.addressed.as_ptr(), allocation);
+        assert_eq!(
+            renderer
+                .addressed
+                .iter()
+                .map(|s| s.buffer)
+                .collect::<Vec<_>>(),
+            [left.buffer, alias.buffer, right.buffer]
+        );
+        assert_eq!(renderer.superseded_spans(), (0, 0, true));
+        assert_eq!(renderer.shared_bytes, 0);
+        assert!(renderer.shared.is_empty());
+        renderer.flush().unwrap();
+        assert_eq!(
+            renderer.binding_retirements.held,
+            [middle, old, shared].map(|s| (s.buffer, s.memory))
+        );
+        renderer.end_buffer_bindings();
+        renderer.flush().unwrap();
+        assert!(renderer.slot.retired_buffers.is_empty());
     }
 
     #[test]

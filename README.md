@@ -43,7 +43,8 @@ preserve the mapping order of a full rebuild when pools overlap.
 and [copying completed reports back](docs/research.md#copying-completed-reports-back)
 got faster in isolated tests. [Reusing unchanged guest memory mappings](docs/research.md#reusing-the-guest-memory-index)
 cut the time to replay 400,000 recorded forest lookups from 4.38 to
-2.47 ms, including index updates. Gameplay measurements are pending.
+2.47 ms, including index updates. [Pool release](docs/research.md#releasing-imported-buffer-ranges)
+now keeps the surviving imports in place. Gameplay measurements are pending.
 
 <details>
 <summary>Earlier benchmarks, rendering fixes and Radeon diagnostics</summary>

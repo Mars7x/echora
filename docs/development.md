@@ -198,6 +198,12 @@ ECHORA_GPU=1 cargo test --offline --locked \
 
 ## Testing packed GPU buffers
 
+Run `cargo test -p echora-gpu --lib releasing_part_of_an_import` to
+check [partial release](research.md#releasing-imported-buffer-ranges)
+with Vulkan allocations. The test needs buffer device addresses and
+skips when unavailable. It exercises retirement during draw preparation
+without a DMA import.
+
 On Linux, run the two DMA tests on a Vulkan device with access to
 `/dev/udmabuf`. The flag makes missing device or import support fail
 the tests. They check that a GPU write reaches the backing file and

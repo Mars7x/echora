@@ -3104,6 +3104,33 @@ address does not establish that the underlying pages are still the
 same or that queued work no longer needs them. We kept the wait and
 removed the tracing before the next tests.
 
+### Releasing imported buffer ranges
+
+Finalizing a pool previously built fresh lists of removed and surviving
+imports. Echora now extracts matching entries in place. For the sorted
+list of file offsets, a binary search excludes starts too
+early to overlap even a 64 MiB import and starts at or after the end.
+Joining spans also limits the search to starts within the new span.
+Superseded and ordinary binding lists keep their original order.
+
+A local CPU harness compared the old and revised lists after 3,600
+joins followed by releases, including duplicate starts and different
+files. Every retained, superseded and retired entry matched in order.
+The table times removal from the sorted list alone for 4 KiB releases,
+taking the median of 51 alternating batches of 128 operations.
+
+| Synthetic entries | Previous ns per release | Revised ns per release |
+| ---: | ---: | ---: |
+| 16 | 170 | 45 |
+| 128 | 857 | 314 |
+| 1,024 | 3,773 | 985 |
+
+The [software Vulkan regression](development.md#testing-packed-gpu-buffers)
+checks partial removal, neighboring ranges, the same offset in another
+file and a flush during binding preparation. It uses allocated buffers.
+Hardware DMA imports, Radeon stability and gameplay speed still need
+verification. The wait for pending replay remains in place.
+
 ### Private pages and larger host-visible mirrors
 
 A separate Radeon test found a stale GPU address without dispatching
