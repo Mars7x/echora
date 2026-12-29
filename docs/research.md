@@ -4283,6 +4283,38 @@ had failed at 2,704 without the lookup experiment. We removed the
 experiment, kept the failed report locally and excluded that run from
 FPS comparisons.
 
+### Copying changed page table entries
+
+When a mapping changed from one device address to another, replay
+stopped comparing entries and copied every supplied patch into the CPU
+table. It also marked the entire patch for upload to recycled buffers.
+A full table supplied as one patch could therefore cause megabytes of
+writes for one changed address.
+
+For an unchanged table extent and first page, replay now compares
+blocks of 512 entries and merges adjacent changed blocks within each
+patch. Only those runs update the CPU table and the dirty ranges of
+retired buffers. A single short patch uses its original slice. Newly
+allocated buffers still receive the entire table. The rules for keeping
+old buffers alive through submission and completion are unchanged.
+
+The [Lavapipe benchmark](development.md#checking-gpu-page-mappings)
+alternates the first entry between two live addresses in a table of
+262,144 entries. Each run took the median of 41 replacements after
+two warmups. These are medians over 12 pairs pinned to one CPU with
+alternating build order, excluding flushes and verification.
+
+| Supplied entries | Previous µs | Revised µs |
+| ---: | ---: | ---: |
+| 1 | 0.215 | 0.210 |
+| 4,096 | 1.410 | 0.900 |
+| 262,144 | 77.605 | 35.515 |
+
+An additional test keeps a recorded reader on the old table and checks
+the untouched middle and partial final block after recycling. The timing
+covers sparse changes. Dense replacements, gameplay FPS and Radeon
+stability remain unmeasured for this change.
+
 ### Reusing an empty page table
 
 Vulkan buffers have a minimum allocation of one word in Echora's page

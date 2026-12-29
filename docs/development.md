@@ -645,6 +645,19 @@ with a fresh build after adding an [overlapping pool](research.md#overlapping-po
 Both possible addresses can be live, so a backing range check alone
 would miss a change of owner. The test skips without a suitable device.
 
+The `page_table_replacement_tracks_only_changed_runs_across_reuse` test
+checks the old buffer before submission, then reads the recycled buffer
+after two disjoint patches. For the [replacement timing](research.md#copying-changed-page-table-entries)
+use a Vulkan device with buffer addresses and run
+
+```sh
+cargo test --offline --locked --config 'profile.test.package.echora-gpu.opt-level=3' -p echora-gpu --lib page_table_patch_cost -- --ignored --nocapture
+```
+
+Each `patch-cost` line gives the patch length in entries and median time
+in nanoseconds. The test changes the first address, flushes outside the
+timed section and checks the CPU table and the first word on the device.
+
 Run `cargo test -p echora-gpu --lib page_table` with Vulkan buffer
 device addresses available to check table reuse. Draws and dispatches
 must use the current table address, first page and page count, or a

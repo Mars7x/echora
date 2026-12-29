@@ -123,6 +123,9 @@ and [stale visibility reports](docs/research.md#visibility-reports-used-by-shade
 in shader buffers and GPU page table reads.
 [Incremental page table updates](docs/research.md#overlapping-pools-in-incremental-page-tables)
 preserve the mapping order of a full rebuild when pools overlap.
+[Recycling a page table](docs/research.md#copying-changed-page-table-entries)
+now skips unchanged blocks. Replacing one mapping in a 2 MiB table
+took 35.5 µs on software Vulkan, down from 77.6 µs.
 Before recording a draw or dispatch, Echora now checks that the
 [page table binding](docs/research.md#reusing-an-empty-page-table)
 matches the current table.

@@ -2161,33 +2161,49 @@ impl Renderer {
             return Ok((self.page_table_binding(), false));
         }
 
-        let mut added = Vec::new();
+        // A full rebuild can describe millions of unchanged entries.
+        // Keep only runs of changed chunks for both the CPU copy and
+        // the dirty lists of buffers that will be reused later.
+        let mut runs = Vec::new();
         let mut replace = false;
         const CHUNK: usize = 512;
-        'compare: for &(start, patch) in patches {
-            let old = &table.entries[start..start + patch.len()];
-            for (index, (old, new)) in old.chunks(CHUNK).zip(patch.chunks(CHUNK)).enumerate() {
-                if old == new {
-                    continue;
-                }
-                if old
-                    .iter()
-                    .zip(new)
-                    .any(|(old, new)| old != new && *old != 0)
-                {
-                    replace = true;
-                    break 'compare;
-                }
-                added.push((start + index * CHUNK, new));
+        let changes = if let [(start, patch)] = patches
+            && patch.len() <= CHUNK
+        {
+            // One short patch needs no temporary list.
+            let old = &table.entries[*start..*start + patch.len()];
+            if old == *patch {
+                return Ok((self.page_table_binding(), false));
             }
-        }
+            replace = old.iter().zip(*patch).any(|(a, b)| a != b && *a != 0);
+            patches
+        } else {
+            for &(start, patch) in patches {
+                let old = &table.entries[start..start + patch.len()];
+                let mut run = None;
+                for (i, (before, after)) in old.chunks(CHUNK).zip(patch.chunks(CHUNK)).enumerate() {
+                    if before == after {
+                        if let Some(first) = run.take() {
+                            runs.push((start + first, &patch[first..i * CHUNK]));
+                        }
+                        continue;
+                    }
+                    run.get_or_insert(i * CHUNK);
+                    replace = replace || before.iter().zip(after).any(|(a, b)| a != b && *a != 0);
+                }
+                if let Some(first) = run {
+                    runs.push((start + first, &patch[first..]));
+                }
+            }
+            &runs[..]
+        };
         // Recorded work already contains the table's device address. A
         // later pool must not become visible to those commands before
         // submission, even when the previous entry was unmapped.
-        if !replace && !added.is_empty() && table.recorded_read {
+        if !replace && !changes.is_empty() && table.recorded_read {
             replace = true;
             self.stat("stat: page tables replaced with recorded readers", 1);
-        } else if !replace && !added.is_empty() && table.submitted_read > self.completed_serial {
+        } else if !replace && !changes.is_empty() && table.submitted_read > self.completed_serial {
             self.poll_completed()?;
             if self.page_table.as_ref().unwrap().submitted_read > self.completed_serial {
                 // Submitted shaders keep the table entries they can still read.
@@ -2195,26 +2211,22 @@ impl Renderer {
                 self.stat("stat: page tables replaced with submitted readers", 1);
             }
         }
+        let changed = changes
+            .iter()
+            .map(|&(start, patch)| start..start + patch.len());
         if replace {
-            let changed = patches
-                .iter()
-                .map(|&(start, patch)| start..start + patch.len());
             self.replace_page_table(first_page, count, changed, |entries| {
-                for &(start, patch) in patches {
+                for &(start, patch) in changes {
                     entries[start..start + patch.len()].copy_from_slice(patch);
                 }
             })?;
             return Ok((self.page_table_binding(), false));
         }
-        let extended = !added.is_empty();
+        let extended = !changes.is_empty();
         if extended {
-            self.mark_recycled_page_tables_dirty(
-                added
-                    .iter()
-                    .map(|&(start, entries)| start..start + entries.len()),
-            );
+            self.mark_recycled_page_tables_dirty(changed);
             let table = self.page_table.as_mut().unwrap();
-            for (start, entries) in added {
+            for &(start, entries) in changes {
                 table.buffer.write_page_addresses(start * 8, entries);
                 table.entries[start..start + entries.len()].copy_from_slice(entries);
             }
@@ -12291,6 +12303,89 @@ mod tests {
             renderer.page_table.as_ref().unwrap().buffer.read_bytes(8),
             [0; 8]
         );
+    }
+
+    #[test]
+    fn page_table_replacement_tracks_only_changed_runs_across_reuse() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        if !renderer.gpu.buffer_device_address {
+            return;
+        }
+        renderer.resident_buffer(7, 8192).unwrap();
+        let address = renderer.resident_address(7).unwrap();
+        let mut entries = vec![0u64; 4099];
+        entries[3] = address;
+        entries[2048] = address;
+        let bytes = |entries: &[u64]| {
+            entries
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let (original, _) = renderer.set_page_table(9, &entries).unwrap();
+        renderer.commands().unwrap();
+        renderer.record_page_table_read(original.address);
+        let prior = bytes(&entries);
+        entries[3] = address + 4096;
+        entries[512] = address;
+        entries[4098] = address;
+        let (replacement, _) = renderer.set_page_table(9, &entries).unwrap();
+        assert_ne!(replacement.address, original.address);
+        let old = &renderer.slot.retired_page_tables[0];
+        assert_eq!(old.dirty, [0..1024, 4096..4099]);
+        assert_eq!(old.buffer.read_bytes(prior.len()), prior);
+        renderer.flush().unwrap();
+
+        // Include the tail from the previous replacement, even though
+        // this update doesn't mention it. Keep the untouched middle.
+        entries[512] = 0;
+        entries[3000] = address;
+        let (reused, _) = renderer
+            .patch_page_table(
+                9,
+                entries.len(),
+                &[(1, &entries[1..1800]), (2500, &entries[2500..4000])],
+            )
+            .unwrap();
+        assert_eq!(reused.address, original.address);
+        assert_eq!(renderer.page_table_entries(), entries);
+        let current = renderer.page_table.as_ref().unwrap();
+        assert_eq!(current.buffer.read_bytes(prior.len()), bytes(&entries));
+    }
+
+    #[test]
+    #[ignore = "manual timing of page table replacements on Vulkan"]
+    fn page_table_patch_cost() {
+        let mut renderer = renderer().expect("Vulkan renderer");
+        renderer.resident_buffer(7, 8192).unwrap();
+        let address = renderer.resident_address(7).unwrap();
+        let mut entries = vec![0; 262144];
+        for size in [1, 4096, entries.len()] {
+            entries.fill(0);
+            entries[0] = address;
+            renderer.set_page_table(0, &entries).unwrap();
+            renderer.flush().unwrap();
+            let mut samples = Vec::new();
+            for i in 0..43 {
+                entries[0] = address + (i % 2) * 4096;
+                let start = std::time::Instant::now();
+                renderer
+                    .patch_page_table(0, entries.len(), &[(0, &entries[..size])])
+                    .unwrap();
+                let elapsed = start.elapsed();
+                renderer.flush().unwrap();
+                if i >= 2 {
+                    samples.push(elapsed.as_nanos());
+                }
+                assert_eq!(renderer.page_table_entries(), entries);
+                let table = renderer.page_table.as_ref().unwrap();
+                assert_eq!(table.buffer.read_bytes(8), entries[0].to_le_bytes());
+            }
+            samples.sort_unstable();
+            eprintln!("patch-cost {size} {}", samples[samples.len() / 2]);
+        }
     }
 
     #[test]
