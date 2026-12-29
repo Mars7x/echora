@@ -397,6 +397,9 @@ and [profile-guided host builds](docs/codegen-speed.md#profile-guided-host-build
 The [research notes](docs/research.md#sizing-the-code-copied-onto-huge-pages)
 cover startup costs, GPU synchronization and the results of compiler experiments.
 
+Developers can [time translated byte comparisons](docs/development.md#timing-byte-comparisons)
+without a game package or GPU.
+
 ## How it works
 
 1. Echora reads your NUP file or dump, verifies it and loads the game's

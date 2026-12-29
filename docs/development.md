@@ -279,6 +279,21 @@ moving scene with image capture disabled.
 | `ECHORA_PC_STACKS=LO-HI` | Record up to 16 frames per sample for guest PCs in the hexadecimal range `LO <= PC < HI`. The report lists the 32 most frequent chains in `pc_stacks`. The first two entries are the sampled PC and link register, followed by saved return addresses. |
 | `ECHORA_PC_SAMPLES_FROM=N` | Sample guest PCs and stacks only from presented frame N on. Every sixteenth host boundary contributes 16 hits. These counts do not measure elapsed time. |
 
+## Timing byte comparisons
+
+Run the synthetic eight-byte comparison without game files or a GPU.
+
+```sh
+cargo test --offline --locked --config 'profile.test.package.echora-aot-tests.opt-level=1' \
+  -p echora-aot-tests --test byte_runs byte_comparison_cost -- --ignored --nocapture
+```
+
+Each row gives nanoseconds per translated call, retired guest instructions
+and a checksum of the result and flags. The test computes the expected
+totals with the interpreter before timing 2,048 passes over 256 pairs.
+Compare the same row across builds with identical compiler settings.
+Run the regular `byte_runs` tests too for individual exits and slicing.
+
 ## Testing worker scheduling
 
 Run `cargo test -p echora-runtime --lib worker_wakes_match` to compare

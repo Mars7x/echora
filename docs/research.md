@@ -1174,6 +1174,23 @@ This establishes a cheaper layout lookup with no demonstrated overall
 FPS gain. The cached runner SHA-256 was
 `8236d625cdf7ebd2ba4598cd9275e024519cc5a23d7435937727d44aa54b0933`.
 
+### Checking both page offsets
+
+The two most sampled translated functions on guest thread 85 in the forest
+capture accounted for 11.82% and 8.82% of that thread's samples. Both
+contain eight-byte comparisons. Those shares include the rest of each
+function.
+
+We tried adding seven to each page offset and testing the combined high
+bits in place of two independent bounds checks. We compiled the synthetic
+test at optimization level 1 with debug assertions and overflow checks off,
+alternated order on one CPU and discarded two warm-up pairs. Over 20 pairs
+the median time reduction was 2.05% for matching terminators but only 0.32%
+for early mismatches and 0.08% for equal keys. Fixed and rotating mixed
+inputs took 0.16% and 0.22% longer respectively. Instruction totals and
+result checksums matched the interpreter. We kept the existing checks.
+These timings measure translated calls in isolation.
+
 ### Selecting the last byte of an equal word
 
 We tested a change to the [short-circuit comparison](codegen-speed.md#short-circuit-byte-comparisons)

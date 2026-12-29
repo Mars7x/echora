@@ -202,3 +202,98 @@ fn matches_each_exit_and_sliced_execution() {
         }
     }
 }
+
+#[test]
+#[ignore = "manual comparison timing"]
+fn byte_comparison_cost() {
+    use std::hint::black_box;
+    structured::install();
+    let code = WORDS
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect::<Vec<_>>();
+    let mut m = Machine::with_layout(BASE, &code, 0x2000, DATA, DATA_SIZE);
+    // Eight pairs with result selection, termination and a conditional compare.
+    let entry = ENTRIES[7];
+    let left = [0x75u8; 8];
+    let mut random = Random(0x347ae123);
+    m.memory.write(DATA, &left).unwrap();
+    const PASSES: u64 = 2048;
+    let mut state = State {
+        x: [0; 31],
+        sp: 0,
+        nzcv: 0,
+        memory: vec![0; DATA_SIZE as usize],
+    };
+    state.x[5] = 1;
+    state.memory[..8].copy_from_slice(&left);
+    for group in ["fixed", "mixed", "equal", "early", "terminator"] {
+        let mut expected_steps = 0;
+        let mut expected_digest = 0u64;
+        let addresses: Vec<_> = (0..256)
+            .map(|i| {
+                let mut right = left;
+                let position = match group {
+                    "equal" => 8,
+                    "early" => random.next() % 2,
+                    _ => random.next() % 9,
+                };
+                if position < 8 {
+                    right[position as usize] = if random.next() & 1 != 0 { 0xf2 } else { 0x30 };
+                }
+                let mut input = left;
+                if group == "terminator" {
+                    let lane = i % 8;
+                    input[lane] = 0;
+                    right = input;
+                }
+                let offset = 16 + i * 16;
+                let address = DATA + offset as u64;
+                let pair = [input, right];
+                m.memory.write(address, pair.as_flattened()).unwrap();
+                state.memory[offset..offset + 16].copy_from_slice(pair.as_flattened());
+                let base = if group == "fixed" { DATA } else { address };
+                state.x[0] = base;
+                state.x[1] = address + 8;
+                state.x[10] = 0;
+                expected_steps += reference(entry, &mut state).len() as u64;
+                expected_digest += state.x[10] ^ u64::from(state.nzcv);
+                (base, address + 8)
+            })
+            .collect();
+        let core = &mut m.core;
+        core.max_steps = u64::MAX;
+        core.host_check_at = u64::MAX;
+        core.steps = 0;
+        core.rearm();
+        let start = std::time::Instant::now();
+        let mut digest = 0u64;
+        for _ in 0..PASSES {
+            for &pair in &addresses {
+                let (left, right) = black_box(pair);
+                core.cpu.pc = entry;
+                core.cpu.regs[0] = left;
+                core.cpu.regs[1] = right;
+                core.cpu.regs[5] = 1;
+                core.cpu.regs[10] = 0;
+                loop {
+                    match structured::dispatch(core) {
+                        Ok(()) => continue,
+                        Err(Trap::SupervisorCall { number: 7 }) => break,
+                        Err(other) => panic!("{other:?}"),
+                    }
+                }
+                core.settle_block_trap();
+                digest = digest.wrapping_add(core.cpu.regs[10] ^ u64::from(core.cpu.nzcv));
+            }
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(core.steps, expected_steps * PASSES);
+        assert_eq!(digest, expected_digest * PASSES);
+        println!(
+            "{group} {:.3} ns {} {digest}",
+            elapsed.as_nanos() as f64 / (PASSES as f64 * addresses.len() as f64),
+            core.steps
+        );
+    }
+}

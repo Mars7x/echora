@@ -2387,6 +2387,12 @@ Run `cargo test -p echora-aot-tests --test byte_runs` to check both window
 and structured emission against the interpreter, including page edges,
 branch outcomes and instruction budgets.
 
+The [comparison benchmark](development.md#timing-byte-comparisons)
+covers a fixed left address and rotating pairs with mixed mismatch positions.
+Separate rows exercise equal keys, mismatches in the first two bytes and
+matching zero terminators in each lane. Timing includes structured dispatch
+through the supervisor call. See the [page guard measurements](research.md#checking-both-page-offsets).
+
 ### Loops around comparisons
 
 A search often compares several keys before it returns. With the default
