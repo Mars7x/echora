@@ -10494,15 +10494,14 @@ impl Nvn {
                 backend.stat("stat: page table bytes considered for remapping", pool.size);
             }
             let (complete, has_pages) = if let Some(range) = entries.get_mut(pages.clone()) {
-                range.fill(0);
-                self.map_pool_pages(core, pool, first + pages.start as u64, range)?;
+                let status =
+                    self.populate_pool_pages(core, pool, first + pages.start as u64, range)?;
                 if let Some(modified) = &mut modified
                     && !pages.is_empty()
                 {
                     add_range(modified, pages.start as u64..pages.end as u64);
                 }
-                let complete = !range.is_empty() && !range.contains(&0);
-                (complete, complete || range.iter().any(|&entry| entry != 0))
+                status
             } else {
                 (false, false)
             };
@@ -10602,8 +10601,77 @@ impl Nvn {
             })
     }
 
-    /// Write the GPU page entries for both a direct pool and a virtual alias.
-    fn map_pool_pages(
+    /// Clip a contiguous run to the table before generating its addresses.
+    fn fill_page_run(entries: &mut [u64], at: usize, address: u64, bytes: u64) -> usize {
+        use echora_shader_abi::PAGE_SIZE;
+        let Some(entries) = entries.get_mut(at..) else {
+            return 0;
+        };
+        let count = entries.len().min(bytes.div_ceil(PAGE_SIZE) as usize);
+        for (i, page) in entries[..count].iter_mut().enumerate() {
+            *page = address + i as u64 * PAGE_SIZE;
+        }
+        count
+    }
+
+    /// Replace the previous owner's entries. Return (all mapped, any mapped).
+    fn populate_pool_pages(
+        &mut self,
+        core: &mut Guest,
+        pool: PagePool,
+        first: u64,
+        entries: &mut [u64],
+    ) -> Result<(bool, bool), String> {
+        if pool.size == 0 {
+            entries.fill(0);
+            return Ok((false, false));
+        }
+        if pool.flags & 6 == 0 {
+            // Only file imports have a chunk limit. Private pools have one
+            // resident buffer, including when mapping a virtual subrange.
+            let base = pool.base;
+            self.bind_resident_allocation(
+                core,
+                base,
+                pool.backing_size,
+                false,
+                (base, pool.backing_size, pool.flags),
+            )?;
+            let backend = self.gpu.as_mut().unwrap();
+            if let Some(mirror) = backend.resident.get_mut(&base) {
+                mirror.reports.clear();
+            }
+            backend.renderer.prepare_mapped_reports(base)?;
+            backend.addressed_mirrors.insert(base);
+            let Some(address) = backend
+                .renderer
+                .resident_address(base)
+                .filter(|&address| address != 0)
+            else {
+                entries.fill(0);
+                backend.note(format!(
+                    "page table: pool at GPU {:#x} (+{:#x}) flags {:#x} not mapped (no resident copy), guest {base:#x}",
+                    pool.gpu, pool.size, pool.flags
+                ));
+                return Ok((false, false));
+            };
+            // The page table can clip the pool, and unaligned guest
+            // addresses can leave a final slot outside its backing.
+            let count = Self::fill_page_run(entries, 0, address + pool.offset, pool.size);
+            entries[count..].fill(0);
+            return Ok((count != 0 && count == entries.len(), count != 0));
+        }
+        entries.fill(0);
+        self.map_shared_pages(core, pool, first, entries)?;
+        let complete = !entries.is_empty() && !entries.contains(&0);
+        Ok((
+            complete,
+            complete || entries.iter().any(|&entry| entry != 0),
+        ))
+    }
+
+    /// Populate file-backed pages, leaving unmapped gaps at zero.
+    fn map_shared_pages(
         &mut self,
         core: &mut Guest,
         pool: PagePool,
@@ -10613,7 +10681,6 @@ impl Nvn {
         use echora_shader_abi::{PAGE_SHIFT, PAGE_SIZE};
         let PagePool {
             base,
-            backing_size,
             offset: backing_offset,
             size,
             gpu,
@@ -10623,34 +10690,25 @@ impl Nvn {
         // A page under the largest span shared at once, so a chunk whose
         // file offset is not page-aligned still fits once rounded to pages.
         const CHUNK: u64 = (64 << 20) - PAGE_SIZE;
-        let host_visible = flags & 6 != 0;
-        // A pool shared in pieces: each piece, in chunks.
-        let pieces = self
-            .gpu
-            .as_ref()
-            .and_then(|backend| backend.shared_pieces.get(&base))
-            .filter(|_| host_visible)
-            .cloned();
-        if let Some(pieces) = pieces {
-            for (piece_offset, piece_length, file, at) in pieces {
+        let backend = self.gpu.as_mut().unwrap();
+        if let Some(pieces) = backend.shared_pieces.get(&base) {
+            for &(piece_offset, piece_length, file, at) in pieces {
                 let end = (piece_offset + piece_length).min(backing_offset + size);
                 let mut current = piece_offset.max(backing_offset);
                 while current < end {
                     let length = (end - current).min(CHUNK);
-                    let address = self.gpu.as_mut().unwrap().renderer.address_span(
-                        file,
-                        at + current - piece_offset,
-                        length,
-                    )?;
+                    let address =
+                        backend
+                            .renderer
+                            .address_span(file, at + current - piece_offset, length)?;
                     if let Some(address) = address {
                         let first_page = (gpu + current - backing_offset) >> PAGE_SHIFT;
-                        for page in 0..length.div_ceil(PAGE_SIZE) {
-                            if let Some(entry) =
-                                entries.get_mut((first_page + page - first) as usize)
-                            {
-                                *entry = address + page * PAGE_SIZE;
-                            }
-                        }
+                        Self::fill_page_run(
+                            entries,
+                            (first_page - first) as usize,
+                            address,
+                            length,
+                        );
                     }
                     current += length;
                 }
@@ -10660,61 +10718,37 @@ impl Nvn {
         let mut offset = 0;
         while offset < size {
             let length = (size - offset).min(CHUNK);
-            let mut recorded_span = false;
-            let address = if host_visible {
-                let recorded = self
-                    .gpu
-                    .as_ref()
-                    .and_then(|backend| backend.shared_pools.get(&base))
-                    .filter(|(shared_size, ..)| *shared_size >= backing_offset + offset + length)
-                    .map(|&(_, file, at)| (file, at + backing_offset + offset));
-                recorded_span = recorded.is_some();
-                match recorded.or_else(|| {
-                    core.memory
-                        .shared_span(base + backing_offset + offset, length)
-                }) {
-                    Some((file, at)) => {
-                        let backend = self.gpu.as_mut().unwrap();
-                        let address = backend.renderer.address_span(file, at, length)?;
-                        if !recorded_span && address.is_some() {
-                            backend
-                                .provisional_shares
-                                .entry(base)
-                                .or_default()
-                                .insert((length, file, at));
-                        }
-                        address
+            let recorded = backend
+                .shared_pools
+                .get(&base)
+                .filter(|(shared_size, ..)| *shared_size >= backing_offset + offset + length)
+                .map(|&(_, file, at)| (file, at + backing_offset + offset));
+            let recorded_span = recorded.is_some();
+            let address = match recorded.or_else(|| {
+                core.memory
+                    .shared_span(base + backing_offset + offset, length)
+            }) {
+                Some((file, at)) => {
+                    let address = backend.renderer.address_span(file, at, length)?;
+                    if !recorded_span && address.is_some() {
+                        backend
+                            .provisional_shares
+                            .entry(base)
+                            .or_default()
+                            .insert((length, file, at));
                     }
-                    None => None,
+                    address
                 }
-            } else {
-                // Use this allocation's exact key. A covering pool found
-                // by guest address can have a different resident buffer.
-                self.bind_resident_allocation(
-                    core,
-                    base,
-                    backing_size,
-                    false,
-                    (base, backing_size, flags),
-                )?;
-                let backend = self.gpu.as_mut().unwrap();
-                if let Some(pool) = backend.resident.get_mut(&base) {
-                    pool.reports.clear();
-                }
-                // Reports can predate the first mapping of a private pool.
-                backend.renderer.prepare_mapped_reports(base)?;
-                backend.addressed_mirrors.insert(base);
-                backend
-                    .renderer
-                    .resident_address(base)
-                    .map(|address| address + backing_offset + offset)
+                None => None,
             };
-            // A chunk no single span shares (a page unmapped, or the
-            // backing not contiguous): the runs of pages that are.
-            if address.is_none() && host_visible {
+            if let Some(address) = address {
+                let first_page = (gpu + offset) >> PAGE_SHIFT;
+                Self::fill_page_run(entries, (first_page - first) as usize, address, length);
+            } else {
+                // A fragmented import may still have individual runs.
                 let mut runs: Vec<(u64, u64, i32, u64)> = Vec::new();
                 let mut page = 0;
-                while page * PAGE_SIZE < length {
+                while core.memory.can_share() && page * PAGE_SIZE < length {
                     let at = offset + page * PAGE_SIZE;
                     if let Some((file, file_at)) = core
                         .memory
@@ -10736,32 +10770,22 @@ impl Nvn {
                 let has_runs = !runs.is_empty();
                 let mut mapped_in_runs = false;
                 for (at, run_length, file, file_at) in runs {
-                    let mapped = self
-                        .gpu
-                        .as_mut()
-                        .unwrap()
-                        .renderer
-                        .address_span(file, file_at, run_length)?;
+                    let mapped = backend.renderer.address_span(file, file_at, run_length)?;
                     if let Some(mapped) = mapped {
-                        self.gpu
-                            .as_mut()
-                            .unwrap()
+                        backend
                             .provisional_shares
                             .entry(base)
                             .or_default()
                             .insert((run_length, file, file_at));
                         let first_page = (gpu + at) >> PAGE_SHIFT;
-                        for page in 0..run_length / PAGE_SIZE {
-                            if let Some(entry) =
-                                entries.get_mut((first_page + page - first) as usize)
-                            {
-                                *entry = mapped + page * PAGE_SIZE;
-                                mapped_in_runs = true;
-                            }
-                        }
+                        mapped_in_runs |= Self::fill_page_run(
+                            entries,
+                            (first_page - first) as usize,
+                            mapped,
+                            run_length,
+                        ) != 0;
                     }
                 }
-                let backend = self.gpu.as_mut().unwrap();
                 if mapped_in_runs {
                     backend.stat("stat: page table chunks mapped in runs", 1);
                 } else {
@@ -10774,35 +10798,6 @@ impl Nvn {
                     backend.note(format!(
                         "page table: pool at GPU {gpu:#x} (+{size:#x}) flags {flags:#x} not mapped ({reason}), guest {base:#x}, recorded size {known:x?}"
                     ));
-                }
-                offset += length;
-                continue;
-            }
-            if address.is_none() {
-                let note = format!(
-                    "page table: pool at GPU {gpu:#x} (+{size:#x}) flags {flags:#x} not mapped{}",
-                    if !host_visible {
-                        " (no resident copy)"
-                    } else if recorded_span {
-                        " (its recorded span did not import)"
-                    } else {
-                        " (no shared span)"
-                    }
-                );
-                let known = self
-                    .gpu
-                    .as_ref()
-                    .and_then(|backend| backend.shared_pools.get(&base))
-                    .map(|&(shared, ..)| shared);
-                let note = format!("{note}, guest {base:#x}, recorded size {known:x?}");
-                self.gpu.as_mut().unwrap().note(note);
-            }
-            if let Some(address) = address {
-                let first_page = (gpu + offset) >> PAGE_SHIFT;
-                for page in 0..length.div_ceil(PAGE_SIZE) {
-                    if let Some(entry) = entries.get_mut((first_page + page - first) as usize) {
-                        *entry = address + page * PAGE_SIZE;
-                    }
                 }
             }
             offset += length;
@@ -12233,7 +12228,7 @@ impl Nvn {
         let backend = self.gpu.as_mut().unwrap();
         // A shader can address the whole final page of a private pool
         // through its device address. Keep the guest bounds exact while
-        // providing storage for every byte advertised by map_pool_pages.
+        // providing storage for every byte advertised by populate_pool_pages.
         let capacity = if flags & 6 == 0 || extent.is_some() {
             size.max(extent.unwrap_or(0))
                 .checked_next_multiple_of(echora_shader_abi::PAGE_SIZE)
@@ -25166,6 +25161,147 @@ mod replay_input_wait_tests {
             backend.renderer.recorded_serial(),
             backend.renderer.completed_serial()
         );
+    }
+
+    #[test]
+    fn page_runs_clip_partial_pages_without_touching_neighboring_entries() {
+        use echora_shader_abi::PAGE_SIZE as P;
+        for length in [
+            0,
+            1,
+            P - 1,
+            P,
+            P + 1,
+            (64 << 20) - P,
+            64 << 20,
+            (64 << 20) + 1,
+        ] {
+            for at in [0, 3, 8, 9, usize::MAX] {
+                let mut entries = [7; 8];
+                let count = Nvn::fill_page_run(&mut entries, at, 9 * P, length);
+                let mut expected = [7; 8];
+                for (i, entry) in expected.iter_mut().enumerate().skip(at) {
+                    if ((i - at) as u64) * P < length {
+                        *entry = (9 + (i - at) as u64) * P;
+                    }
+                }
+                assert_eq!(entries, expected);
+                assert_eq!(count, expected.iter().filter(|&&page| page != 7).count());
+            }
+        }
+    }
+
+    #[test]
+    fn page_table_private_mapping_clears_only_the_unbacked_tail() {
+        use echora_shader_abi::{PAGE_SHIFT, PAGE_SIZE as P};
+        let Some((mut nvn, mut memory, base, gpu)) = counter_fixture(0x21) else {
+            return;
+        };
+        if !nvn.gpu.as_ref().unwrap().renderer.gpu.buffer_device_address {
+            return;
+        }
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let pool = super::PagePool {
+            owner: 1,
+            base,
+            backing_size: 4 * P,
+            offset: P,
+            gpu,
+            size: P + 1,
+            flags: 0x21,
+        };
+        let mut entries = [7; 4];
+        for (len, expected) in [
+            (3, (false, true)),
+            (1, (true, true)),
+            (2, (true, true)),
+            (0, (false, false)),
+        ] {
+            entries.fill(7);
+            let status = nvn
+                .populate_pool_pages(&mut core, pool, gpu >> PAGE_SHIFT, &mut entries[..len])
+                .unwrap();
+            assert_eq!(status, expected);
+            let address = nvn
+                .gpu
+                .as_ref()
+                .unwrap()
+                .renderer
+                .resident_address(base)
+                .unwrap();
+            assert_eq!(entries[..len], [address + P, address + 2 * P, 0][..len]);
+            assert!(entries[len..].iter().all(|&entry| entry == 7));
+        }
+    }
+
+    #[test]
+    #[ignore = "manual timing of private pool page population"]
+    fn private_mapping_cost() {
+        use echora_shader_abi::{PAGE_SHIFT, PAGE_SIZE};
+        use std::hint::black_box;
+        let (mut nvn, mut memory, base, gpu) = counter_fixture(0x21).unwrap();
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let backing_size = 130 << 20;
+        // Reserve an existing mirror without staging any guest bytes.
+        nvn.bind_resident_allocation(
+            &mut core,
+            base,
+            backing_size,
+            true,
+            (base, backing_size, 0x21),
+        )
+        .unwrap();
+        let address = nvn
+            .gpu
+            .as_ref()
+            .unwrap()
+            .renderer
+            .resident_address(base)
+            .unwrap();
+        for size in [PAGE_SIZE, 8 << 20, 129 << 20] {
+            let pool = super::PagePool {
+                owner: 1,
+                base,
+                backing_size,
+                offset: PAGE_SIZE,
+                gpu,
+                size,
+                flags: 0x21,
+            };
+            let mut entries = vec![0; (size / PAGE_SIZE) as usize];
+            let iterations = (1_000_000 / entries.len()).clamp(32, 4096);
+            let mut samples = [0; 21];
+            for sample in &mut samples {
+                let start = std::time::Instant::now();
+                for _ in 0..iterations {
+                    let status = nvn
+                        .populate_pool_pages(
+                            &mut core,
+                            black_box(pool),
+                            gpu >> PAGE_SHIFT,
+                            black_box(&mut entries),
+                        )
+                        .unwrap();
+                    assert_eq!(status, (true, true));
+                }
+                *sample = start.elapsed().as_nanos();
+                for (i, &entry) in entries.iter().enumerate() {
+                    assert_eq!(entry, address + PAGE_SIZE * (i as u64 + 1));
+                }
+            }
+            samples.sort_unstable();
+            eprintln!("private-map {size} {}", samples[10] / iterations as u128);
+        }
     }
 
     #[test]

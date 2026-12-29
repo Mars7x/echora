@@ -127,6 +127,9 @@ If replay cannot look up a pool’s backing file, Echora now
 [retries missing pages](docs/research.md#retrying-missing-gpu-pages)
 when guest mappings become available. It also tracks temporary
 mappings so a released buffer’s address cannot survive through an alias.
+[Private GPU buffers](docs/research.md#mapping-private-buffers-in-one-pass)
+now populate their page addresses in one pass. Mapping an existing
+129 MiB buffer took 7.52 µs in a software Vulkan test, down from 22.94 µs.
 [Recycling a page table](docs/research.md#copying-changed-page-table-entries)
 now skips unchanged blocks. Replacing one mapping in a 2 MiB table
 took 35.5 µs on software Vulkan, down from 77.6 µs.

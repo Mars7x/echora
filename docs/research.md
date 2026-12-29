@@ -4283,6 +4283,31 @@ had failed at 2,704 without the lookup experiment. We removed the
 experiment, kept the failed report locally and excluded that run from
 FPS comparisons.
 
+### Mapping private buffers in one pass
+
+File imports use chunks just under 64 MiB. A private pool already has
+one contiguous device buffer. Replay used to repeat binding and report
+preparation per chunk, zero every entry before writing and scan the
+result for holes. It now prepares the buffer once, clips the run to the
+available table slots and clears only the uncovered tail. File imports
+keep their chunk limit and use the same bounded address writer.
+Split file mappings now borrow the recorded pieces during the walk.
+
+A [Lavapipe benchmark](development.md#checking-gpu-page-mappings)
+mapped subranges starting one page into an existing private buffer.
+Each batch checked every generated address. These are median times
+over 12 pairs pinned to one CPU with alternating build order. Each
+sample used the median of 21 batches.
+
+| Mapped bytes | Previous µs | Revised µs |
+| --- | ---: | ---: |
+| 4 KiB | 0.065 | 0.062 |
+| 8 MiB | 1.460 | 0.530 |
+| 129 MiB | 22.943 | 7.520 |
+
+The test excludes initial allocation, guest uploads, table publication
+and shader execution. Gameplay performance remains unmeasured.
+
 ### Retrying missing GPU pages
 
 A queue replay view cannot look up file offsets in the guest page
@@ -4412,7 +4437,10 @@ The first room diagnostic after the lifetime fix, without the lookup
 experiment, also lost the device while loading. The script stopped
 before running the forest. Both failures occurred after two logged
 920 MiB device-local allocations and before the room window starts
-at present 4,000. RADV reported a TCP read fault in both cases.
+at present 4,000. In the view lifetime build, the location logged for
+both allocations (`renderer.rs:7716` at `a80ecbe`) allocates memory for
+a Vulkan image. The log does not identify its format, dimensions or
+role in the failure. RADV reported a TCP read fault in both cases.
 
 | Room failure | Present | Draws | Dispatches | Tables checked | Patches |
 | --- | ---: | ---: | ---: | ---: | ---: |

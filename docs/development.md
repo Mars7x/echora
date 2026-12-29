@@ -657,6 +657,19 @@ backend or buffer device addresses are unavailable.
 otherwise have hit the cache. A retry can still leave pages unmapped if
 their backing cannot be shared.
 
+Run `cargo test -p echora-runtime --lib page_runs_clip` for the CPU
+boundary checks. The Vulkan test `page_table_private_mapping` checks a
+virtual subrange with a partial final page, clipped output and a stale
+tail. To [time private mappings](research.md#mapping-private-buffers-in-one-pass)
+on a Vulkan device with buffer addresses, run
+
+```sh
+ECHORA_GPU=1 cargo test --offline --locked --config 'profile.test.package.echora-runtime.opt-level=3' --config 'profile.test.package.echora-gpu.opt-level=3' -p echora-runtime --lib private_mapping_cost -- --ignored --nocapture
+```
+
+Each `private-map` line reports bytes mapped and median nanoseconds
+per call. The benchmark reserves a 130 MiB buffer before timing.
+
 The `page_table_replacement_tracks_only_changed_runs_across_reuse` test
 checks the old buffer before submission, then reads the recycled buffer
 after two disjoint patches. For the [replacement timing](research.md#copying-changed-page-table-entries)
