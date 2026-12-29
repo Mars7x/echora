@@ -2720,6 +2720,34 @@ impl Renderer {
         Ok(())
     }
 
+    /// Copy a range between distinct resident allocations without
+    /// submitting or waiting for a host readback. Return the destination
+    /// buffer for a subsequent indirect command.
+    pub fn copy_resident_bytes(
+        &mut self,
+        source: u64,
+        offset: u64,
+        destination: u64,
+        at: u64,
+        length: u64,
+    ) -> Result<vk::Buffer, String> {
+        let &(buffer, _, size) = self.resident.get(&source).ok_or("no source mirror")?;
+        let &(target, _, capacity) = self
+            .resident
+            .get(&destination)
+            .ok_or("no destination mirror")?;
+        if source == destination
+            || length == 0
+            || length > size.saturating_sub(offset)
+            || length > capacity.saturating_sub(at)
+        {
+            return Err("invalid resident copy range".into());
+        }
+        self.prepare_report_inputs(std::iter::once((buffer, offset, length)))?;
+        self.copy_to_resident(destination, at, buffer, offset, length)?;
+        Ok(target)
+    }
+
     /// Record a copy of `length` ring or resident bytes at `offset` of `source` into
     /// resident buffer `key` at `at`, ordered after earlier work.
     fn copy_to_resident(
@@ -2738,7 +2766,7 @@ impl Renderer {
         let commands = self.buffer_write_commands(buffer, at, length)?;
         let before = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
         let after = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
@@ -11172,6 +11200,30 @@ mod tests {
         let stats = renderer.take_stats();
         assert_eq!(stats["stat: ring uploads"], 1);
         assert_eq!(stats["stat: ring upload bytes"], padded);
+    }
+
+    #[test]
+    fn resident_copies_check_both_ranges_and_resolve_queued_reports() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        let (src, _) = renderer.resident_buffer(1, 32).unwrap();
+        let (dst, _) = renderer.resident_buffer(2, 32).unwrap();
+        assert!(renderer.copy_resident_bytes(1, 0, 1, 16, 8).is_err());
+        assert!(renderer.copy_resident_bytes(1, 0, 2, 0, 0).is_err());
+        assert!(renderer.copy_resident_bytes(1, 28, 2, 0, 8).is_err());
+        assert!(renderer.copy_resident_bytes(1, 0, 2, 28, 8).is_err());
+        assert!(renderer.copy_resident_bytes(1, u64::MAX, 2, 0, 8).is_err());
+        renderer.samples_reset().unwrap();
+        renderer.samples_report(src, 16, 42).unwrap();
+        renderer.samples_report(dst, 0, 13).unwrap();
+        assert_eq!(renderer.copy_resident_bytes(1, 24, 2, 8, 8).unwrap(), dst);
+        let token = renderer.read_resident(2, 0, 16).unwrap();
+        renderer.flush().unwrap();
+        assert_eq!(
+            renderer.take_reads(&[token])[&token],
+            [0u64, 42].map(u64::to_le_bytes).as_flattened()
+        );
     }
 
     #[test]

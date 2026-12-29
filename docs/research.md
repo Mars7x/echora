@@ -3234,16 +3234,27 @@ other copy had received 3. This can change how much work runs.
 
 Echora now searches the sorted dirty ranges in each overlapping pool.
 When a single writer covers the binding, the runtime binds that exact
-allocation. If different copies supply different words, it gathers the
-requested range before choosing a shared or resident binding. This
-second path can wait for GPU completion.
+allocation. If different copies supply different words of a dispatch
+grid, the runtime first checks that each byte has exactly one source
+and that one aligned buffer can hold the grid. It copies the missing
+pieces into that buffer on the GPU. Gaps, conflicting sources or a
+missing destination still require the guest memory path.
+
+A new visibility report replaces all 16 bytes at its destination. An
+older overlapping mirror used to claim those bytes for CPU writeback
+too. The runtime now records a GPU copy to each overlapping mirror and
+keeps a single owner for writeback. It checks for possible aliases on
+allocation and growth, so unrelated reports can stay batched.
 
 The [regression](development.md#testing-indirect-counts) reads the
 selected four-byte mesh count and twelve-byte compute grid back from
 Vulkan buffers. It verifies 3 and (3, 3, 3), then (5, 3, 3) when the
-first word comes from a separate writer. It does not establish which
-write wins if separate copies both claim newer data for the same word.
-The effect on Radeon stability and gameplay FPS remains unknown.
+first word comes from a separate writer. The completed submission
+serial and guest bytes stayed unchanged during assembly. Another test
+replaces the middle 16 bytes of a 32-byte write and verifies both
+neighbors on the GPU and in guest memory. Ordering between arbitrary
+overlapping shader stores remains unverified. The effect on Radeon
+stability and gameplay FPS remains unknown.
 
 ### Queued writes after shared draw and dispatch inputs
 

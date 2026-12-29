@@ -730,6 +730,9 @@ pub struct Backend {
     /// Storage buffers kept on the GPU between dispatches (when guest
     /// memory cannot be imported), by guest address: see `Resident`.
     resident: HashMap<u64, ResidentPool>,
+    /// Bases with possible aliases. Entries can conservatively outlive
+    /// the other pool until this base is removed.
+    aliased_mirrors: super::FastSet<u64>,
     /// GPU addresses SAMPLES_PASSED reports were written to on the GPU
     /// (`gpu_samples_report`): conditions on them are evaluated there.
     samples_reports: super::FastSet<u64>,
@@ -1206,6 +1209,7 @@ impl Backend {
             page_table_wrote_after_signal: false,
             page_table_wrote: false,
             resident: HashMap::default(),
+            aliased_mirrors: Default::default(),
             samples_reports: super::FastSet::default(),
             addressed_mirrors: Default::default(),
             mapped_reports: Default::default(),
@@ -1517,6 +1521,89 @@ impl Backend {
             self.page_table_writes = false;
         }
         Ok(())
+    }
+
+    /// Reports overwrite every byte. Keep overlapping GPU copies coherent
+    /// and leave only the new report responsible for CPU writeback.
+    fn mirror_report(&mut self, base: u64, guest: u64) -> Result<(), String> {
+        for pool in self.resident.values_mut() {
+            if pool.base == base {
+                continue;
+            }
+            let start = guest.max(pool.base);
+            let end = (guest + 16).min(pool.base + pool.size);
+            if start >= end {
+                continue;
+            }
+            self.renderer.copy_resident_bytes(
+                base,
+                start - base,
+                pool.base,
+                start - pool.base,
+                end - start,
+            )?;
+            pool.forget_reports(start..end);
+            remove_range(&mut pool.guest_dirty, start..end);
+            // The combined dirty range is unchanged: the new owner
+            // covers every byte removed from this mirror.
+            remove_range(&mut pool.gpu_dirty, start..end);
+        }
+        Ok(())
+    }
+
+    /// A compute grid has three u32 words. Assemble it in one of its
+    /// writers only if every byte has exactly one source. Validate the
+    /// entire plan before recording any transfers.
+    fn gather_indirect_grid(&mut self, guest: u64) -> Result<Option<(vk::Buffer, u64)>, String> {
+        let range = guest..guest + 12;
+        let mut target = None;
+        let mut pieces = Vec::new();
+        for pool in self.resident.values() {
+            if !ranges_overlap(&pool.gpu_dirty, &range) {
+                continue;
+            }
+            if pool.base <= guest
+                && range.end <= pool.base + pool.size
+                && (guest - pool.base).is_multiple_of(4)
+            {
+                target = Some(pool.base);
+            }
+            for piece in ranges_within(&pool.gpu_dirty, range.clone()) {
+                pieces.push((piece, pool.base));
+            }
+        }
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        pieces.sort_unstable_by_key(|(piece, _)| piece.start);
+        let mut next = guest;
+        for (piece, _) in &pieces {
+            if piece.start != next {
+                return Ok(None);
+            }
+            next = piece.end;
+        }
+        if next != range.end {
+            return Ok(None);
+        }
+        let mut binding = None;
+        for (piece, source) in pieces {
+            if source == target {
+                continue;
+            }
+            let buffer = self.renderer.copy_resident_bytes(
+                source,
+                piece.start - source,
+                target,
+                piece.start - target,
+                piece.end - piece.start,
+            )?;
+            let pool = self.resident.get_mut(&target).unwrap();
+            pool.forget_reports(piece.clone());
+            remove_range(&mut pool.guest_dirty, piece);
+            binding = Some((buffer, guest - target));
+        }
+        Ok(binding)
     }
 
     /// Finish writes and any queued transfers before publishing the
@@ -9929,6 +10016,7 @@ impl Nvn {
             {
                 backend.dirty_removals += 1;
             }
+            backend.aliased_mirrors.remove(&base);
             if last_pool_at_base {
                 backend.addressed_mirrors.remove(&base);
                 backend.mapped_reports.remove(&base);
@@ -11867,7 +11955,15 @@ impl Nvn {
                     .map(Some);
             }
             // Separate bindings can produce different words of a grid.
-            // Publish those words before reading through another alias.
+            // Keep a completely covered grid on the GPU. Gaps or
+            // conflicting writers still need the ordinary readback.
+            let backend = self.gpu.as_mut().unwrap();
+            if length == 12
+                && let Some(binding) = backend.gather_indirect_grid(guest)?
+            {
+                backend.stat("stat: indirect grids gathered on GPU", 1);
+                return Ok(Some(binding));
+            }
             self.resolve_resident(core, Some(range.clone()))?;
             self.gpu_invalidate(range, None);
             self.gpu
@@ -12019,6 +12115,15 @@ impl Nvn {
                 .resident
                 .get(&base)
                 .is_none_or(|pool| pool.size != size && extent.is_none());
+        if refresh || extended {
+            for other in backend.resident.values() {
+                if other.base != base && other.base < base + size && base < other.base + other.size
+                {
+                    backend.aliased_mirrors.insert(base);
+                    backend.aliased_mirrors.insert(other.base);
+                }
+            }
+        }
         if (refresh || extended)
             && capacity > size
             && !size.is_multiple_of(echora_shader_abi::PAGE_SIZE)
@@ -12161,6 +12266,9 @@ impl Nvn {
             }
         }
         add_range(&mut pool.gpu_dirty, guest..guest + 16);
+        if !backend.aliased_mirrors.is_empty() && backend.aliased_mirrors.contains(&base) {
+            backend.mirror_report(base, guest)?;
+        }
         // A removal makes the combined index stale. Its next reader
         // rebuilds from every pool, including this report.
         let (stamp, ranges) = backend.dirty_index.get_mut();
@@ -24047,6 +24155,83 @@ mod replay_input_wait_tests {
     }
 
     #[test]
+    fn new_report_supersedes_only_its_bytes_in_an_older_alias() {
+        let Some((mut nvn, mut memory, base, address)) = counter_fixture(0x24) else {
+            return;
+        };
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let guest = base + 8192;
+        for start in [base, base + 4096] {
+            nvn.bind_resident_allocation(
+                &mut core,
+                guest,
+                32,
+                false,
+                (start, base + 16384 - start, 0x24),
+            )
+            .unwrap();
+        }
+        let backend = nvn.gpu.as_mut().unwrap();
+        let mut keys = backend.resident.keys().copied();
+        let latest = keys.next().unwrap();
+        let earlier = keys.next().unwrap();
+        backend
+            .renderer
+            .fill_resident(earlier, guest - earlier, 32, 7)
+            .unwrap();
+        backend
+            .resident
+            .get_mut(&earlier)
+            .unwrap()
+            .gpu_dirty
+            .push(guest..guest + 32);
+        backend.dirty_removals += 1;
+        assert!(backend.resident_writes_pending(&(guest..guest + 32)));
+        nvn.gpu_samples_reset().unwrap();
+        assert!(
+            nvn.gpu_samples_report(&mut core, address + 8192 + 8, 42)
+                .unwrap()
+        );
+        let backend = nvn.gpu.as_ref().unwrap();
+        assert_eq!(
+            backend.resident[&earlier].gpu_dirty,
+            [guest..guest + 8, guest + 24..guest + 32]
+        );
+        assert!(backend.resident_writes_pending(&(guest + 8..guest + 24)));
+        let (_, at) = nvn
+            .indirect_arguments(&mut core, guest + 16, 4, |_| unreachable!())
+            .unwrap()
+            .unwrap();
+        assert_eq!(at, guest + 16 - latest);
+        let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
+        assert_eq!(renderer.completed_serial(), 0);
+        let token = renderer
+            .read_resident(earlier, guest - earlier, 32)
+            .unwrap();
+        nvn.resolve_resident(&mut core, Some(guest..guest + 32))
+            .unwrap();
+        let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
+        let copy = renderer.take_reads(&[token]);
+        assert_eq!(
+            copy[&token],
+            [7u32, 7, 0, 0, 42, 0, 7, 7]
+                .map(u32::to_le_bytes)
+                .as_flattened()
+        );
+        for (offset, word) in [7, 7, 0, 0, 42, 0, 7, 7].into_iter().enumerate() {
+            assert_eq!(
+                core.memory.read_u32(guest + offset as u64 * 4).unwrap(),
+                word
+            );
+        }
+    }
+
+    #[test]
     fn indirect_arguments_follow_the_writing_mirror_across_aliases() {
         let Some((mut nvn, mut memory, base, _)) = counter_fixture(0x24) else {
             return;
@@ -24131,17 +24316,31 @@ mod replay_input_wait_tests {
             .push(guest..guest + 4);
         backend.resident.get_mut(&writer).unwrap().gpu_dirty[0].start += 4;
         backend.dirty_removals += 1;
+        let completed = backend.renderer.completed_serial();
         let token = read(&mut nvn, &mut core, 12);
         let backend = nvn.gpu.as_mut().unwrap();
         assert_eq!(
-            backend.stat_value("stat: indirect arguments gathered across mirrors"),
+            backend.stat_value("stat: indirect grids gathered on GPU"),
             1
         );
+        assert_eq!(backend.renderer.completed_serial(), completed);
+        assert_eq!(core.memory.read_u32(guest).unwrap(), 0);
         let renderer = &mut backend.renderer;
         renderer.flush().unwrap();
         assert_eq!(
             renderer.take_reads(&[token])[&token],
             [5u32, 3, 3].map(u32::to_le_bytes).as_flattened()
+        );
+
+        // A gap or two simultaneous claims cannot be reconstructed by
+        // this copy path. Neither case should record a partial grid.
+        backend.resident.get_mut(&writer).unwrap().gpu_dirty[0].start = guest + 8;
+        assert!(backend.gather_indirect_grid(guest).unwrap().is_none());
+        backend.resident.get_mut(&writer).unwrap().gpu_dirty[0].start = guest;
+        assert!(backend.gather_indirect_grid(guest).unwrap().is_none());
+        assert_eq!(
+            backend.renderer.recorded_serial(),
+            backend.renderer.completed_serial()
         );
     }
 

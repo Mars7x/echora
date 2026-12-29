@@ -40,8 +40,9 @@ in shader buffers and GPU page table reads.
 [Incremental page table updates](docs/research.md#overlapping-pools-in-incremental-page-tables)
 preserve the mapping order of a full rebuild when pools overlap.
 [Indirect draws and dispatches](docs/research.md#indirect-counts-in-overlapping-buffers)
-now use the buffer that supplied the counts when another buffer covers
-the same address.
+now use the buffer that supplied the counts. When separate buffers
+supply different words of a complete dispatch grid, Echora can combine
+them on the GPU without waiting for a CPU readback.
 [Recording counter reports](docs/research.md#recording-repeated-visibility-reports)
 and [copying completed reports back](docs/research.md#copying-completed-reports-back)
 got faster in isolated tests. [Reusing unchanged guest memory mappings](docs/research.md#reusing-the-guest-memory-index)

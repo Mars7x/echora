@@ -170,10 +170,15 @@ moving scene with image capture disabled.
 Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib indirect_arguments_follow`
 with Vulkan available. It checks the selected buffer and offset by reading
 the count bytes back for [overlapping allocations](research.md#indirect-counts-in-overlapping-buffers).
-The test skips without a GPU backend. In gameplay reports,
-`stat: indirect arguments gathered across mirrors` counts requests
-that needed a readback because no single writer supplied the whole
-binding or more than one mirror had pending writes.
+Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib new_report_supersedes`
+for overlapping counter writes and `cargo test -p echora-gpu --lib resident_copies`
+for copy bounds and pending source and destination reports. These tests
+can skip without a GPU backend.
+
+In gameplay reports, `stat: indirect grids gathered on GPU` counts
+complete grids assembled by GPU copies. The separate counter
+`stat: indirect arguments gathered across mirrors` records fallbacks
+to the guest memory path.
 
 ## Testing visibility counter order
 
