@@ -150,6 +150,10 @@ resolved = nvn.get("texture_address_resolutions")
 retained = nvn.get("texture_address_retained_hits")
 if resolved is not None and retained is not None:
     print(f"Texture addresses resolved {resolved:,}, repeat resolutions avoided {retained:,}")
+lookups = notes.get("stat: shared span index lookups")
+reused = notes.get("stat: draw input write lookups reused")
+if lookups is not None and reused is not None:
+    print(f"Shared span searches {lookups:,}, draw input write checks reused {reused:,}")
 pieces = notes.get("stat: replay thread pieces")
 if pieces is not None:
     print(f"Replay pieces {pieces:,}")

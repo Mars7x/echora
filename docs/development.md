@@ -360,6 +360,16 @@ Texture checks can run during replay, and several workers can wait at
 once. Compare each counter across runs of the same length. Adding them
 would count some time more than once.
 
+The shared span line shows searches for guest ranges overlapping file
+mappings and draw input checks that reused a previous result. Searches
+include callers outside draw preparation. The two counters together
+measure demand for overlap searches, so the ratio of reused checks to
+their sum estimates the fraction of searches avoided. It is not a
+per-draw hit rate. The cache holds no GPU handles or guest data.
+Run `cargo test -p echora-runtime --lib gpu::pool_tests` with
+`ECHORA_GPU=1` on a Vulkan host to check changes to write ranges,
+completion, mappings and table extensions.
+
 The texture address line counts lookups that needed a fresh resolution
 (`nvn.texture_address_resolutions`, including failures) and repeat
 resolutions avoided (`nvn.texture_address_retained_hits`). Only the

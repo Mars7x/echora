@@ -2924,6 +2924,81 @@ thresholds miss subtler flicker and smaller regions.
 All six runs completed without device loss, skipped GPU operations,
 stale submissions or sync timeouts. Both checkpoint checksums matched.
 
+### Six or eight submission slots
+
+Each slot holds its own 64 MiB upload ring, command and descriptor
+pools, deferred reads and resources awaiting retirement. Two more slots
+allow two more batches to be outstanding before reuse and allocate
+another 128 MiB of rings. We kept the limit of 100 work items per batch.
+
+| Route | Slots | FPS | p95 ms | Slot fence wait ms | Deferred uniform reads | Peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 8 | 22.056 | 61.828 | 12 | 1,281 | 10,460.7 |
+| Room | 8 | 23.533 | 47.817 | <1 | 2,126 | 10,302.1 |
+| Room | 6 | 23.334 | 47.836 | 8 | 2,242 | 10,340.3 |
+| Forest | 6 | 22.256 | 64.071 | 180 | 814 | 10,479.2 |
+
+The six-slot runner matched the original binary byte for byte.
+Peak RSS is the Linux child-process high-water mark for each full
+trial, including startup. It excludes device-only memory and need not
+rise with the amount of allocated ring space. Fence waits cover only
+slot rotation during the timed windows. Eight slots shortened those
+waits, but the forest deferred more uniform reads. The two routes
+moved by about 0.2 FPS in opposite directions. We kept six slots.
+
+### Reusing draw input write checks
+
+Before a draw, the replay worker checks whether it should give up the
+lock while a GPU write to a uniform finishes. Preparing the draw then
+asks about many of the same byte ranges. Each query used to search the
+guest memory mappings and then find the most recent submission that
+could write any overlapping file bytes.
+
+The guest file index now remembers 128 results, including unmapped
+ranges. Reuse requires the same start and end, completed submission
+and write revision. Each recorded store advances the revision even
+if it belongs to the same submission. Extending a page table can
+project pending stores onto additional bytes and also advances the
+revision. Publishing or dropping a shared pool rebuilds the index
+before the next lookup. These checks reuse only the dependency
+calculation. The draw still reads the current data.
+
+| Route | Build | Searches | Checks reused | µs/draw | Replay ms/frame | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | Control | 14,802,143 | 0 | 12.063 | 29.410 | 22.256 | 64.071 |
+| Forest | Reuse | 8,297,909 | 6,441,830 | 11.667 | 28.062 | 22.447 | 63.799 |
+| Forest | Repeat | 8,447,750 | 6,376,921 | 11.703 | 28.960 | 22.523 | 67.604 |
+| Room | Control | 18,170,306 | 0 | 12.620 | 20.144 | 23.334 | 47.836 |
+| Room | Reuse | 9,983,559 | 8,239,071 | 12.136 | 19.499 | 23.717 | 46.899 |
+| Room | Repeat | 9,939,633 | 8,233,218 | 12.273 | 19.544 | 23.592 | 46.568 |
+
+Controls are the six-slot runs above. Searches include all guest file
+overlap queries. In the four optimized runs, 43–45% of the combined
+searches and reused checks avoided a walk. The first pair ran forest
+then room. The repeat reversed the order. Mean draw time was about 3%
+lower than these controls, but guest work varied. Thread 85 ran 35.35
+and 36.31 billion forest instructions versus 37.75 billion in the control.
+The earlier [mapping runs](#overlapping-host-visible-memory-pools)
+also reached similar FPS. The consistent result is the reduction in
+searches. Every interval still exceeded the 16.67 ms budget.
+
+A separate diagnostic build repeated the original overlap search on
+every hit and asserted that the newest writer matched. All 6,353,354
+forest and 8,218,379 room comparisons in the measured windows agreed.
+All 946 forest and 1,608 room page tables passed validation. We removed
+the extra searches before rebuilding the release runner.
+
+The same runs captured 800 forest and 1,600 room frames. No frame or
+tile met the [earlier blackout or flash criteria](#overlapping-host-visible-memory-pools).
+The largest forest tile dip, 61.65 luma units at present 3,888,
+occurred during a camera sweep. Inspection of presents 3,886–3,890
+showed scenery moving through the tile. We could not identify the dip
+as a rendering error. These checks cannot exclude subtle flicker.
+
+All ten runs including the slot comparison finished without device
+loss, skipped GPU operations, stale submissions or sync timeouts.
+Both saves retained their checksums.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

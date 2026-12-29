@@ -600,6 +600,8 @@ pub struct Backend {
     unbounded_write_serial: u64,
     queue_reads: QueueReads,
     shared_writes: VecDeque<(u64, BoundedWrites)>,
+    write_revision: u64,
+    input_write_hits: std::cell::Cell<u64>,
     /// Compute stage keys translated with raw storage pointers
     /// (`Parameters::native_pointers`).
     native_programs: std::collections::HashSet<u64>,
@@ -893,15 +895,25 @@ impl SharedRange {
     }
 }
 
+/// The uniform preflight and the draw often ask about the same bytes.
+/// An entry belongs to a single GuestFileIndex, so republishing any pool
+/// also drops cached misses and results from previous file aliases.
+struct InputWrite {
+    guest: std::ops::Range<u64>,
+    revision: u64,
+    completed: u64,
+    serial: Option<u64>,
+}
+
 /// Imported guest spans indexed by address, in their original lookup
 /// order when several spans cover a request.
-#[derive(Default)]
 struct GuestFileIndex {
     generation: usize,
     spans: Vec<GuestFileSpan>,
     buckets: super::SpanBuckets,
     // Remember search positions for nearby requests within this generation.
     hints: [std::cell::Cell<usize>; 32],
+    input_writes: Box<[Option<InputWrite>; 128]>,
     /// Lookups and spans walked in the current profiling interval.
     walks: std::cell::Cell<[u64; 2]>,
 }
@@ -913,6 +925,12 @@ struct GuestFileSpan {
     order: usize,
     file: i32,
     offset: u64,
+}
+
+impl Default for GuestFileIndex {
+    fn default() -> Self {
+        Self::new(0, std::iter::empty())
+    }
 }
 
 impl GuestFileIndex {
@@ -943,6 +961,7 @@ impl GuestFileIndex {
             spans,
             buckets,
             hints: Default::default(),
+            input_writes: Box::new(std::array::from_fn(|_| None)),
             walks: Default::default(),
         }
     }
@@ -1090,6 +1109,8 @@ impl Backend {
             unbounded_write_serial: 0,
             queue_reads: QueueReads::default(),
             shared_writes: VecDeque::new(),
+            write_revision: 0,
+            input_write_hits: Default::default(),
             native_programs: Default::default(),
             page_table: None,
             page_build: None,
@@ -1163,6 +1184,8 @@ impl Backend {
         self.page_table_wrote = true;
         self.page_table_wrote_after_signal = true;
         self.page_table_write_serial = serial;
+        // Several stores can extend the same submission.
+        self.write_revision += 1;
         if let Some(mut writes) = bounded {
             if !writes.indexed.is_empty() {
                 self.stat("stat: writes recorded with a file page index", 1);
@@ -1281,6 +1304,8 @@ impl Backend {
         else {
             return;
         };
+        // Reprojection can change which file bytes a recorded write reaches.
+        self.write_revision += 1;
         let projected = self
             .shared_writes
             .iter()
@@ -1609,6 +1634,10 @@ impl Backend {
         {
             notes.insert(name.into(), counter);
         }
+        notes.insert(
+            "stat: draw input write lookups reused".into(),
+            self.input_write_hits.get(),
+        );
         if let Ok(index) = self.shared_guest_index.try_borrow() {
             let [lookups, walked] = index.walks.get();
             notes.insert("stat: shared span index lookups".into(), lookups);
@@ -2477,6 +2506,7 @@ impl Nvn {
             backend.renderer.restart_timing();
             backend.projection_counts.set([0; 4]);
             backend.shared_guest_index.get_mut().walks.set([0; 2]);
+            backend.input_write_hits.set(0);
         }
     }
 
@@ -8968,15 +8998,36 @@ impl Nvn {
         // Every write recorded so far has finished (the common case between
         // a frame's compute passes): nothing to wait for, without walking
         // the shared spans and their recorded writes.
-        if !backend.page_table_writes
-            || backend.page_table_write_serial <= backend.renderer.completed_serial()
-        {
+        let completed = backend.renderer.completed_serial();
+        if !backend.page_table_writes || backend.page_table_write_serial <= completed {
             return None;
         }
-        self.shared_guest_index()?
-            .overlapping(range)
+        let mut index = self.shared_guest_index()?;
+        let revision = backend.write_revision;
+        // Mix page and subpage bits because uniform starts are often aligned.
+        let slot = ((range.start >> 4) ^ (range.start >> 11) ^ (range.start >> 18)) as usize
+            % index.input_writes.len();
+        if let Some(known) = &index.input_writes[slot]
+            && known.revision == revision
+            && known.completed == completed
+            && known.guest == range
+        {
+            backend
+                .input_write_hits
+                .set(backend.input_write_hits.get() + 1);
+            return known.serial;
+        }
+        let serial = index
+            .overlapping(range.clone())
             .map(|span| backend.shared_write_serial(span))
-            .max()
+            .max();
+        index.input_writes[slot] = Some(InputWrite {
+            guest: range,
+            revision,
+            completed,
+            serial,
+        });
+        serial
     }
 
     /// A queued CPU-side store must follow earlier in-place reads. No
@@ -20435,6 +20486,96 @@ mod pool_tests {
     }
 
     #[test]
+    fn draw_input_writes_follow_new_ranges_in_one_submission_and_republished_aliases() {
+        let Ok(Some(mut backend)) = Backend::create(None) else {
+            return;
+        };
+        let base = 0x4000;
+        backend.shared_pools.insert(base, (64, 1, 0));
+        backend.record_pool_share(base, 64);
+        let store = |start| {
+            Some(
+                vec![SharedRange {
+                    file: 1,
+                    start,
+                    end: start + 8,
+                }]
+                .into(),
+            )
+        };
+        backend.record_page_table_write(1, store(8));
+        let mut nvn = Nvn {
+            gpu: Some(backend),
+            ..Nvn::default()
+        };
+        let read = |nvn: &Nvn, len| nvn.draw_input_write_serial(base..base + len);
+        assert_eq!(read(&nvn, 8), Some(0));
+        assert_eq!(read(&nvn, 8), Some(0));
+        assert_eq!(nvn.gpu.as_ref().unwrap().input_write_hits.get(), 1);
+        assert_eq!(read(&nvn, 9), Some(1));
+        assert_eq!(read(&nvn, 8), Some(0));
+        nvn.gpu
+            .as_mut()
+            .unwrap()
+            .record_page_table_write(1, store(0));
+        assert_eq!(read(&nvn, 8), Some(1));
+        let other = 0x40_4000;
+        assert_eq!(nvn.draw_input_write_serial(other..other + 8), None);
+        let backend = nvn.gpu.as_mut().unwrap();
+        backend.shared_pools.insert(other, (64, 1, 0));
+        backend.record_pool_share(other, 64);
+        assert_eq!(nvn.draw_input_write_serial(other..other + 8), Some(1));
+        let backend = nvn.gpu.as_mut().unwrap();
+        backend.shared_pools.insert(other, (64, 2, 0));
+        backend.record_pool_share(other, 64);
+        assert_eq!(nvn.draw_input_write_serial(other..other + 8), Some(0));
+        nvn.gpu.as_mut().unwrap().record_page_table_write(2, None);
+        assert_eq!(nvn.draw_input_write_serial(other..other + 8), Some(2));
+        nvn.reset_gpu_stats();
+        assert_eq!(nvn.gpu.as_ref().unwrap().input_write_hits.get(), 0);
+    }
+
+    #[test]
+    fn completing_an_earlier_submission_updates_the_cached_write_floor() {
+        let Ok(Some(mut backend)) = Backend::create(None) else {
+            return;
+        };
+        let base = 0x4000;
+        backend.shared_pools.insert(base, (64, 1, 0));
+        backend.record_pool_share(base, 64);
+        backend.renderer.resident_buffer(base, 4096).unwrap();
+        backend.renderer.upload_resident(base, 0, &[1; 16]).unwrap();
+        let first = backend.renderer.recorded_serial();
+        backend.renderer.submit_through(first).unwrap();
+        backend.renderer.upload_resident(base, 0, &[2; 16]).unwrap();
+        let second = backend.renderer.recorded_serial();
+        assert!(second > first);
+        backend.record_page_table_write(
+            second,
+            Some(
+                vec![SharedRange {
+                    file: 1,
+                    start: 32,
+                    end: 48,
+                }]
+                .into(),
+            ),
+        );
+        let mut nvn = Nvn {
+            gpu: Some(backend),
+            ..Nvn::default()
+        };
+        let read = |nvn: &Nvn| nvn.draw_input_write_serial(base..base + 8);
+        let initial = nvn.gpu.as_ref().unwrap().renderer.completed_serial();
+        assert_eq!(read(&nvn), Some(initial));
+        assert_eq!(read(&nvn), Some(initial));
+        nvn.gpu.as_mut().unwrap().renderer.wait_for(first).unwrap();
+        assert_eq!(read(&nvn), Some(first));
+        nvn.gpu.as_mut().unwrap().renderer.flush().unwrap();
+        assert_eq!(read(&nvn), None);
+    }
+
+    #[test]
     fn projected_writes_follow_only_additions_to_their_own_table() {
         let Ok(Some(mut backend)) = Backend::create(None) else {
             return;
@@ -20494,10 +20635,23 @@ mod pool_tests {
             .set_page_table((0, 1), entries(&[address, 0, 0]), None)
             .unwrap();
         assert_eq!(first, unchanged);
-        let extended = backend
+        let base = 0x10000;
+        backend.shared_pools.insert(base, (page, 1, page));
+        backend.record_pool_share(base, page);
+        let mut nvn = Nvn {
+            gpu: Some(backend),
+            ..Nvn::default()
+        };
+        assert_eq!(nvn.draw_input_write_serial(base..base + 8), Some(0));
+        let extended = nvn
+            .gpu
+            .as_mut()
+            .unwrap()
             .set_page_table((0, 2), entries(&[address, address + page, 0]), None)
             .unwrap();
         assert_eq!(extended, first);
+        assert_eq!(nvn.draw_input_write_serial(base..base + 8), Some(1));
+        let mut backend = nvn.gpu.take().unwrap();
         assert_eq!(backend.shared_write_serial(touches(0)), 1);
         assert_eq!(backend.shared_write_serial(touches(page)), 1);
         assert_eq!(backend.shared_write_serial(touches(page + 8)), 0);

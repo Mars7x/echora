@@ -75,7 +75,14 @@ reduced time per submission by 12% in a forest comparison with matching
 memory range counts. The two forest runs with this placement averaged
 22.37 FPS. The room reached 23.59 FPS. Overall frame rates changed little.
 
-Two Radeon runs per route averaged **22.87 FPS in the forest** and
+[Reusing draw input write checks](docs/research.md#reusing-draw-input-write-checks)
+avoided 43–45% of shared memory range searches. Two runs per route
+measured **22.45–22.52 FPS in the forest** and **23.59–23.72 FPS in the post-cutscene
+room**. Frame rates stayed within the previous range. We kept
+[six Vulkan submission slots](docs/research.md#six-or-eight-submission-slots)
+after testing eight on both routes.
+
+Earlier Radeon runs averaged **22.87 FPS in the forest** and
 **24.04 FPS in the post-cutscene room**. [Rotating up to three texture pool sets](docs/research.md#rotating-three-texture-pool-sets)
 reduced time waiting to rewrite descriptors by over 97% on both routes.
 The busiest guest thread also ran fewer instructions. Replay still took
@@ -147,7 +154,7 @@ when two private pools shared storage. Neither route exercised that
 layout during the fix’s benchmark runs.
 [Overlapping host-visible pools](docs/research.md#overlapping-host-visible-memory-pools)
 now keep the full live mapping when a shorter pool shares its start.
-The latest Radeon tests measured **21.50–22.63 FPS in the forest** and
+Those Radeon tests measured **21.50–22.63 FPS in the forest** and
 **23.73–23.76 FPS in the room**. Neither route exercised this layout
 during the timed windows.
 See the
