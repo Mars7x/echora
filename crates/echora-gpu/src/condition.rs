@@ -139,9 +139,7 @@ impl Renderer {
         // A condition left active would gate the comparison as well.
         self.end_condition();
         if self.occlusion.as_ref().is_some_and(|occlusion| {
-            let pending = |buffer, offset| {
-                occlusion.pending_at(buffer, offset) || occlusion.pending_at(buffer, offset + 4)
-            };
+            let pending = |buffer, offset| occlusion.pending_overlaps(buffer, offset, 8);
             pending(word.0, word.1)
                 || matches!(other, Comparand::Word(buffer, offset) if pending(buffer, offset))
         }) {

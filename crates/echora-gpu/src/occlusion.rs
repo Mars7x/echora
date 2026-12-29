@@ -293,9 +293,18 @@ impl Occlusion {
     /// Whether a report waiting to be written (`resolve`) goes to the
     /// word at `offset` in `buffer`.
     pub(crate) fn pending_at(&self, buffer: vk::Buffer, offset: u64) -> bool {
-        self.pending.iter().any(|report| {
-            report.buffer == buffer && report.offset <= offset && offset < report.offset + 16
-        })
+        self.pending_overlaps(buffer, offset, 4)
+    }
+
+    /// A partial transfer can overwrite either the count or timestamp.
+    pub(crate) fn pending_overlaps(&self, buffer: vk::Buffer, offset: u64, length: u64) -> bool {
+        let end = offset.saturating_add(length);
+        length != 0
+            && self.pending.iter().any(|report| {
+                report.buffer == buffer
+                    && report.offset < end
+                    && offset < report.offset.saturating_add(16)
+            })
     }
 
     /// Whether a segment can begin inside a rendering pass: the slot has
@@ -990,6 +999,40 @@ fn sum_program() -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pending_reports_precede_overlapping_fills_and_uploads() {
+        let Ok(gpu) = crate::vulkan::Gpu::new() else {
+            return;
+        };
+        if !gpu.buffer_device_address {
+            return;
+        }
+        let mut renderer = crate::renderer::Renderer::new(gpu).unwrap();
+        let (buffer, _) = renderer.resident_buffer(1, 96).unwrap();
+        let stamp = 0x1122_3344_5566_7788_u64;
+        renderer.samples_reset().unwrap();
+        renderer.samples_report(buffer, 16, stamp).unwrap();
+        // Adjacent transfers must leave the batch open.
+        renderer.fill_resident(1, 0, 16, 0).unwrap();
+        renderer.upload_resident(1, 32, &[1; 16]).unwrap();
+        assert!(renderer.occlusion.as_ref().unwrap().pending_at(buffer, 16));
+        // Start outside the report and overwrite its first word only.
+        renderer.fill_resident(1, 12, 8, 0xaabb_ccdd).unwrap();
+        let a = renderer.read_resident(1, 16, 16).unwrap();
+        // A four-byte-aligned report takes the transfer fallback.
+        renderer.samples_report(buffer, 52, stamp).unwrap();
+        renderer.upload_resident(1, 64, &[0xaa; 8]).unwrap();
+        let b = renderer.read_resident(1, 52, 20).unwrap();
+        renderer.flush().unwrap();
+        let results = renderer.take_reads(&[a, b]);
+        let mut pair = [0_u64.to_le_bytes(), stamp.to_le_bytes()].concat();
+        let mut second = pair[..12].to_vec();
+        second.extend([0xaa; 8]);
+        pair[..4].copy_from_slice(&0xaabb_ccdd_u32.to_le_bytes());
+        assert_eq!(results[&a], pair);
+        assert_eq!(results[&b], second);
+    }
+
     #[test]
     fn resident_reports_store_aligned_pairs_and_order_overlaps() {
         let Ok(gpu) = crate::vulkan::Gpu::new() else {

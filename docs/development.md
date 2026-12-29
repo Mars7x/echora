@@ -165,6 +165,15 @@ moving scene with image capture disabled.
 | `ECHORA_PC_STACKS=LO-HI` | Record up to 16 frames per sample for guest PCs in the hexadecimal range `LO <= PC < HI`. The report lists the 32 most frequent chains in `pc_stacks`. The first two entries are the sampled PC and link register, followed by saved return addresses. |
 | `ECHORA_PC_SAMPLES_FROM=N` | Sample guest PCs and stacks only from presented frame N on. Every sixteenth host boundary contributes 16 hits. These counts do not measure elapsed time. |
 
+## Testing visibility counter order
+
+Run `cargo test -p echora-gpu --lib pending_reports_precede` with a
+Vulkan device that supports buffer device addresses. The test can skip
+without that feature. It checks a clear crossing the first four bytes
+of a count and an upload crossing the last four bytes of a timestamp.
+Adjacent writes must leave the counter pending. See the
+[ordering regression](research.md#ordering-counter-reports-before-buffer-writes).
+
 ## Testing packed GPU buffers
 
 On Linux, run the two DMA tests on a Vulkan device with access to

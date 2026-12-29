@@ -98,6 +98,10 @@ from 15.99 to 1.37 µs per bind and rotation.
 now check the exact address selected by the shader when multiple
 imports cover the same bytes. Searches through gaps also stop earlier.
 
+[Visibility counters](docs/research.md#ordering-counter-reports-before-buffer-writes)
+now preserve later clears and uploads that overwrite part of a pending
+report. Software Vulkan reproduced the lost clear before the fix.
+
 The previous [completed Radeon runs](docs/research.md#shared-uniform-descriptor-bounds)
 averaged **21.93 FPS in the forest** and **23.59 FPS in the post-cutscene
 room**. Echora now checks the full range a shared uniform exposes to

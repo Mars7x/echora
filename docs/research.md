@@ -3474,6 +3474,30 @@ ranges. The benchmark excludes memory transfers and rendering.
 The software Vulkan test environment lacks `/dev/udmabuf`. The two
 hardware import tests remain outstanding for this change.
 
+### Ordering counter reports before buffer writes
+
+The forest profile on `05a7705` recovered 816,218 resident ranges from
+finished sample reports over 800 frames. All 916,909,256 bytes counted
+as ring readbacks came from archiving render targets. The counter
+results came from the existing host-visible sums.
+
+A queued visibility report writes an eight-byte count followed by an
+eight-byte timestamp. Previously a buffer clear could run before the
+renderer recorded the pending report. A barrier on the clear could
+only order commands already recorded. On Lavapipe, a clear covering
+the first four bytes of a count left zero there after readback instead
+of the requested `0xaabbccdd`.
+
+Before a fill or upload, the renderer now resolves the pending batch
+if any report overlaps the destination. A transfer ending exactly
+where a report starts or beginning exactly where it ends leaves the
+batch open. The comparison shader checks each eight-byte operand in
+one pass over pending reports. The [regression](development.md#testing-visibility-counter-order)
+covers a direct shader store and a four-byte-aligned destination that
+requires ordered transfers. The result establishes command ordering
+in this test. Its effects on gameplay and Radeon stability remain
+unmeasured.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

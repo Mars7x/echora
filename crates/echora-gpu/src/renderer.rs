@@ -2644,6 +2644,26 @@ impl Renderer {
         Ok(true)
     }
 
+    /// A barrier cannot order a counter whose resolve has not been
+    /// recorded yet. Keep unrelated reports batched until their next use.
+    fn buffer_write_commands(
+        &mut self,
+        buffer: vk::Buffer,
+        at: u64,
+        length: u64,
+    ) -> Result<vk::CommandBuffer, String> {
+        let commands = self.commands()?;
+        if self
+            .occlusion
+            .as_ref()
+            .is_some_and(|queries| queries.pending_overlaps(buffer, at, length))
+        {
+            self.end_condition();
+            self.occlusion_resolve(commands);
+        }
+        Ok(commands)
+    }
+
     fn fill_buffer(
         &mut self,
         buffer: vk::Buffer,
@@ -2651,7 +2671,7 @@ impl Renderer {
         length: u64,
         value: u32,
     ) -> Result<(), String> {
-        let commands = self.commands()?;
+        let commands = self.buffer_write_commands(buffer, at, length)?;
         let before = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
@@ -2703,8 +2723,11 @@ impl Renderer {
         length: u64,
     ) -> Result<(), String> {
         let &(buffer, _, size) = self.resident.get(&key).ok_or("no such resident buffer")?;
-        let commands = self.commands()?;
         let length = length.min(size.saturating_sub(at));
+        if length == 0 {
+            return Ok(());
+        }
+        let commands = self.buffer_write_commands(buffer, at, length)?;
         let before = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
