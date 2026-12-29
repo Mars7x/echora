@@ -767,36 +767,22 @@ impl Emitter {
             }
             list
         };
-        if let (Some(packed), TextureOp::Gather { component }) = (per_tap, texture.op) {
-            // One gather per tap at that tap's offset (signed six bits per
-            // byte: x0, y0, x1, y1 then x2, y2, x3, y3), keeping its tap.
+        // Decode the signed six-bit displacements once, before choosing
+        // the float, unsigned or signed view of a bindless texture.
+        let tap_offsets = per_tap.map(|packed| {
             self.module.capability(capability::IMAGE_GATHER_EXTENDED);
             let six = self.constant(6);
-            let component = self.constant(u32::from(component));
-            let mut taps = Vec::new();
-            for tap in 0..4u32 {
-                let word = packed[tap as usize / 2];
-                let at = |e: &mut Self, byte: u32| {
-                    let shift = e.constant(byte * 8);
-                    e.value(op::BIT_FIELD_S_EXTRACT, e.u32, &[word, shift, six])
+            std::array::from_fn(|tap| {
+                let word = packed[tap / 2];
+                let mut field = |byte| {
+                    let shift = self.constant(byte * 8);
+                    self.value(op::BIT_FIELD_S_EXTRACT, self.u32, &[word, shift, six])
                 };
-                let x = at(self, tap % 2 * 2);
-                let y = at(self, tap % 2 * 2 + 1);
-                let offset = self.vector(self.u32, &[x, y]);
-                let operands = match reference {
-                    Some(reference) => vec![sampled, coordinate, reference, OPERAND_OFFSET, offset],
-                    None => vec![sampled, coordinate, component, OPERAND_OFFSET, offset],
-                };
-                let opcode = if reference.is_some() {
-                    op::IMAGE_DREF_GATHER
-                } else {
-                    op::IMAGE_GATHER
-                };
-                let gathered = self.value(opcode, vec4, &operands);
-                taps.push(self.texel_bits(types, gathered, tap));
-            }
-            return Ok(taps);
-        }
+                let byte = tap as u32 % 2 * 2;
+                let offsets = [field(byte), field(byte + 1)];
+                self.vector(self.u32, &offsets)
+            })
+        });
         // Match a bindless sample to its bound format and border color.
         let integer = self.pool_integer.take().filter(|_| reference.is_none());
         if let Some(views) = integer {
@@ -832,6 +818,11 @@ impl Emitter {
                         }
                         if let TextureOp::Gather { component } = texture.op {
                             let component = e.constant(u32::from(component));
+                            if let Some(offsets) = tap_offsets {
+                                return e.gather_taps(
+                                    types, sampled, coordinate, component, false, offsets,
+                                );
+                            }
                             e.value(
                                 op::IMAGE_GATHER,
                                 ty,
@@ -859,6 +850,19 @@ impl Emitter {
                     };
                     std::array::from_fn(|n| e.texel_bits(types, result, n as u32))
                 })
+                .into());
+        }
+        if let (Some(offsets), TextureOp::Gather { component }) = (tap_offsets, texture.op) {
+            let operand = reference.unwrap_or_else(|| self.constant(u32::from(component)));
+            return Ok(self
+                .gather_taps(
+                    types,
+                    sampled,
+                    coordinate,
+                    operand,
+                    reference.is_some(),
+                    offsets,
+                )
                 .into());
         }
         let result = match (texture.op, reference) {
@@ -911,6 +915,35 @@ impl Emitter {
             }
         };
         Ok((0..4).map(|n| self.texel_bits(types, result, n)).collect())
+    }
+
+    /// Each per-tap gather contributes only its own lane to the result.
+    fn gather_taps(
+        &mut self,
+        types: Types,
+        sampled: u32,
+        coordinate: u32,
+        operand: u32,
+        depth: bool,
+        offsets: [u32; 4],
+    ) -> [u32; 4] {
+        let ty = self.module.ty(Type::Vector {
+            component: types.component,
+            count: 4,
+        });
+        let opcode = if depth {
+            op::IMAGE_DREF_GATHER
+        } else {
+            op::IMAGE_GATHER
+        };
+        std::array::from_fn(|tap| {
+            let gathered = self.value(
+                opcode,
+                ty,
+                &[sampled, coordinate, operand, OPERAND_OFFSET, offsets[tap]],
+            );
+            self.texel_bits(types, gathered, tap as u32)
+        })
     }
 
     /// Resolve the format at the access. The sampler is only needed when

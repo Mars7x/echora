@@ -2040,6 +2040,27 @@ of the destination. It also checks zero-length updates, the last word’s
 padding, truncated captures and address overflow. The benchmark omits
 GPU waits and does not establish the distribution of sizes in gameplay.
 
+### Per-tap gathers from the texture pool
+
+A `TLD4.PTP` instruction reads one component from four texels, each
+with its own offset. The translator emitted these reads before checking
+the numeric format of a texture selected by a runtime handle. That
+always used the floating-point view. Echora now decodes the offsets
+once and gathers from the selected view with its matching sampler.
+
+In the [simulator test](development.md#testing-texture-gathers), the old
+shader returned floating-point bit patterns instead of 108, 111, 102
+and 109 from the unsigned image. The revised shader returned the four
+expected words for unsigned, signed and floating-point images.
+A separate Vulkan test on Lavapipe returned zero for a one-texel
+`R16G16_UINT` image before the change and the expected `0x4321`
+afterward. Signed and normalized readbacks also passed.
+
+We scanned 7,679 saved shader windows through the end identified by
+`sass::program_length`. Twenty-eight contained per-tap gathers, all
+directly bound. The sample contained no bindless per-tap gathers.
+These tests do not explain the forest lighting difference or device loss.
+
 ### Packing texture scaling flags directly
 
 Graphics and compute shaders read up to 128 texture scaling flags

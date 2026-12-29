@@ -806,6 +806,39 @@ mod tests {
             store,
             exit,
         ];
+        // SAFETY: the renderer owns the live instance and physical device.
+        let features = unsafe {
+            renderer
+                .gpu
+                .instance
+                .get_physical_device_features(renderer.gpu.physical)
+        };
+        // TLD4.PTP through UR4. Use a single texel to isolate numeric
+        // view selection from the simulator's offset and tap order test.
+        let gather_code = [
+            mov(4, u128::from(guest_address)),
+            mov(5, 0),
+            mov(0, u128::from(0.5f32.to_bits())),
+            mov(1, u128::from(0.5f32.to_bits())),
+            mov(2, 0),
+            mov(3, 0),
+            word(&[(0, 0x882), (16, 4), (32, 1)]),
+            word(&[
+                (0, 0xf63),
+                (16, 10),
+                (24, 0),
+                (32, 2),
+                (40, 4),
+                (61, 1),
+                (64, 12),
+                (72, 15),
+                (76, 2),
+                (81, 7),
+                (91, 1),
+            ]),
+            store,
+            exit,
+        ];
         let output = 1;
         let (buffer, _) = renderer.resident_buffer(output, PAGE_SIZE).unwrap();
         let address = renderer.buffer_address(buffer).unwrap();
@@ -859,10 +892,17 @@ mod tests {
                 border: [expected_border; 4],
                 ..sampler
             };
-            for (code, sampler, expected) in [
-                (fetch_code.as_slice(), sampler, expected),
-                (border_code.as_slice(), border, expected_border),
+            for (code, sampler, expected, bindless) in [
+                (fetch_code.as_slice(), sampler, expected, false),
+                (border_code.as_slice(), border, expected_border, false),
+                (gather_code.as_slice(), sampler, expected, true),
             ] {
+                if bindless
+                    && (renderer.gpu.texture_pool_layout.is_none()
+                        || features.shader_image_gather_extended == 0)
+                {
+                    continue;
+                }
                 renderer.fill_resident(output, 0, 4, 0).unwrap();
                 let stage = Arc::new(
                     translate(
@@ -874,12 +914,13 @@ mod tests {
                     )
                     .unwrap(),
                 );
-                let binding = stage
+                assert_eq!(stage.texture_pool_bindings != 0, bindless);
+                let textures = stage
                     .descriptors
                     .iter()
-                    .find(|d| d.kind() == DescriptorKind::Texture)
-                    .unwrap()
-                    .binding;
+                    .filter(|d| d.kind() == DescriptorKind::Texture)
+                    .map(|d| (d.binding, (source.clone(), sampler)))
+                    .collect();
                 let program = renderer.create_program(vec![stage]).unwrap();
                 let dispatch = Dispatch {
                     program: &program,
@@ -887,12 +928,22 @@ mod tests {
                     uniforms: HashMap::default(),
                     storage: HashMap::default(),
                     storage_in_place: HashMap::default(),
-                    textures: [(binding, (source.clone(), sampler))].into_iter().collect(),
+                    textures,
                     images: HashMap::default(),
                     image_formats: HashMap::default(),
                     indirect: None,
                     page_table: table,
-                    pool: Default::default(),
+                    pool: if bindless {
+                        vec![crate::pool::PoolEntry {
+                            texture: 1,
+                            sampler: 0,
+                            source: source.clone(),
+                            sampler_state: sampler,
+                        }]
+                        .into()
+                    } else {
+                        Default::default()
+                    },
                 };
                 renderer.dispatch(&dispatch).unwrap();
                 let token = renderer.read_resident(output, 0, 4).unwrap();
@@ -902,7 +953,7 @@ mod tests {
                 assert_eq!(
                     actual,
                     expected.to_le_bytes(),
-                    "{view:?}, {:?}",
+                    "{view:?}, {:?}, bindless gather {bindless}",
                     sampler.address,
                 );
             }

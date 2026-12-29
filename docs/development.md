@@ -240,6 +240,16 @@ replace `replay_binding_cost` in the preceding benchmark command with
 mean elapsed nanoseconds per capture and replay over about 4 MiB.
 The test uses checked guest memory with the GPU backend disabled.
 
+## Testing texture gathers
+
+Run `cargo test -p echora-shader --lib bindless_per_tap` with
+`spirv-val` on the path to validate the generated shader and check all
+four texture reads in the simulator. Run
+`cargo test -p echora-gpu --lib compute_texture_reads_match` on a
+Vulkan device with shader objects, buffer device addresses, texture pool
+support and extended image gathers. The GPU test can skip unsupported
+cases. See the [numeric view comparison](research.md#per-tap-gathers-from-the-texture-pool).
+
 ## Testing indirect counts
 
 Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib indirect_arguments_follow`

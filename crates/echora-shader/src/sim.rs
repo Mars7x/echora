@@ -6368,6 +6368,75 @@ mod tests {
     }
 
     #[test]
+    fn bindless_per_tap_gathers_select_the_bound_numeric_view() {
+        use echora_shader_abi::{TEXTURE_POOL_SET, texture_pool};
+        // UMOV UR4, 1. TLD4.PTP.G uses four separate offsets:
+        // (-1, 0), (1, 0), (0, -1), (0, 1).
+        let program = [
+            word(&[(0, 12, 0x882), (16, 8, 4), (32, 32, 1)]),
+            mov(0, 0.5f32.to_bits()),
+            mov(1, 0.5f32.to_bits()),
+            mov(2, 0x0001_003f),
+            mov(3, 0x0100_3f00),
+            word(&[
+                (0, 12, 0xf63),
+                (16, 8, 12),
+                (24, 8, 0),
+                (32, 8, 2),
+                (40, 6, 4),
+                (61, 3, 1),
+                (64, 8, 14),
+                (72, 4, 15),
+                (76, 2, 2),
+                (81, 3, 7),
+                (87, 2, 1),
+                (91, 1, 1),
+            ]),
+            EXIT,
+        ];
+        let code: Vec<_> = program.into_iter().map(decode).collect();
+        let (translated, registers, _) =
+            translate_with_registers(&code, &Layout::workgroup([1; 3])).unwrap();
+        assert_eq!(crate::spirv::tests::validate(&translated.spirv), None);
+        let image = |base: u32| Image {
+            width: 4,
+            height: 4,
+            depth: 1,
+            layers: 1,
+            texels: (0..16).map(|i| [0, base + i, 0, 0]).collect(),
+        };
+        for (flags, base) in [
+            (0, 1.0f32.to_bits()),
+            (texture_pool::FLAG_INTEGER, 100),
+            (
+                texture_pool::FLAG_INTEGER | texture_pool::FLAG_SIGNED,
+                (-100i32) as u32,
+            ),
+        ] {
+            let report = Machine::new(&translated.spirv).simulate(&Inputs {
+                workgroup_count: [1; 3],
+                image_arrays: HashMap::from([
+                    (
+                        (TEXTURE_POOL_SET, texture_pool::SAMPLED_2D, 1),
+                        image(1.0f32.to_bits()),
+                    ),
+                    ((TEXTURE_POOL_SET, texture_pool::UINT_2D, 1), image(base)),
+                ]),
+                uniforms: HashMap::from([(
+                    (TEXTURE_POOL_SET, texture_pool::FLAGS),
+                    [0, flags].into_iter().flat_map(u32::to_le_bytes).collect(),
+                )]),
+                ..Inputs::default()
+            });
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            let actual = std::array::from_fn(|n| {
+                report.invocations[0][&registers[&(12 + n as u8)]][0] as u32
+            });
+            assert_eq!(actual, [8, 11, 2, 9].map(|i| base + i), "flags {flags}");
+        }
+    }
+
+    #[test]
     fn bindless_queries_read_the_selected_numeric_view() {
         use echora_shader_abi::{TEXTURE_POOL_SET, texture_pool};
 

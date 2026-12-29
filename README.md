@@ -52,8 +52,9 @@ these CPU tests.
 cut the CPU time to record a repeated draw from 5.30 to 5.09 µs in a
 software Vulkan test.
 
-Software Vulkan tests have
-verified fixes for [texture bindings](docs/research.md#first-writes-to-bindless-texture-slots),
+Software Vulkan tests have verified fixes for
+[integer texture gathers](docs/research.md#per-tap-gathers-from-the-texture-pool),
+[texture bindings](docs/research.md#first-writes-to-bindless-texture-slots),
 [counter writes](docs/research.md#ordering-counter-reports-before-buffer-writes)
 and [stale visibility reports](docs/research.md#visibility-reports-used-by-shaders)
 in shader buffers and GPU page table reads.
