@@ -729,6 +729,8 @@ pub struct Backend {
     samples_reports: super::FastSet<u64>,
     /// Page-table writes can touch these mirrors without using a bound range.
     addressed_mirrors: super::FastSet<u64>,
+    /// Already mapped mirrors receiving reports since the last table lookup.
+    mapped_reports: super::FastSet<u64>,
     /// A failed predicate is a shortcut only for this exact report.
     rejected_sample: Option<(u64, u64, echora_gpu::SampleReport)>,
     /// Memory pools the GPU can read in place through guest memory's file
@@ -1176,6 +1178,7 @@ impl Backend {
             resident: HashMap::default(),
             samples_reports: super::FastSet::default(),
             addressed_mirrors: Default::default(),
+            mapped_reports: Default::default(),
             rejected_sample: None,
             shared_pools: HashMap::default(),
             shared_pieces: HashMap::default(),
@@ -9890,6 +9893,7 @@ impl Nvn {
             }
             if last_pool_at_base {
                 backend.addressed_mirrors.remove(&base);
+                backend.mapped_reports.remove(&base);
                 backend.renderer.retire_resident_buffer(base);
             }
             // Its pages may be released and reused: shared spans of them
@@ -10024,6 +10028,15 @@ impl Nvn {
         use echora_shader_abi::{PAGE_SHIFT, PAGE_SIZE};
         if super::debug_var_os("ECHORA_PAGE_TABLE").is_some_and(|value| value == "0") {
             return Ok(Default::default());
+        }
+        // Even an unchanged table can now point at queued counter writes.
+        if let Some(backend) = self.gpu.as_mut()
+            && !backend.mapped_reports.is_empty()
+        {
+            for &base in &backend.mapped_reports {
+                backend.renderer.prepare_mapped_reports(base)?;
+            }
+            backend.mapped_reports.clear();
         }
         // Host-visible pools reach the GPU through the file spans presents
         // record (`share_new_pools`, under the machine lock): a queue
@@ -10426,6 +10439,8 @@ impl Nvn {
                 if let Some(pool) = backend.resident.get_mut(&base) {
                     pool.reports.clear();
                 }
+                // Reports can predate the first mapping of a private pool.
+                backend.renderer.prepare_mapped_reports(base)?;
                 backend.addressed_mirrors.insert(base);
                 backend
                     .renderer
@@ -11933,6 +11948,7 @@ impl Nvn {
         };
         if created {
             backend.addressed_mirrors.remove(&base);
+            backend.mapped_reports.remove(&base);
         }
         // A larger alias using the same reservation must keep GPU writes
         // to the existing prefix. Only the new tail needs an initial copy.
@@ -12090,6 +12106,9 @@ impl Nvn {
         } else {
             pool.forget_reports(guest..guest + 16);
             backend.renderer.samples_report(buffer, offset, timestamp)?;
+            if backend.addressed_mirrors.contains(&base) {
+                backend.mapped_reports.insert(base);
+            }
         }
         add_range(&mut pool.gpu_dirty, guest..guest + 16);
         // A removal makes the combined index stale. Its next reader
@@ -23938,6 +23957,42 @@ mod replay_input_wait_tests {
             .state
             .insert("GpuAddress".into(), args([address, 0, 0, 0]));
         Some((nvn, memory, base, address))
+    }
+
+    #[test]
+    fn page_table_publishes_private_reports_on_first_mapping_and_reuse() {
+        let Some((mut nvn, mut memory, base, address)) = counter_fixture(0x21) else {
+            return;
+        };
+        if !nvn.gpu.as_ref().unwrap().renderer.gpu.buffer_device_address {
+            return;
+        }
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let key = "stat: reports stored by resolve shader";
+        nvn.gpu_samples_reset().unwrap();
+        assert!(nvn.gpu_samples_report(&mut core, address, 42).unwrap());
+        let table = nvn.page_table(&mut core).unwrap();
+        let backend = nvn.gpu.as_ref().unwrap();
+        assert!(backend.addressed_mirrors.contains(&base));
+        assert_eq!(backend.notes_with_stats().get(key), Some(&1));
+        assert!(nvn.gpu_samples_report(&mut core, address + 16, 43).unwrap());
+        assert_eq!(nvn.page_table(&mut core).unwrap().address, table.address);
+        let backend = nvn.gpu.as_mut().unwrap();
+        assert_eq!(backend.renderer.take_stats().get(key), Some(&1));
+        assert_eq!(
+            backend.notes_with_stats().get("stat: page table builds"),
+            Some(&1)
+        );
+        let renderer = &mut backend.renderer;
+        let token = renderer.read_resident(base, 0, 32).unwrap();
+        renderer.flush().unwrap();
+        let words = [0_u64, 42, 0, 43].map(u64::to_le_bytes);
+        assert_eq!(renderer.take_reads(&[token])[&token], words.as_flattened());
     }
 
     #[test]

@@ -2037,6 +2037,14 @@ impl Renderer {
         at.is_multiple_of(16).then_some(at)
     }
 
+    /// A shader can reach any byte of this mirror through the page table.
+    pub fn prepare_mapped_reports(&mut self, key: u64) -> Result<(), String> {
+        if let Some(&(buffer, _, size)) = self.resident.get(&key) {
+            self.prepare_report_inputs(std::iter::once((buffer, 0, size)))?;
+        }
+        Ok(())
+    }
+
     /// The device address of resident buffer `key`.
     pub fn resident_address(&self, key: u64) -> Option<u64> {
         let &(buffer, _, _) = self.resident.get(&key)?;

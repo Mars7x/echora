@@ -35,7 +35,8 @@ uses a copy of each save.
 lost the device during loading. Since then, software Vulkan tests have
 verified fixes for [texture bindings](docs/research.md#first-writes-to-bindless-texture-slots),
 [counter writes](docs/research.md#ordering-counter-reports-before-buffer-writes)
-and [shaders reading stale counts](docs/research.md#visibility-reports-used-by-shaders).
+and [stale visibility reports](docs/research.md#visibility-reports-used-by-shaders)
+in shader buffers and GPU page table reads.
 [Recording counter reports](docs/research.md#recording-repeated-visibility-reports)
 also got faster in isolation. Gameplay measurements for these changes
 are pending.

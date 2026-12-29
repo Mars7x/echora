@@ -3540,7 +3540,17 @@ When all reports target one buffer, other buffers skip the range scan.
 
 The compute regression now reads 42. A disjoint dispatch leaves the
 next report queued, then an indirect dispatch reads three workgroups
-from its timestamp. This tests explicit bindings on software Vulkan.
+from its timestamp.
+
+A shader can also reach a private mirror through the GPU page table
+without binding it explicitly. Before the fix the first mapping returned
+with a pending report and no recorded resolve. Echora now checks the
+mirror when mapping it and remembers which mapped mirrors receive
+subsequent reports. The next table lookup checks only those mirrors,
+including on a cache hit. Unmapped pools add no entries to this set.
+
+The Lavapipe test records one resolve for each of two reports, builds
+the table once and checks both counts and timestamps after submission.
 The effect on gameplay speed and Radeon device loss remains unknown.
 
 ### Where the image memory went

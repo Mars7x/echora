@@ -178,6 +178,9 @@ Run `cargo test -p echora-gpu --lib dispatch_sees_pending` with shader
 objects and buffer device addresses enabled. The test skips if either is
 unavailable. It checks [storage and indirect reads](research.md#visibility-reports-used-by-shaders)
 and confirms that disjoint reads leave the batch open.
+Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib page_table_publishes`
+on a device with buffer addresses to check first mapping, cached reuse
+and readback of two private reports.
 
 To measure [counter recording](research.md#recording-repeated-visibility-reports)
 on a Vulkan device, run the manual test below. It checks the timestamps
