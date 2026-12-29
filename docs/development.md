@@ -160,6 +160,7 @@ moving scene with image capture disabled.
 | `ECHORA_ZSTD_CACHE=0` | Decode repeated streams from scratch. By default one completed sequence of matching inputs and outputs can be reused. |
 | `ECHORA_REUSE_PAGES=0` | On Linux, return the storage for every unmapped buffer, including repeated dense mappings. |
 | `ECHORA_PROFILE_ZSTD=1` | Report host decoder call counts, requested input bytes and elapsed time by guest thread and size under `thread_model.scheduler.zstd_profile`. Frame and wrapper calls are grouped by output capacity, and streaming calls by input size. Each bucket is rounded up to the next power of two. `ECHORA_PROFILE_FROM` restarts the measurements. |
+| `ECHORA_NVN_PROFILE=1` | Time NVN calls and replay commands. In `nvn.replay_microseconds` each command name maps to its call count and total elapsed microseconds. The total now includes fractions accumulated across calls. Profiling changes command publication and adds overhead. |
 | `ECHORA_HOST_PROFILE=file` | Sample the host instruction pointer of every runtime thread and write the samples with the process's memory map, for offline symbolization (no `perf` needed). |
 | `ECHORA_PC_STACKS=LO-HI` | Record up to 16 frames per sample for guest PCs in the hexadecimal range `LO <= PC < HI`. The report lists the 32 most frequent chains in `pc_stacks`. The first two entries are the sampled PC and link register, followed by saved return addresses. |
 | `ECHORA_PC_SAMPLES_FROM=N` | Sample guest PCs and stacks only from presented frame N on. Every sixteenth host boundary contributes 16 hits. These counts do not measure elapsed time. |
@@ -215,8 +216,12 @@ uses it. NVN brackets both operations with `begin_buffer_bindings` and
 held buffers to the recording slot at the end of preparation.
 
 The counter `stat: buffers retired while preparing bindings` includes
-all held buffers. It cannot tell which were selected by the command
-or whether a submission intervened. Run these tests on a Vulkan device
+all held buffers. The `stat: submissions with held binding buffers` and
+`stat: flushes with held binding buffers` counters count attempts that
+started with at least one such buffer. A flush may submit work too.
+The report preserves these three totals from before the timing window
+in `nvn.gpu_notes` under the same keys prefixed with `before profile: `.
+They cannot tell which buffers the command selected. Run these tests on a Vulkan device
 with buffer device addresses to exercise both paths.
 
 ```sh

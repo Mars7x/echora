@@ -716,6 +716,26 @@ impl StageCodeCache {
     }
 }
 
+/// Keep the report's [count, microseconds] format, rounding once per command name.
+#[derive(Debug, Default)]
+pub(crate) struct ReplayTime {
+    count: u64,
+    elapsed: std::time::Duration,
+}
+
+impl ReplayTime {
+    fn record(&mut self, elapsed: std::time::Duration) {
+        self.count += 1;
+        self.elapsed += elapsed;
+    }
+}
+
+impl Serialize for ReplayTime {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (self.count, self.elapsed.as_micros() as u64).serialize(serializer)
+    }
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Nvn {
     /// Guest addresses of replaced exports.
@@ -734,7 +754,7 @@ pub struct Nvn {
     pub call_microseconds: BTreeMap<String, u64>,
     /// ECHORA_NVN_PROFILE: replayed commands' (count, host microseconds)
     /// by name.
-    pub replay_microseconds: BTreeMap<String, (u64, u64)>,
+    pub(crate) replay_microseconds: BTreeMap<String, ReplayTime>,
     /// Property bags of builders and builder-like structures (anything set up
     /// with `nvn<Kind>SetDefaults`), keyed by guest address. Their layout is
     /// host-private: the application touches them only through NVN calls.
@@ -6112,15 +6132,14 @@ impl Nvn {
         }
         let started = std::time::Instant::now();
         let result = self.execute_untimed(command, core);
-        let micros = started.elapsed().as_micros() as u64;
+        let elapsed = started.elapsed();
         match self.replay_microseconds.get_mut(command.name) {
-            Some(total) => {
-                total.0 += 1;
-                total.1 += micros;
-            }
+            Some(total) => total.record(elapsed),
             None => {
                 self.replay_microseconds
-                    .insert(command.name.to_string(), (1, micros));
+                    .entry(command.name.into())
+                    .or_default()
+                    .record(elapsed);
             }
         }
         result
@@ -10465,6 +10484,21 @@ mod tests {
     use super::*;
 
     use echora_guest::memory::{Memory, READ, STATE_NORMAL, WRITE};
+
+    #[test]
+    fn replay_times_preserve_submicrosecond_calls_and_report_units() {
+        let mut nvn = Nvn::default();
+        let time = nvn.replay_microseconds.entry("bind".into()).or_default();
+        for _ in 0..7 {
+            time.record(std::time::Duration::from_nanos(450));
+        }
+        assert_eq!(
+            nvn.report()["replay_microseconds"]["bind"],
+            serde_json::json!([7, 3])
+        );
+        nvn.replay_microseconds.clear();
+        assert_eq!(nvn.report()["replay_microseconds"], serde_json::json!({}));
+    }
 
     #[test]
     fn command_switches_follow_replay_overrides() {

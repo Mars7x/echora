@@ -2521,6 +2521,33 @@ All four runs completed without device loss, skipped GPU operations,
 stale submissions or sync timeouts. Every measured interval exceeded
 16.67 ms. Both save checksums matched.
 
+### Replay costs and buffer retirement during loading
+
+We ran both saves with `ECHORA_NVN_PROFILE=1` after changing replay
+timing to round the sum for each command name once. Previously each
+call lost its fractional microseconds. In the forest 4,594,961 uniform
+binds took 0.207 seconds combined, about 45 ns per call. The report
+still stores a count and whole microseconds per name.
+
+| Route | Total timed commands | ReportCounter calls | ReportCounter seconds | SetRenderEnableConditional seconds |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 20,876,736 | 873,469 | 0.968 | 0.328 |
+| Room | 31,965,571 | 1,052,799 | 1.095 | 0.375 |
+
+Counter reports were the most expensive command group outside draws
+and dispatches in both windows. The profiler changes publication and
+adds timing overhead. We exclude its FPS from normal comparisons.
+
+Before the reset at present 3,800 the forest run held 3,357 retiring
+buffers during binding preparation. One queue submission started with
+buffers held. The room held 3,324 buffers before present 4,000 with
+no such submission. Neither route flushed synchronously with buffers
+held or recorded retirements during preparation in the timed window.
+Both completed without device loss, skipped work, stale submissions
+or sync timeouts. These observations establish that a submission can
+intervene during loading. They do not show that the submitted batch
+would have released a buffer still needed by a draw.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

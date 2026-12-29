@@ -4133,6 +4133,9 @@ impl Renderer {
     /// completed: deferred reads are then available and retired resources
     /// are freed.
     pub fn flush(&mut self) -> Result<(), String> {
+        if !self.binding_retirements.held.is_empty() {
+            self.stat("stat: flushes with held binding buffers", 1);
+        }
         if self.recording {
             self.submit_current(None)?;
         }
@@ -4443,6 +4446,9 @@ impl Renderer {
     }
 
     fn end_and_submit_current(&mut self, signal: Option<vk::Semaphore>) -> Result<(), String> {
+        if !self.binding_retirements.held.is_empty() {
+            self.stat("stat: submissions with held binding buffers", 1);
+        }
         self.time_span("submit: end pass", true);
         self.end_pass();
         self.time_span("submit: end pass", false);
@@ -11905,6 +11911,10 @@ mod tests {
         // command against a potentially released buffer in this test.
         renderer.recording_commands().unwrap();
         renderer.end_buffer_bindings();
+        let stats = renderer.take_stats();
+        assert_eq!(stats["stat: submissions with held binding buffers"], 1);
+        assert_eq!(stats["stat: flushes with held binding buffers"], 1);
+        assert_eq!(stats["stat: buffers retired while preparing bindings"], 1);
         assert!(
             renderer
                 .slot

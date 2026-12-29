@@ -1530,7 +1530,6 @@ impl Backend {
     }
 
     /// A counter's value (its name may be held at several addresses).
-    #[cfg(test)]
     pub(super) fn stat_value(&self, name: &str) -> u64 {
         self.stats
             .iter()
@@ -2427,6 +2426,21 @@ impl Nvn {
     /// Restart the GPU statistics ("stat: " notes; ECHORA_PROFILE_FROM).
     pub(crate) fn reset_gpu_stats(&mut self) {
         if let Some(backend) = self.gpu.as_mut() {
+            // Device loss can occur during loading, before the timing window.
+            // Include renderer counters still pending since the last present.
+            for (name, amount) in backend.renderer.take_stats() {
+                backend.stat(name, amount);
+            }
+            for name in [
+                "stat: buffers retired while preparing bindings",
+                "stat: submissions with held binding buffers",
+                "stat: flushes with held binding buffers",
+            ] {
+                let value = backend.stat_value(name);
+                backend
+                    .notes
+                    .insert(format!("before profile: {name}"), value);
+            }
             backend.notes.retain(|name, _| !name.starts_with("stat: "));
             backend.stats.clear();
             backend.replay_time = Default::default();
@@ -21354,6 +21368,33 @@ mod pool_tests {
         assert_eq!(notes["stat: replay thread us"], 0);
         assert_eq!(notes["stat: replay thread us waiting for the lock"], 0);
         assert_eq!(nvn.replay_pieces, 4);
+    }
+
+    #[test]
+    fn loading_retirements_are_separate_from_window_counters() {
+        let Ok(Some(mut backend)) = Backend::create(None) else {
+            return;
+        };
+        let name = "stat: buffers retired while preparing bindings";
+        backend.stat(name, 2);
+        backend.renderer.resident_buffer(7, 4096).unwrap();
+        backend.renderer.begin_buffer_bindings();
+        backend.renderer.retire_resident_buffer(7);
+        backend.renderer.end_buffer_bindings();
+        let mut nvn = Nvn {
+            gpu: Some(backend),
+            ..Nvn::default()
+        };
+        nvn.reset_gpu_stats();
+        let backend = nvn.gpu.as_mut().unwrap();
+        backend.stat(name, 1);
+        let notes = backend.notes_with_stats();
+        assert_eq!(notes[&format!("before profile: {name}")], 3);
+        assert_eq!(notes[name], 1);
+        assert_eq!(
+            notes["before profile: stat: submissions with held binding buffers"],
+            0
+        );
     }
 
     #[test]
