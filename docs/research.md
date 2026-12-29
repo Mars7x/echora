@@ -2431,6 +2431,41 @@ demonstrating a frame rate improvement.
 Neither run reported skipped GPU work, stale submissions, sync
 timeouts or SPIR-V compilations. Both checkpoint checksums matched.
 
+### Buffer lifetime during draw preparation
+
+We profiled the forest on `11778e3` with `ECHORA_GPU_TIME=1`. Texture
+binding was the largest measured draw phase at 4.352 ms per frame.
+Recording renderer commands took 2.092 ms and uniform binding took
+1.270 ms. The instrumented run reached 21.897 FPS. These timers add
+overhead, so use the [normal run](#draw-timing-and-the-frame-budget)
+for FPS comparisons.
+
+We tried skipping target shape and format checks when the current
+index showed no target or mip at the sampled address. The Radeon
+tests passed, including an upload that became a target alias. The
+profile run then lost the device at present 2,704, before the 3,800
+start. RADV reported a GPU virtual memory read fault from TCP.
+Queue submission reported device loss during an instanced indexed
+draw. The report contained 426 table builds, 408 of them patches.
+The current CPU table check printed no discrepancy. Per-build checks
+and progress markers were off. We stopped hardware runs, reverted
+the experiment and excluded the failed trial from timing results.
+
+Inspection found a separate lifetime problem. Resolving later inputs
+can replace an earlier buffer or supersede an import. A submission
+during preparation could then free the original buffer before the
+consumer was recorded. The regression test reproduced early retirement
+on software Vulkan by replacing a 4 KiB allocation with an 8 KiB one
+and completing an intervening batch. It inspected ownership without
+issuing a command against the released buffer.
+
+The renderer now holds these buffers until it can retire them with
+the consumer's slot. A second test covers an import superseded during
+preparation and an idle flush. The [tests and counter](development.md#buffer-lifetime-during-command-preparation)
+track this specific lifetime issue. The failed run does not establish
+that it caused the Radeon fault. The corrected build still needs
+both saved routes on Radeon.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

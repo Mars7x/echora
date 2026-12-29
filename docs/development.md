@@ -205,6 +205,25 @@ Run the range tests with `cargo test -p echora-gpu --lib page_address_check`.
 The retirement case requires a Vulkan device with buffer device addresses.
 It checks the stale entry on the CPU without dispatching through it.
 
+## Buffer lifetime during command preparation
+
+A draw or dispatch can resolve an input before a later binding replaces
+the buffer or a page table rebuild supersedes its import. If preparation
+submits a batch, the selected buffer must live through the command that
+uses it. NVN brackets both operations with `begin_buffer_bindings` and
+`end_buffer_bindings`, including the error path. The renderer transfers
+held buffers to the recording slot at the end of preparation.
+
+The counter `stat: buffers retired while preparing bindings` includes
+all held buffers. It cannot tell which were selected by the command
+or whether a submission intervened. Run these tests on a Vulkan device
+with buffer device addresses to exercise both paths.
+
+```sh
+cargo test -p echora-gpu --lib prepared_buffer_survives_a_flush_before_recording
+cargo test -p echora-gpu --lib equal_offsets_in_separate_files_keep_their_own_imports
+```
+
 ## Radeon progress markers
 
 On hardware with `VK_AMD_buffer_marker`, use a separate diagnostic run

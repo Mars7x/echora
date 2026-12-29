@@ -7330,8 +7330,10 @@ impl Nvn {
                     && self.gpu().is_some()
                 {
                     let start = std::time::Instant::now();
+                    self.gpu.as_mut().unwrap().renderer.begin_buffer_bindings();
                     let result = self.gpu_dispatch(core, command);
                     let backend = self.gpu().unwrap();
+                    backend.renderer.end_buffer_bindings();
                     backend.stat("stat: dispatches", 1);
                     backend.stat(
                         "stat: dispatch microseconds",
@@ -7352,8 +7354,10 @@ impl Nvn {
                     // GPU execution is best effort: a draw it cannot run is
                     // counted by reason and skipped.
                     let start = std::time::Instant::now();
+                    self.gpu.as_mut().unwrap().renderer.begin_buffer_bindings();
                     let result = self.gpu_draw(core, command);
                     let backend = self.gpu().unwrap();
+                    backend.renderer.end_buffer_bindings();
                     backend.note_draw(start.elapsed());
                     if let Some(fatal) = backend.renderer.fatal.clone() {
                         return Err(stop(fatal));

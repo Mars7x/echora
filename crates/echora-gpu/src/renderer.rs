@@ -763,6 +763,9 @@ pub struct Renderer {
     /// The GPU page table (`set_page_table`): its buffer and the entries
     /// written there.
     page_table: Option<PageTableBuffer>,
+    /// Buffers selected by a draw or dispatch can outlive an intervening
+    /// submission while its other inputs are still being resolved.
+    binding_retirements: BindingRetirements,
     /// A private page table and its one page for small reductions. Cache
     /// allocation failure on devices without mappable local memory.
     reduction_page: Option<Option<(HostBuffer, u64)>>,
@@ -1003,6 +1006,22 @@ struct OpenPass {
     views: ColorSlots<vk::ImageView>,
     depth_view: Option<vk::ImageView>,
     area: [i32; 4],
+}
+
+#[derive(Default)]
+struct BindingRetirements {
+    active: bool,
+    held: Vec<(vk::Buffer, vk::DeviceMemory)>,
+}
+
+impl BindingRetirements {
+    fn retire(&mut self, slot: &mut Slot, storage: (vk::Buffer, vk::DeviceMemory)) {
+        if self.active {
+            self.held.push(storage);
+        } else {
+            slot.retired_buffers.push(storage);
+        }
+    }
 }
 
 impl Slot {
@@ -1466,6 +1485,7 @@ impl Renderer {
             addressed_file: AddressedFile::Unset,
             dropped_shared_span: false,
             page_table: None,
+            binding_retirements: BindingRetirements::default(),
             reduction_page: None,
             free_page_tables: Vec::new(),
             import_refused: Default::default(),
@@ -1671,7 +1691,7 @@ impl Renderer {
             if self.condition.map(|old| old.0) != condition.map(|next| next.0)
                 && let Some(storage) = self.retired_condition.take()
             {
-                self.slot.retired_buffers.push(storage);
+                self.binding_retirements.retire(&mut self.slot, storage);
             }
             self.condition = condition;
         }
@@ -1827,6 +1847,31 @@ impl Renderer {
         Ok((buffer, true))
     }
 
+    /// Pin buffers retired during the preparation of one draw or dispatch.
+    /// An upload or capacity check can submit a batch before the command
+    /// using an earlier binding has even been recorded.
+    pub fn begin_buffer_bindings(&mut self) {
+        debug_assert!(!self.binding_retirements.active);
+        self.binding_retirements.active = true;
+    }
+
+    /// Move ownership to the slot that follows all uses, including on
+    /// early return. Its fence also orders any intervening submissions.
+    pub fn end_buffer_bindings(&mut self) {
+        debug_assert!(self.binding_retirements.active);
+        self.binding_retirements.active = false;
+        let count = self.binding_retirements.held.len();
+        if count != 0 {
+            self.slot
+                .retired_buffers
+                .append(&mut self.binding_retirements.held);
+            self.stat(
+                "stat: buffers retired while preparing bindings",
+                count as u64,
+            );
+        }
+    }
+
     /// Remove a device-local guest allocation from future bindings. Batches
     /// already using it retain its memory through the recording slot's fence.
     pub fn retire_resident_buffer(&mut self, key: u64) {
@@ -1838,7 +1883,8 @@ impl Renderer {
             {
                 self.retired_condition = Some((buffer, memory));
             } else {
-                self.slot.retired_buffers.push((buffer, memory));
+                self.binding_retirements
+                    .retire(&mut self.slot, (buffer, memory));
             }
             self.stat("stat: resident buffers retired", 1);
             self.stat("stat: resident buffer bytes retired", size);
@@ -4959,7 +5005,8 @@ impl Renderer {
         while self.shared_bytes > MAX_SHARED_BYTES && self.shared.len() > 1 {
             let ((_, _, dropped), buffer, memory) = self.shared.remove(0);
             self.shared_bytes -= dropped;
-            self.slot.retired_buffers.push((buffer, memory));
+            self.binding_retirements
+                .retire(&mut self.slot, (buffer, memory));
         }
         Ok(Some((imported.0, offset - start)))
     }
@@ -5041,7 +5088,8 @@ impl Renderer {
         };
         let Some(address) = self.buffer_address(buffer) else {
             self.stat("stat: shared spans without a device address", 1);
-            self.slot.retired_buffers.push((buffer, memory));
+            self.binding_retirements
+                .retire(&mut self.slot, (buffer, memory));
             return Ok(None);
         };
         let (replaced, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.addressed)
@@ -5159,7 +5207,8 @@ impl Renderer {
                             address,
                         })
                     } else {
-                        self.slot.retired_buffers.push((buffer, memory));
+                        self.binding_retirements
+                            .retire(&mut self.slot, (buffer, memory));
                         None
                     }
                 }
@@ -5211,7 +5260,8 @@ impl Renderer {
     pub fn take_superseded(&mut self, count: usize) {
         let count = count.min(self.superseded.len());
         for entry in self.superseded.drain(..count) {
-            self.slot.retired_buffers.push((entry.buffer, entry.memory));
+            self.binding_retirements
+                .retire(&mut self.slot, (entry.buffer, entry.memory));
         }
         self.dropped_shared_span = false;
     }
@@ -5243,7 +5293,8 @@ impl Renderer {
                 .any(|&(start, size, _)| offset < start + size)
             {
                 self.dropped_shared_span = true;
-                self.slot.retired_buffers.push((group.buffer, group.memory));
+                self.binding_retirements
+                    .retire(&mut self.slot, (group.buffer, group.memory));
                 false
             } else {
                 true
@@ -5257,7 +5308,8 @@ impl Renderer {
             if entry.start < offset || end < entry.start + entry.size {
                 self.dropped_shared_span = true;
             }
-            self.slot.retired_buffers.push((entry.buffer, entry.memory));
+            self.binding_retirements
+                .retire(&mut self.slot, (entry.buffer, entry.memory));
         }
         // Joined-away spans of the range keep old pages too: the table is
         // built whole before more work is recorded.
@@ -5267,7 +5319,8 @@ impl Renderer {
         self.superseded = kept;
         for entry in gone {
             self.dropped_shared_span = true;
-            self.slot.retired_buffers.push((entry.buffer, entry.memory));
+            self.binding_retirements
+                .retire(&mut self.slot, (entry.buffer, entry.memory));
         }
         let (dropped, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.shared)
             .into_iter()
@@ -5277,7 +5330,8 @@ impl Renderer {
         self.shared = kept;
         for ((_, _, span), buffer, memory) in dropped {
             self.shared_bytes -= span;
-            self.slot.retired_buffers.push((buffer, memory));
+            self.binding_retirements
+                .retire(&mut self.slot, (buffer, memory));
         }
         self.shared_refused.retain(|&(backing, start, span)| {
             backing != file || start >= end || start + span <= offset
@@ -10261,6 +10315,7 @@ impl Drop for Renderer {
             );
         let retired = std::mem::take(&mut self.slot.retired_buffers)
             .into_iter()
+            .chain(std::mem::take(&mut self.binding_retirements.held))
             .chain(
                 self.spares
                     .iter_mut()
@@ -11474,6 +11529,26 @@ mod tests {
             renderer.slot.retired_buffers,
             [(first_buffer, first_memory)]
         );
+
+        // A binding can name the old import before rebuilding the page
+        // table joins its span. A flush during preparation must leave it
+        // owned until the binding's consumer has been recorded.
+        renderer.begin_buffer_bindings();
+        assert_eq!(
+            renderer.import_file(second, 24, 8).unwrap(),
+            Some((second_buffer, 24))
+        );
+        renderer.superseded.push(renderer.addressed.pop().unwrap());
+        renderer.take_superseded(1);
+        renderer.flush().unwrap();
+        assert!(renderer.slot.retired_buffers.is_empty());
+        renderer.end_buffer_bindings();
+        assert_eq!(
+            renderer.slot.retired_buffers,
+            [(second_buffer, second_memory)]
+        );
+        renderer.flush().unwrap();
+        assert!(renderer.slot.retired_buffers.is_empty());
     }
 
     #[test]
@@ -11809,6 +11884,34 @@ mod tests {
         assert!(renderer.retired_condition.is_some());
         renderer.set_condition(None);
         assert!(renderer.retired_condition.is_none());
+        renderer.flush().unwrap();
+        assert!(renderer.slot.retired_buffers.is_empty());
+    }
+
+    #[test]
+    fn prepared_buffer_survives_a_flush_before_recording() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        let (selected, _) = renderer.resident_buffer(1, 4096).unwrap();
+        renderer.upload_resident(1, 0, &[1, 2, 3, 4]).unwrap();
+        renderer.begin_buffer_bindings();
+        // A later binding needs a larger buffer under the same key.
+        let (replacement, _) = renderer.resident_buffer(1, 8192).unwrap();
+        assert_ne!(selected, replacement);
+        renderer.flush_async().unwrap();
+        renderer.flush().unwrap();
+        // Simulate the consumer in the next batch. Never issue a Vulkan
+        // command against a potentially released buffer in this test.
+        renderer.recording_commands().unwrap();
+        renderer.end_buffer_bindings();
+        assert!(
+            renderer
+                .slot
+                .retired_buffers
+                .iter()
+                .any(|&(buffer, _)| buffer == selected)
+        );
         renderer.flush().unwrap();
         assert!(renderer.slot.retired_buffers.is_empty());
     }

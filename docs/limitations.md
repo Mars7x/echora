@@ -226,7 +226,10 @@ synthetic fixtures and runs without the game files.
   3,893. The [GPU read fault](research.md#private-pool-page-bounds-and-the-second-forest-fault)
   remains unexplained. Another experimental build lost the device at
   [present 3,314](research.md#forest-device-loss-before-the-timing-window)
-  before the measured window. We reverted the experiment. A separate
+  before the measured window. A texture lookup experiment also failed
+  during loading at [present 2,704](research.md#buffer-lifetime-during-draw-preparation).
+  We reverted both experiments. The buffer lifetime fix has software
+  Vulkan coverage and awaits Radeon gameplay verification. A separate
   regression test now checks the full
   last page of a short GPU-only pool on Radeon. Another checks that
   [recorded draws keep their page mappings](research.md#page-mappings-before-submission)
