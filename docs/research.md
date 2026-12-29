@@ -4557,6 +4557,44 @@ GPU execution and gameplay. Nine pool tests passed with synchronization
 validation enabled. Whether either saved route encounters conflicting
 requests or this affects Radeon stability remains unknown.
 
+### Binding several textures
+
+The first fix for repeated slots sorted both the texture requests and
+their descriptors. A bind now reserves space for the requests and the
+usual sampler and two views per texture. Each request records where its
+descriptors begin. After resolving uploads in order, the renderer walks
+the requests backwards. It keeps the first occurrence it sees of each
+texture and each sampler slot independently. Removing a duplicate can
+move an already processed descriptor without disturbing unread ranges.
+
+The renderer allocates 72 KiB of slot marks on its first multi-entry
+bind. Each bind with multiple valid entries advances a byte counter.
+After 255 such binds the renderer clears the marks before reusing them.
+A regression test leaves boundary slots untouched until the counter wraps
+and checks that a null texture preserves the independent integer sampler.
+
+We compared the sorted implementation at `437e742` with the backward
+pass on Lavapipe at optimization level 3 for echora-gpu. Ten pairs
+alternated build order on CPU 3. Each number is the median of ten process
+medians. Each process ran five batches of 32,768 requests per case.
+Times are nanoseconds per bind, with two sampler indices and one target
+changing between lists.
+
+| Requests | Distinct textures | Sorted | Backward pass |
+| ---: | ---: | ---: | ---: |
+| 2 | 2 | 623.5 | 536 |
+| 2 | 1 | 630.5 | 527 |
+| 8 | 8 | 1,783.5 | 1,446 |
+| 8 | 4 | 1,793 | 1,418 |
+| 32 | 32 | 6,230 | 5,014.5 |
+| 32 | 16 | 6,485 | 4,894.5 |
+| 128 | 128 | 24,982.5 | 18,679.5 |
+| 128 | 64 | 28,100 | 18,230 |
+
+The single-change rotation benchmark at 1,024 populated slots measured
+1,266.5 and 1,255.5 ns across twelve pairs. Neither benchmark measures
+the frequency of these binds in gameplay or Radeon frame time.
+
 ### Tracking changed texture slots
 
 Rotating a bindless set used to scan every populated descriptor in

@@ -1036,6 +1036,18 @@ a final null removes earlier views without losing a separate sampler.
 The [single-slot benchmark](research.md#repeated-texture-slots) measures
 the common case separately from this regression.
 
+For [multi-entry texture binds](research.md#binding-several-textures),
+run the following on the same Vulkan driver for both builds.
+
+```sh
+ECHORA_GPU=1 cargo test --offline --locked --config 'profile.test.package.echora-gpu.opt-level=3' \
+  -p echora-gpu --lib texture_pool_list_cost -- --ignored --nocapture
+```
+
+Each `list` line gives the number of requests, the number of distinct
+texture slots and nanoseconds per bind. The two input lists alternate
+one target so the whole-list cache cannot skip the work.
+
 The program creation lines report successful Vulkan program creations
 and elapsed seconds by source. Each linked group counts once. A binary
 hit requires the driver to accept the cached binaries. The SPIR-V line

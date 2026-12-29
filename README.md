@@ -264,6 +264,10 @@ Echora now keeps the final view and avoids switching sets if the draw
 restores the current binding. A single change among 1,024 slots took
 1.27 µs per bind and rotation in the latest software Vulkan test.
 
+[Multi-entry texture binds](docs/research.md#binding-several-textures)
+took 14–35% less CPU time on software Vulkan after removing two sorts.
+The effect on gameplay FPS remains unmeasured.
+
 [Packed buffer lookups](docs/research.md#matching-overlapping-packed-ranges)
 now check the exact address selected by the shader when multiple
 imports cover the same bytes. Searches through gaps also stop earlier.

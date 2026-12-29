@@ -732,6 +732,7 @@ pub struct Renderer {
     /// The texture pool entries last bound, the target changes then, and
     /// the targets they read (`bind_pool`).
     pub(crate) pool_cache: Option<crate::pool::BoundPool>,
+    pub(crate) pool_slots: crate::pool::PoolSlots,
     /// Each uploaded pool entry's resolved descriptors, by (texture,
     /// sampler) index: reused while the entry is the same (`bind_pool`).
     pub(crate) pool_entry_memo: FastMap<(u32, u32), crate::pool::ResolvedEntry>,
@@ -1500,6 +1501,7 @@ impl Renderer {
             texture_pool_spare_limit: gpu.texture_pool_spares,
             pool_retirements: Vec::new(),
             pool_cache: None,
+            pool_slots: Default::default(),
             pool_entry_memo: FastMap::default(),
             texture_epoch: {
                 static RENDERERS: std::sync::atomic::AtomicU64 =

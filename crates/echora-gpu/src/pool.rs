@@ -203,17 +203,60 @@ fn arrays(shape: ImageShape, integer: bool) -> impl Iterator<Item = (u32, u32)> 
     })
 }
 
-// Stable sorting keeps request order within each slot. Vec::dedup_by
-// passes the later value first and removes it when the predicate succeeds.
-fn keep_last_per_slot<T: Copy, K: Ord>(items: &mut Vec<T>, key: impl Fn(&T) -> K) {
-    items.sort_by_key(&key);
-    items.dedup_by(|later, earlier| {
-        if key(later) != key(earlier) {
-            return false;
+/// Scratch for multi-entry binds. Texture and sampler indices have separate
+/// namespaces, including distinct integer and float sampler slots.
+#[derive(Default)]
+pub(crate) struct PoolSlots {
+    marks: Vec<u8>,
+    generation: u8,
+}
+
+impl PoolSlots {
+    fn keep_final(
+        &mut self,
+        kinds: &mut Vec<(u32, u32, u32, usize)>,
+        wanted: &mut Vec<(u32, u32, u64)>,
+    ) {
+        if kinds.len() < 2 {
+            return;
         }
-        *earlier = *later;
-        true
-    });
+        if self.marks.is_empty() {
+            self.marks.resize(
+                (TEXTURE_POOL_CAPACITY + 2 * SAMPLER_POOL_CAPACITY) as usize,
+                0,
+            );
+        }
+        if self.generation == u8::MAX {
+            self.marks.fill(0);
+            self.generation = 0;
+        }
+        self.generation += 1;
+        let mut seen = |slot: u32| {
+            std::mem::replace(&mut self.marks[slot as usize], self.generation) == self.generation
+        };
+        // Each kind owns the descriptors starting at its original offset.
+        // Walking backwards means swap_remove moves only processed entries.
+        let mut end = wanted.len();
+        for i in (0..kinds.len()).rev() {
+            let (texture, _, _, start) = kinds[i];
+            let replaced = seen(texture);
+            if replaced {
+                kinds.swap_remove(i);
+            }
+            for j in (start..end).rev() {
+                let (array, index, _) = wanted[j];
+                let discard = if array == binding::SAMPLERS {
+                    seen(TEXTURE_POOL_CAPACITY + index)
+                } else {
+                    replaced
+                };
+                if discard {
+                    wanted.swap_remove(j);
+                }
+            }
+            end = start;
+        }
+    }
 }
 
 impl Renderer {
@@ -439,8 +482,8 @@ impl Renderer {
         }
         // (binding, index, view or sampler) for every entry, resolved
         // before the set is touched (views can upload).
-        let mut wanted: Vec<(u32, u32, u64)> = Vec::new();
-        let mut kinds = Vec::new();
+        let mut wanted: Vec<(u32, u32, u64)> = Vec::with_capacity(3 * entries.len());
+        let mut kinds = Vec::with_capacity(entries.len());
         let mut targets = Vec::new();
         let mut complete = true;
         for entry in entries.iter() {
@@ -448,9 +491,10 @@ impl Renderer {
                 self.stat("stat: texture pool entries past capacity", 1);
                 continue;
             }
+            let first = wanted.len();
             if matches!(entry.source, TextureSource::Null) {
                 // Clear every old view when a new pool restores its null slot.
-                kinds.push((entry.texture, 0, 0));
+                kinds.push((entry.texture, 0, 0, first));
                 continue;
             }
             // An upload resolved before with the same source and sampler
@@ -464,11 +508,10 @@ impl Renderer {
                 && memo.upload.matches(upload)
             {
                 wanted.extend_from_slice(&memo.wanted);
-                kinds.push((entry.texture, memo.numeric, memo.view_mask));
+                kinds.push((entry.texture, memo.numeric, memo.view_mask, first));
                 self.stat("stat: texture pool entries reused", 1);
                 continue;
             }
-            let first = wanted.len();
             let sampler = self.sampler(&entry.sampler_state, false)?;
             wanted.push((binding::SAMPLERS, entry.sampler, sampler.as_raw()));
             let (shape, format) = self.source_shape(&entry.source)?;
@@ -505,7 +548,7 @@ impl Renderer {
                 wanted.push((array, entry.texture, view.as_raw()));
                 view_mask |= 1 << array;
             }
-            kinds.push((entry.texture, numeric, view_mask));
+            kinds.push((entry.texture, numeric, view_mask, first));
             if resolved_all && let Some(upload) = identity {
                 let resolved = ResolvedEntry {
                     upload: upload.retained(),
@@ -527,32 +570,17 @@ impl Renderer {
         let pool = self.texture_pool.as_ref().unwrap();
         // Resolve in command order, then compare only final requests with
         // the live set. A later request can restore the current descriptor.
-        if kinds.len() > 1 {
-            let count = kinds.len();
-            keep_last_per_slot(&mut kinds, |kind| kind.0);
-            keep_last_per_slot(&mut wanted, |&(array, index, _)| (index, array));
-            if kinds.len() != count {
-                // A replacement can omit whole arrays (including all views
-                // for null). Sampler slots are independent of texture slots.
-                wanted.retain(|&(array, index, _)| {
-                    if array == binding::SAMPLERS {
-                        return true;
-                    }
-                    let slot = kinds.binary_search_by_key(&index, |kind| kind.0).unwrap();
-                    kinds[slot].2 & (1 << array) != 0
-                });
-            }
-        }
+        self.pool_slots.keep_final(&mut kinds, &mut wanted);
         // An indirect lookup may read the reserved zero slot even when it
         // was absent from the handles inferred from the shader's inputs.
         if pool.view_masks.get(&0).is_some_and(|&mask| mask != 0)
-            && !kinds.iter().any(|&(index, _, _)| index == 0)
+            && !kinds.iter().any(|&(index, ..)| index == 0)
         {
-            kinds.push((0, 0, 0));
+            kinds.push((0, 0, 0, wanted.len()));
         }
         // A guest descriptor replaces the entire texture, including views of
         // the previous shape or numeric class that the new image cannot supply.
-        for &(index, _, view_mask) in &kinds {
+        for &(index, _, view_mask, _) in &kinds {
             let mut removed = pool.view_masks.get(&index).copied().unwrap_or(0) & !view_mask;
             while removed != 0 {
                 wanted.push((removed.trailing_zeros(), index, 0));
@@ -584,7 +612,7 @@ impl Renderer {
             .collect();
         let flips: Vec<(u32, u32)> = kinds
             .into_iter()
-            .map(|(index, numeric, _)| (index, numeric))
+            .map(|(index, numeric, ..)| (index, numeric))
             .filter(|(index, numeric)| {
                 pool.numeric.get(index).copied().unwrap_or_default() != *numeric
             })
@@ -1391,6 +1419,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual multi-entry texture pool benchmark"]
+    fn texture_pool_list_cost() {
+        let gpu = crate::vulkan::Gpu::new().unwrap();
+        assert!(gpu.texture_pool_layout.is_some());
+        let mut renderer = Renderer::new(gpu).unwrap();
+        for key in [7, 8] {
+            renderer
+                .target(key, 4, 4, vk::Format::R8G8B8A8_UNORM)
+                .unwrap();
+        }
+        // Alternate the first target to miss the whole-list cache. The
+        // second half optionally repeats slots as another stage might.
+        for count in [2, 8, 32, 128] {
+            for unique in [count, count / 2] {
+                let lists = [7, 8].map(|key| {
+                    (0..count)
+                        .map(|i| PoolEntry {
+                            texture: 1 + i % unique,
+                            sampler: 1 + i % 2,
+                            source: TextureSource::Target(if i % unique == 0 { key } else { 7 }),
+                            sampler_state: Sampler::default(),
+                        })
+                        .collect::<Vec<_>>()
+                        .into()
+                });
+                renderer.bind_pool(&lists[1]).unwrap();
+                renderer.flush().unwrap();
+                let iterations = 32768 / count;
+                for _ in 0..5 {
+                    let start = std::time::Instant::now();
+                    for i in 0..iterations {
+                        renderer.bind_pool(&lists[i as usize % 2]).unwrap();
+                    }
+                    eprintln!(
+                        "list {count} {unique} {}",
+                        start.elapsed().as_nanos() / u128::from(iterations)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "manual texture pool rotation benchmark"]
     fn texture_pool_rotation_cost() {
         let gpu = crate::vulkan::Gpu::new().unwrap();
@@ -1424,6 +1495,44 @@ mod tests {
                     start.elapsed().as_nanos() / 4096
                 );
             }
+        }
+    }
+
+    #[test]
+    fn final_slots_survive_generation_wrap_and_independent_sampler_updates() {
+        let mut slots = PoolSlots::default();
+        let array = binding::SAMPLED_1D;
+        let sampler = binding::SAMPLERS;
+        let float = SAMPLER_POOL_CAPACITY - 1;
+        let integer = float + SAMPLER_POOL_CAPACITY;
+        let last = TEXTURE_POOL_CAPACITY - 1;
+        // Touch the boundary slots in generation one, then leave them
+        // untouched until generation one is reused.
+        for round in 0..=255 {
+            if round != 0 && round != 255 {
+                slots.keep_final(&mut vec![(1, 0, 0, 0), (2, 0, 0, 0)], &mut Vec::new());
+                continue;
+            }
+            let mut kinds = vec![
+                (last, binding::FLAG_INTEGER, 1 << binding::UINT_2D, 0),
+                (0, 0, 1 << array, 3),
+                (last, 0, 0, 5),
+            ];
+            let mut wanted = vec![
+                (sampler, float, 1),
+                (sampler, integer, 2),
+                (binding::UINT_2D, last, 3),
+                (sampler, float, 4),
+                (array, 0, 5),
+            ];
+            slots.keep_final(&mut kinds, &mut wanted);
+            kinds.sort_unstable();
+            assert_eq!(kinds, [(0, 0, 1 << array, 3), (last, 0, 0, 5)]);
+            wanted.sort_unstable_by_key(|d| d.2);
+            assert_eq!(
+                wanted,
+                [(sampler, integer, 2), (sampler, float, 4), (array, 0, 5)]
+            );
         }
     }
 
