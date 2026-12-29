@@ -4527,6 +4527,36 @@ The cost of additional rotations and waits on the two saved routes
 remains unmeasured. The shader test reproduces a rendering error and
 does not establish the cause of the Radeon device loss.
 
+### Repeated texture slots
+
+Comparing each request with the live set could discard a final request
+that restored its original value. The software Vulkan regression test
+left integer views and a different sampler bound where the draw had
+requested the original float texture. A final null could also leave
+views from an earlier request in the same list.
+
+Uploads still resolve in command order. For multiple requests the
+renderer keeps the final numeric flags and view mask per texture and
+the last descriptor per array element. It discards superseded views
+before comparing with the live set. Samplers have independent indices.
+A single request skips sorting and no longer builds a hash set.
+
+On Lavapipe, 12 alternating pairs pinned to CPU 3 gave the following
+median times per bind and rotation. Each process reported five batches
+of 4,096 iterations. We took the median of each process before comparing
+builds with echora-gpu at optimization level 3.
+
+| Populated slots | Before | After |
+| ---: | ---: | ---: |
+| 32 | 746 ns | 669 ns |
+| 256 | 911.5 ns | 827.5 ns |
+| 1,024 | 1,351 ns | 1,269.5 ns |
+
+These timings cover one changed slot. They exclude sorting longer lists,
+GPU execution and gameplay. Nine pool tests passed with synchronization
+validation enabled. Whether either saved route encounters conflicting
+requests or this affects Radeon stability remains unknown.
+
 ### Tracking changed texture slots
 
 Rotating a bindless set used to scan every populated descriptor in

@@ -259,6 +259,11 @@ now checks only slots that may have changed since a spare set was used.
 With one change among 1,024 slots, a software Vulkan benchmark went
 from 15.99 to 1.37 µs per bind and rotation.
 
+When a draw names the [same texture slot twice](docs/research.md#repeated-texture-slots),
+Echora now keeps the final view and avoids switching sets if the draw
+restores the current binding. A single change among 1,024 slots took
+1.27 µs per bind and rotation in the latest software Vulkan test.
+
 [Packed buffer lookups](docs/research.md#matching-overlapping-packed-ranges)
 now check the exact address selected by the shader when multiple
 imports cover the same bytes. Searches through gaps also stop earlier.

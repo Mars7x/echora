@@ -1028,6 +1028,14 @@ cargo test --offline --locked --config 'profile.test.package.echora-gpu.opt-leve
 It prints five passes at each pool size. The [rotation measurements](research.md#tracking-changed-texture-slots)
 exclude submissions and fence waits.
 
+Run `cargo test -p echora-gpu --lib repeated_pool_slots` with
+`ECHORA_GPU=1` on a device with texture pool support. The test changes
+a float texture to an integer texture and back within one bind. Check
+that the original set and command serial survive. It also checks that
+a final null removes earlier views without losing a separate sampler.
+The [single-slot benchmark](research.md#repeated-texture-slots) measures
+the common case separately from this regression.
+
 The program creation lines report successful Vulkan program creations
 and elapsed seconds by source. Each linked group counts once. A binary
 hit requires the driver to accept the cached binaries. The SPIR-V line

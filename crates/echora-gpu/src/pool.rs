@@ -8,8 +8,6 @@
 //! null descriptor (samplers as a default sampler), which a shader reading
 //! an entry nothing wrote gets.
 
-use std::collections::HashSet;
-
 use ash::vk;
 use ash::vk::Handle;
 use echora_shader_abi::texture_pool as binding;
@@ -203,6 +201,19 @@ fn arrays(shape: ImageShape, integer: bool) -> impl Iterator<Item = (u32, u32)> 
         };
         Some((kind, array))
     })
+}
+
+// Stable sorting keeps request order within each slot. Vec::dedup_by
+// passes the later value first and removes it when the predicate succeeds.
+fn keep_last_per_slot<T: Copy, K: Ord>(items: &mut Vec<T>, key: impl Fn(&T) -> K) {
+    items.sort_by_key(&key);
+    items.dedup_by(|later, earlier| {
+        if key(later) != key(earlier) {
+            return false;
+        }
+        *earlier = *later;
+        true
+    });
 }
 
 impl Renderer {
@@ -514,6 +525,24 @@ impl Renderer {
             }
         }
         let pool = self.texture_pool.as_ref().unwrap();
+        // Resolve in command order, then compare only final requests with
+        // the live set. A later request can restore the current descriptor.
+        if kinds.len() > 1 {
+            let count = kinds.len();
+            keep_last_per_slot(&mut kinds, |kind| kind.0);
+            keep_last_per_slot(&mut wanted, |&(array, index, _)| (index, array));
+            if kinds.len() != count {
+                // A replacement can omit whole arrays (including all views
+                // for null). Sampler slots are independent of texture slots.
+                wanted.retain(|&(array, index, _)| {
+                    if array == binding::SAMPLERS {
+                        return true;
+                    }
+                    let slot = kinds.binary_search_by_key(&index, |kind| kind.0).unwrap();
+                    kinds[slot].2 & (1 << array) != 0
+                });
+            }
+        }
         // An indirect lookup may read the reserved zero slot even when it
         // was absent from the handles inferred from the shader's inputs.
         if pool.view_masks.get(&0).is_some_and(|&mask| mask != 0)
@@ -552,8 +581,6 @@ impl Renderer {
                     != handle)
                     .then_some((array, index, handle))
             })
-            .collect::<HashSet<_>>()
-            .into_iter()
             .collect();
         let flips: Vec<(u32, u32)> = kinds
             .into_iter()
@@ -1398,6 +1425,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn repeated_pool_slots_compare_only_the_final_request() {
+        let Ok(gpu) = crate::vulkan::Gpu::new() else {
+            return;
+        };
+        if gpu.texture_pool_layout.is_none() {
+            return;
+        }
+        let mut renderer = Renderer::new(gpu).unwrap();
+        renderer
+            .target(7, 4, 4, vk::Format::R8G8B8A8_UNORM)
+            .unwrap();
+        renderer.target(8, 4, 4, vk::Format::R8G8B8A8_UINT).unwrap();
+        let entry = |texture, sampler, source, min_filter| PoolEntry {
+            texture,
+            sampler,
+            source,
+            sampler_state: Sampler {
+                min_filter,
+                ..Default::default()
+            },
+        };
+        let original = || entry(1, 1, TextureSource::Target(7), vk::Filter::LINEAR);
+        let set = renderer.bind_pool(&vec![original()].into()).unwrap();
+        let written = renderer.texture_pool.as_ref().unwrap().written.clone();
+        renderer.commands().unwrap();
+        renderer.record_texture_pool_use();
+        let serial = renderer.recorded_serial();
+        let same = renderer
+            .bind_pool(
+                &vec![
+                    entry(1, 1, TextureSource::Target(8), vk::Filter::NEAREST),
+                    original(),
+                ]
+                .into(),
+            )
+            .unwrap();
+        let pool = renderer.texture_pool.as_ref().unwrap();
+        assert_eq!(pool.written, written);
+        assert_eq!(pool.numeric.get(&1).copied().unwrap_or_default(), 0);
+        assert_eq!(same, set);
+        assert_eq!(renderer.recorded_serial(), serial);
+
+        // A null texture supersedes its views but leaves a separately named sampler.
+        renderer
+            .bind_pool(
+                &vec![
+                    entry(2, 2, TextureSource::Target(7), vk::Filter::NEAREST),
+                    entry(2, 1, TextureSource::Null, vk::Filter::LINEAR),
+                ]
+                .into(),
+            )
+            .unwrap();
+        let pool = renderer.texture_pool.as_ref().unwrap();
+        assert_eq!(pool.view_masks.get(&2).copied().unwrap_or_default(), 0);
+        assert!(pool.written.contains_key(&(binding::SAMPLERS, 2)));
     }
 
     #[test]
