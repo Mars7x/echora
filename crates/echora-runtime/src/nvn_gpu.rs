@@ -108,6 +108,7 @@ pub struct PageBuild {
     first: u64,
     entries: Vec<u64>,
     pools: Vec<PageMapping>,
+    retry_with_checked_memory: bool,
     run_hints: std::cell::OnceCell<writer_ranges::PageRunHints>,
     shared_mapping: std::cell::OnceCell<Option<Vec<writer_ranges::SharedPages>>>,
     file_page_index: std::cell::OnceCell<Option<Arc<writer_ranges::FilePageIndex>>>,
@@ -757,6 +758,9 @@ pub struct Backend {
     /// The publication of each live share, even when its span count or
     /// file offsets match those of an earlier share.
     pool_shares: HashMap<u64, PoolShare>,
+    /// Successful checked lookups before a pool's file mapping is published.
+    /// Keep (size, file, offset) for release and alias invalidation only.
+    provisional_shares: HashMap<u64, super::FastSet<(u64, i32, u64)>>,
     /// Bumped whenever a pool is shared (or shared again): the page table
     /// is rebuilt after it changes.
     share_generation: usize,
@@ -1221,6 +1225,7 @@ impl Backend {
             shared_guest_index: Default::default(),
             projection_counts: Default::default(),
             pool_shares: HashMap::default(),
+            provisional_shares: Default::default(),
             share_generation: 0,
             target_index: TargetIndex::default(),
             draw_attachments: DrawAttachments::default(),
@@ -1340,6 +1345,7 @@ impl Backend {
     }
 
     fn record_pool_share(&mut self, base: u64, size: u64) {
+        self.provisional_shares.remove(&base);
         self.share_generation += 1;
         self.pool_shares.insert(
             base,
@@ -10144,16 +10150,21 @@ impl Nvn {
             // would keep the old ones.
             let whole = backend.shared_pools.remove(&base);
             let pieces = backend.shared_pieces.remove(&base);
-            let released = whole.iter().copied().chain(
-                pieces
-                    .iter()
-                    .flatten()
-                    .map(|&(_, size, file, offset)| (size, file, offset)),
-            );
+            let provisional = backend.provisional_shares.remove(&base);
+            let released = whole
+                .iter()
+                .copied()
+                .chain(
+                    pieces
+                        .iter()
+                        .flatten()
+                        .map(|&(_, size, file, offset)| (size, file, offset)),
+                )
+                .chain(provisional.iter().flatten().copied());
             for (size, file, offset) in released.clone() {
                 backend.renderer.release_file_range(file, offset, size);
             }
-            if backend.pool_shares.remove(&base).is_none() {
+            if backend.pool_shares.remove(&base).is_none() && provisional.is_none() {
                 return;
             }
             backend.share_generation += 1;
@@ -10164,6 +10175,25 @@ impl Nvn {
                     file == backing && offset < start + length && start < offset + size
                 })
             };
+            // A lookup made under the machine lock can have a device
+            // address even without a published share generation. Prevent
+            // an incremental build from carrying that address forward.
+            if (provisional.is_some() || !backend.provisional_shares.is_empty())
+                && let Some(build) = &mut backend.page_build
+            {
+                for row in &mut build.pools {
+                    let alias = row.pool.base;
+                    if alias == base
+                        || backend.provisional_shares.get(&alias).is_some_and(|spans| {
+                            spans
+                                .iter()
+                                .any(|&(size, file, at)| overlaps(size, file, at))
+                        })
+                    {
+                        row.mapped = None;
+                    }
+                }
+            }
             let whole = backend
                 .shared_pools
                 .iter()
@@ -10253,10 +10283,22 @@ impl Nvn {
             .as_ref()
             .map_or(0, |backend| backend.share_generation);
         let key = (shared, self.pool_epoch);
-        if let Some((built, table)) = self.gpu.as_ref().and_then(|backend| backend.page_table)
+        let checked = core.memory.can_share();
+        if let Some(backend) = self.gpu.as_mut()
+            && let Some((built, table)) = backend.page_table
             && built == key
         {
-            return Ok(table);
+            // A replay view cannot look up unrecorded file spans. Retry
+            // its gaps on the first checked call even without a new pool.
+            if !checked
+                || !backend
+                    .page_build
+                    .as_ref()
+                    .is_some_and(|build| build.retry_with_checked_memory)
+            {
+                return Ok(table);
+            }
+            backend.stat("stat: page table retries with checked memory", 1);
         }
         let started = std::time::Instant::now();
         // Host-visible pools with no recorded span (never shared, or their
@@ -10419,7 +10461,7 @@ impl Nvn {
             "stat: page table walk microseconds",
             started.elapsed().as_micros() as u64,
         );
-        let checked = core.memory.can_share();
+        let mut retry_with_checked_memory = false;
         for row in &mut pools {
             let pool = row.pool;
             let pages = pool.pages(first, count);
@@ -10435,6 +10477,7 @@ impl Nvn {
                 && !(retry && checked)
                 && built == self.pool_share_signature(pool.base, pool.flags)
             {
+                retry_with_checked_memory |= retry;
                 continue;
             }
             // ECHORA_PAGE_TABLE_LOG (debugging): each pool mapped and why.
@@ -10474,7 +10517,9 @@ impl Nvn {
             // Its signature after mapping (a GPU-only pool's resident
             // buffer exists from its first mapping on).
             let mapped = self.pool_share_signature(pool.base, pool.flags);
-            row.mapped = Some((mapped, !complete && !checked));
+            let retry = !complete && !checked && pool.flags & 6 != 0;
+            retry_with_checked_memory |= retry;
+            row.mapped = Some((mapped, retry));
         }
         let backend = self.gpu.as_mut().unwrap();
         // The renderer's counts from the spans just shared (refusals).
@@ -10496,6 +10541,7 @@ impl Nvn {
                 first,
                 entries,
                 pools,
+                retry_with_checked_memory,
                 run_hints,
                 shared_mapping: std::cell::OnceCell::new(),
                 file_page_index: Default::default(),
@@ -10627,12 +10673,18 @@ impl Nvn {
                     core.memory
                         .shared_span(base + backing_offset + offset, length)
                 }) {
-                    Some((file, at)) => self
-                        .gpu
-                        .as_mut()
-                        .unwrap()
-                        .renderer
-                        .address_span(file, at, length)?,
+                    Some((file, at)) => {
+                        let backend = self.gpu.as_mut().unwrap();
+                        let address = backend.renderer.address_span(file, at, length)?;
+                        if !recorded_span && address.is_some() {
+                            backend
+                                .provisional_shares
+                                .entry(base)
+                                .or_default()
+                                .insert((length, file, at));
+                        }
+                        address
+                    }
                     None => None,
                 }
             } else {
@@ -10691,6 +10743,13 @@ impl Nvn {
                         .renderer
                         .address_span(file, file_at, run_length)?;
                     if let Some(mapped) = mapped {
+                        self.gpu
+                            .as_mut()
+                            .unwrap()
+                            .provisional_shares
+                            .entry(base)
+                            .or_default()
+                            .insert((run_length, file, file_at));
                         let first_page = (gpu + at) >> PAGE_SHIFT;
                         for page in 0..run_length / PAGE_SIZE {
                             if let Some(entry) =
@@ -21667,6 +21726,7 @@ mod pool_tests {
                 first: 10,
                 entries: addresses.to_vec(),
                 pools: Default::default(),
+                retry_with_checked_memory: false,
                 run_hints: Default::default(),
                 shared_mapping: std::cell::OnceCell::from(mapping),
                 file_page_index: Default::default(),
@@ -25105,6 +25165,120 @@ mod replay_input_wait_tests {
         assert_eq!(
             backend.renderer.recorded_serial(),
             backend.renderer.completed_serial()
+        );
+    }
+
+    #[test]
+    fn page_table_discards_provisional_addresses_after_a_share_release() {
+        let Some((mut nvn, memory, base, _)) = counter_fixture(0x24) else {
+            return;
+        };
+        let backend = nvn.gpu.as_mut().unwrap();
+        if !backend.renderer.gpu.buffer_device_address {
+            return;
+        }
+        let alias = base + 0x10000;
+        backend.shared_pools.insert(alias, (16384, 7, 0));
+        backend.record_pool_share(alias, 16384);
+        let unrelated = alias + 0x10000;
+        backend.shared_pools.insert(unrelated, (16384, 8, 0));
+        backend.record_pool_share(unrelated, 16384);
+        let mut cpu = Cpu::default();
+        let mut view = memory.view();
+        let mut replay = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::View(&mut view),
+            counter: None,
+        };
+        nvn.page_table(&mut replay).unwrap();
+        // Model a checked lookup through the alias before this pool's
+        // file offsets were recorded. Use a live stand-in allocation and
+        // inspect table bytes only, without dispatching a shader.
+        let backend = nvn.gpu.as_mut().unwrap();
+        backend
+            .provisional_shares
+            .entry(base)
+            .or_default()
+            .insert((16384, 7, 0));
+        backend.renderer.resident_buffer(alias, 16384).unwrap();
+        let address = backend.renderer.resident_address(alias).unwrap();
+        let mut build = backend.page_build.take().unwrap();
+        for (i, page) in build.entries[..4].iter_mut().enumerate() {
+            *page = address + i as u64 * 4096;
+        }
+        build.pools[0].mapped.as_mut().unwrap().1 = false;
+        build.retry_with_checked_memory = false;
+        backend
+            .set_page_table((backend.share_generation, nvn.pool_epoch), build, None)
+            .unwrap();
+        assert_eq!(backend.renderer.page_table_entries()[0], address);
+        // The same offset in another file must not invalidate this row.
+        nvn.gpu_forget_pool(unrelated, true);
+        nvn.page_table(&mut replay).unwrap();
+        assert_eq!(
+            nvn.gpu.as_ref().unwrap().renderer.page_table_entries()[0],
+            address
+        );
+        nvn.gpu_forget_pool(alias, true);
+        nvn.page_table(&mut replay).unwrap();
+        let backend = nvn.gpu.as_ref().unwrap();
+        assert_eq!(backend.renderer.page_table_entries()[..4], [0; 4]);
+        backend.renderer.check_page_table().unwrap();
+        let backend = nvn.gpu.as_mut().unwrap();
+        backend.record_pool_share(base, 16384);
+        assert!(!backend.provisional_shares.contains_key(&base));
+    }
+
+    #[test]
+    fn page_table_retries_view_gaps_once_when_guest_mappings_return() {
+        let Some((mut nvn, mut memory, _, _)) = counter_fixture(0x24) else {
+            return;
+        };
+        let mut cpu = Cpu::default();
+        let builds = |nvn: &Nvn| {
+            nvn.gpu
+                .as_ref()
+                .unwrap()
+                .stat_value("stat: page table builds")
+        };
+        let retry = |nvn: &Nvn| {
+            nvn.gpu.as_ref().unwrap().page_build.as_ref().unwrap().pools[0]
+                .mapped
+                .unwrap()
+                .1
+        };
+        {
+            let mut view = memory.view();
+            let mut replay = Guest {
+                cpu: &mut cpu,
+                memory: GuestMemory::View(&mut view),
+                counter: None,
+            };
+            nvn.page_table(&mut replay).unwrap();
+            assert!(retry(&nvn));
+            nvn.page_table(&mut replay).unwrap();
+            assert_eq!(builds(&nvn), 1);
+            // Carry the incomplete mapping across an unrelated rebuild.
+            nvn.pool_epoch += 1;
+            nvn.page_table(&mut replay).unwrap();
+            assert_eq!(builds(&nvn), 2);
+            assert!(retry(&nvn));
+        }
+        let mut checked = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        nvn.page_table(&mut checked).unwrap();
+        assert!(!retry(&nvn));
+        nvn.page_table(&mut checked).unwrap();
+        assert_eq!(builds(&nvn), 3);
+        assert_eq!(
+            nvn.gpu
+                .as_ref()
+                .unwrap()
+                .stat_value("stat: page table retries with checked memory"),
+            1
         );
     }
 

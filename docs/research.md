@@ -4283,6 +4283,34 @@ had failed at 2,704 without the lookup experiment. We removed the
 experiment, kept the failed report locally and excluded that run from
 FPS comparisons.
 
+### Retrying missing GPU pages
+
+A queue replay view cannot look up file offsets in the guest page
+table. Replay marked incomplete mappings for retry, but a matching
+pool and share generation returned the cached table before the retry
+could run. The forest's task shaders can loop on zero-filled headers,
+so keeping a gap after the file becomes available can be expensive.
+
+Each build now remembers whether any host-visible mapping needs a
+checked lookup. Repeated replay calls reuse that table. The next call
+with access to guest mappings retries the incomplete rows once, even
+when another replay build carried them forward. A failed checked
+lookup waits for a mapping change before trying again.
+
+A checked lookup can also find a file range before a pool has published
+its offsets. The runtime now records these temporary ranges for whole
+chunks and individual runs. Releasing overlapping file bytes invalidates
+the affected rows before the next incremental build. Publishing a pool's
+offsets removes its temporary records.
+
+Two [software Vulkan tests](development.md#checking-gpu-page-mappings)
+reproduced the missed retry and four stale addresses. The latter used
+a resident allocation in place of an imported buffer and inspected the
+table without dispatching a shader. After the fix, releasing the same
+offset in another file preserved the mapping. Releasing the alias
+cleared all four entries. Actual DMA imports, the connection to Radeon
+device loss and the effect on gameplay timing remain unverified.
+
 ### Copying changed page table entries
 
 When a mapping changed from one device address to another, replay

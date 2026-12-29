@@ -645,6 +645,18 @@ with a fresh build after adding an [overlapping pool](research.md#overlapping-po
 Both possible addresses can be live, so a backing range check alone
 would miss a change of owner. The test skips without a suitable device.
 
+Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib page_table_` with
+software Vulkan to check [missing page retries](research.md#retrying-missing-gpu-pages).
+The retry test carries a gap through a rebuild and expects exactly one
+retry with checked guest memory. The release test seeds four addresses
+using a resident buffer. It checks the file identity, invalidation and
+cleanup without issuing a shader read. These tests can skip when the
+backend or buffer device addresses are unavailable.
+
+`stat: page table retries with checked memory` counts rebuilds that would
+otherwise have hit the cache. A retry can still leave pages unmapped if
+their backing cannot be shared.
+
 The `page_table_replacement_tracks_only_changed_runs_across_reuse` test
 checks the old buffer before submission, then reads the recycled buffer
 after two disjoint patches. For the [replacement timing](research.md#copying-changed-page-table-entries)
