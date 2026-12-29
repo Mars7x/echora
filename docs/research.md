@@ -3450,6 +3450,33 @@ fully mapped results are close. Neither the frequency of partial
 reads in gameplay nor a connection to a visible artifact or the Radeon
 fault has been established.
 
+### Checking changed texture bindings
+
+When one texture changes, replay compares its key directly with each
+cached texture and render target. When both have the same key, one
+comparison suffices. A single changed storage address needs only a
+range check. Multiple addresses still use a sorted search, including
+the old and new locations of mip levels. All queues discard bindings
+that refer to a changed object or cover one of those addresses.
+
+The [CPU benchmark](development.md#timing-texture-binding-eviction)
+compared this change with `bb87266` in 12 pairs, alternating run
+order. Each scan started with 512 bindings whose target and texture
+keys matched. One changed address overlapped a binding. The benchmark
+checked and replaced that binding after every scan. Times include
+preparing the changes and restoring the cache.
+
+| Changed objects | Before (µs) | After (µs) | Median paired reduction | Faster pairs |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 3.92 | 2.69 | 31.5% | 12/12 |
+| 2 | 4.00 | 3.70 | 7.5% | 10/12 |
+| 8 | 4.68 | 4.43 | 5.2% | 10/12 |
+| 64 | 7.05 | 6.51 | 7.7% | 10/12 |
+
+The [forest profile](#buffer-lifetime-during-draw-preparation) measures
+the whole texture binding phase. It does not isolate these scans or
+establish how often the texture and target keys match in gameplay.
+
 ### Reading texture samples ahead on AVX2
 
 Texture binding took 4.352 ms per frame in the [forest profile](#buffer-lifetime-during-draw-preparation).

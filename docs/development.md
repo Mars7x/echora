@@ -545,6 +545,21 @@ on a Vulkan device with buffer device addresses and shader objects.
 The vertex test compares pixels from aligned positions with those from
 an unaligned stream crossing a page. Unsupported devices can skip it.
 
+## Timing texture binding eviction
+
+Run the [binding eviction benchmark](research.md#checking-changed-texture-bindings)
+without a Vulkan device.
+
+```sh
+cargo test --offline --locked --config 'profile.test.package.echora-runtime.opt-level=3' \
+  -p echora-runtime --lib binding_eviction_cost -- --ignored --nocapture
+```
+
+Each row reports the number of changed objects and nanoseconds for
+256 scans. Take the median of the eight batches after warmup and
+divide by 256. Run `cargo test -p echora-runtime --lib an_invalidated_texture`
+to check matching objects, views and shared storage across two queues.
+
 ## Testing texture cache checks
 
 Run `cargo test -p echora-runtime --lib texture_sample` to check

@@ -9191,19 +9191,33 @@ impl Nvn {
         }
         bases.sort_unstable();
         bases.dedup();
+        // A single changed object needs only a comparison per binding.
+        // A render target often has the same key as the sampled texture.
+        let single = (keys.len() == 1).then(|| *keys.iter().next().unwrap());
+        let changed = |key: u64| match single {
+            Some(only) => key == only,
+            None => keys.contains(&key),
+        };
         let stale = |entry: &super::ResolvedBinding| {
-            let source_key = match &entry.source {
-                TextureSource::Target(key) | TextureSource::TargetView { key, .. } => Some(key),
-                _ => None,
-            };
-            source_key.is_some_and(|key| keys.contains(&key))
-                || keys.contains(&entry.texture)
-                || entry.backing.as_ref().is_some_and(|backing| {
-                    backing.pieces().iter().any(|(_, range)| {
-                        let first = bases.partition_point(|base| *base < range.start);
-                        bases.get(first).is_some_and(|base| *base < range.end)
-                    })
+            if changed(entry.texture) {
+                return true;
+            }
+            if let TextureSource::Target(key) | TextureSource::TargetView { key, .. } =
+                &entry.source
+                && *key != entry.texture
+                && changed(*key)
+            {
+                return true;
+            }
+            entry.backing.as_ref().is_some_and(|backing| {
+                backing.pieces().iter().any(|(_, range)| {
+                    if let [base] = bases.as_slice() {
+                        return range.contains(base);
+                    }
+                    let first = bases.partition_point(|base| *base < range.start);
+                    bases.get(first).is_some_and(|base| *base < range.end)
                 })
+            })
         };
         self.evict_memoized_bindings(stale);
         keys.clear();
@@ -22410,6 +22424,57 @@ mod pool_tests {
     }
 
     #[test]
+    #[ignore = "manual texture binding eviction benchmark"]
+    fn binding_eviction_cost() {
+        use std::hint::black_box;
+        let mut nvn = Nvn::default();
+        let base = 0x20_0000;
+        for i in 0..512u64 {
+            let key = 0x1000 + i * 64;
+            let backing = TextureBacking::linear(base + i * 4096, 4096);
+            nvn.binding_memo.1.insert(
+                i,
+                memo_binding(key, TextureSource::Target(key), Some(backing)),
+            );
+        }
+        for count in [1, 2, 8, 64] {
+            for batch in 0..9 {
+                let start = std::time::Instant::now();
+                for pass in 0..256 {
+                    let slot = (pass * 47) % 512;
+                    let key = 0x1000 + slot * 64;
+                    let at = base + slot * 4096;
+                    // One overlapping address and unrelated target changes.
+                    nvn.binding_evictions.push((0x100000, [at + 8, 0]));
+                    for i in 1..count {
+                        nvn.binding_evictions
+                            .push((0x100000 + i * 64, [base + (512 + i) * 4096, 0]));
+                    }
+                    black_box(&mut nvn).evict_bindings();
+                    assert_eq!(nvn.binding_memo.1.len(), 511);
+                    assert!(
+                        nvn.binding_memo
+                            .1
+                            .insert(
+                                slot,
+                                memo_binding(
+                                    key,
+                                    TextureSource::Target(key),
+                                    Some(TextureBacking::linear(at, 4096))
+                                )
+                            )
+                            .is_none()
+                    );
+                }
+                let elapsed = start.elapsed();
+                if batch != 0 {
+                    eprintln!("evict {count} {}", elapsed.as_nanos());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn binding_evictions_do_not_carry_over_to_the_next_batch() {
         let mut nvn = Nvn::default();
         let base = 0x20_0000;
@@ -22520,6 +22585,22 @@ mod pool_tests {
         assert_eq!(kept(&nvn.queue_memos[&77].1), [5]);
         assert!(nvn.pool_inputs > inputs);
         assert_eq!(nvn.binding_serial, serial);
+
+        // Moving a known target drops the object, its other views, and
+        // bindings covering its new base on every queue. Repeat with a
+        // second changed key to exercise the set lookup as well.
+        for multiple in [false, true] {
+            fill(&mut nvn.binding_memo.1);
+            fill(&mut nvn.queue_memos.get_mut(&77).unwrap().1);
+            nvn.binding_evictions.push((texture, [base + 4, 0]));
+            if multiple {
+                nvn.binding_evictions.push((7, [base + 8, 0]));
+            }
+            nvn.evict_bindings();
+            let expected: &[u64] = if multiple { &[5] } else { &[4, 5] };
+            assert_eq!(kept(&nvn.binding_memo.1), expected);
+            assert_eq!(kept(&nvn.queue_memos[&77].1), expected);
+        }
 
         // A texture whose storage is unknown: every binding resolves anew.
         fill(&mut nvn.binding_memo.1);
