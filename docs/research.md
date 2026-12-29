@@ -3443,6 +3443,37 @@ fence waits and shader execution. A separate regression compares
 descriptor handles, view masks, numeric classes and mapped flag bytes
 across rotations, including null bindings and view retirement.
 
+### Matching overlapping packed ranges
+
+A packed buffer can hold the same file bytes at two offsets. The
+previous page table check found the last covering file span and tested
+only that span against the shader's device address. In the CPU test,
+file byte 20 appeared at packed offsets 8 and 28. A two-byte request
+at offset 8 was rejected even though all its bytes were present. This
+could prevent use of a shared mapping. It does not establish the cause
+of the Radeon fault.
+
+The renderer now searches by packed offset when it knows the device
+address, then checks the file, start and length against that range.
+The [CPU test](development.md#testing-packed-gpu-buffers) compares
+55,296 queries with an exhaustive search. For ordinary file lookups
+and releases, the longest span in each group bounds the reverse scan.
+An earlier span may cover a gap left by a shorter one.
+
+An optimized local Rust harness queried groups of 4 KiB spans at 8 KiB
+intervals, advancing 47 slots per query. These are median nanoseconds
+per 64-byte lookup across seven passes of 500,000 calls, with 128
+ranges. The benchmark excludes memory transfers and rendering.
+
+| Request | Previous | Revised |
+| --- | ---: | ---: |
+| Covered file bytes | 9.53 | 9.03 |
+| Gap between spans | 51.72 | 8.76 |
+| Matching device address | 10.40 | 10.31 |
+
+The software Vulkan test environment lacks `/dev/udmabuf`. The two
+hardware import tests remain outstanding for this change.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

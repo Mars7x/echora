@@ -176,7 +176,12 @@ that packed ranges retain their offsets until release.
 ECHORA_REQUIRE_PACKED_DMA=1 cargo test -p echora-gpu --lib dma_spans
 ```
 
-The `packed_lookup_matches_reverse_search` test also runs without a GPU.
+Run `cargo test -p echora-gpu --lib packed_lookup_matches_reverse_search`
+without a GPU to check both lookup directions. A file lookup prefers the
+last covering range. A page table lookup must accept any single range
+that maps the requested file bytes at the supplied device address.
+The test covers gaps, nested spans, boundary offsets and mismatched
+files. The two DMA tests above exercise actual imports separately.
 
 ## Checking GPU page mappings
 

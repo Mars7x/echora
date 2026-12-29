@@ -622,6 +622,7 @@ impl AddressedSpan {
 /// Discontiguous byte ranges packed back-to-back in the same imported buffer.
 struct PackedSpans {
     file: i32,
+    max_span: u64,
     bounds: std::ops::Range<u64>,
     ranges: Vec<(u64, u64, u64)>,
     buffer: vk::Buffer,
@@ -641,6 +642,31 @@ impl PackedSpans {
                 .unwrap()
     }
 
+    /// Packed offsets are contiguous even when the source file ranges
+    /// overlap. Select the alias the shader actually sees, then verify
+    /// the requested file interval lies entirely within that one span.
+    fn device_offset(&self, file: i32, start: u64, length: u64, device: u64) -> Option<u64> {
+        let at = device.checked_sub(self.address)?;
+        if self.file != file || at > MAX_SHARED_SPAN {
+            return None;
+        }
+        let after = self.ranges.partition_point(|&(_, _, offset)| offset <= at);
+        for &(known, size, offset) in self.ranges[..after].iter().rev() {
+            let inside = at - offset;
+            if inside.checked_add(length)? > size {
+                break;
+            }
+            if start.checked_sub(known) == Some(inside) {
+                return Some(at);
+            }
+            // A zero-length query at a boundary can name either range.
+            if length != 0 || inside != 0 {
+                break;
+            }
+        }
+        None
+    }
+
     fn offset(&self, file: i32, start: u64, length: u64) -> Option<u64> {
         // Reject unrelated groups without touching their range allocations.
         if self.file != file
@@ -649,14 +675,19 @@ impl PackedSpans {
         {
             return None;
         }
+        let end = start + length;
         let after = self.ranges.partition_point(|&(known, ..)| known <= start);
-        self.ranges[..after]
-            .iter()
-            .rev()
-            .take_while(|&&(known, ..)| known + MAX_SHARED_SPAN >= start)
-            .find_map(|&(known, size, offset)| {
-                (start + length <= known + size).then_some(offset + (start - known))
-            })
+        for &(known, size, offset) in self.ranges[..after].iter().rev() {
+            if end <= known + size {
+                return Some(offset + (start - known));
+            }
+            // An earlier span may extend farther, but none can reach
+            // past this start plus the group's longest span.
+            if end - known > self.max_span {
+                break;
+            }
+        }
+        None
     }
 }
 
@@ -2368,8 +2399,8 @@ impl Renderer {
             })
             .or_else(|| {
                 self.packed.iter().find_map(|group| {
-                    let at = group.offset(file, offset, length)?;
-                    (group.address + at == device).then_some((group.buffer, at))
+                    let at = group.device_offset(file, offset, length, device)?;
+                    Some((group.buffer, at))
                 })
             })
     }
@@ -5397,6 +5428,7 @@ impl Renderer {
                         Some(PackedSpans {
                             file,
                             bounds: PackedSpans::bounds(&ranges),
+                            max_span: ranges.iter().map(|&(_, size, _)| size).max().unwrap(),
                             ranges,
                             buffer,
                             memory,
@@ -5488,7 +5520,7 @@ impl Renderer {
             if group.ranges[..after]
                 .iter()
                 .rev()
-                .take_while(|&&(start, ..)| start + MAX_SHARED_SPAN > offset)
+                .take_while(|&&(start, ..)| start + group.max_span > offset)
                 .any(|&(start, size, _)| offset < start + size)
             {
                 self.dropped_shared_span = true;
@@ -10642,6 +10674,7 @@ mod tests {
         let group = PackedSpans {
             file: 7,
             bounds: PackedSpans::bounds(&ranges),
+            max_span: ranges.iter().map(|&(_, size, _)| size).max().unwrap(),
             ranges,
             buffer: vk::Buffer::null(),
             memory: vk::DeviceMemory::null(),
@@ -10654,8 +10687,26 @@ mod tests {
                 });
                 assert_eq!(group.offset(7, start, len), expected, "{start} + {len}");
                 assert_eq!(group.offset(8, start, len), None);
+                for at in 0..36 {
+                    let matches = group.ranges.iter().any(|&(base, size, offset)| {
+                        base <= start && start + len <= base + size && offset + (start - base) == at
+                    });
+                    assert_eq!(
+                        group.device_offset(7, start, len, at),
+                        matches.then_some(at),
+                        "file {start} + {len}, packed offset {at}"
+                    );
+                }
             }
         }
+        // Two packed offsets name file byte 20. Either can be in the
+        // current page table, but only the earlier one covers three bytes.
+        assert_eq!(group.device_offset(7, 20, 2, 8), Some(8));
+        assert_eq!(group.device_offset(7, 20, 2, 28), Some(28));
+        assert_eq!(group.device_offset(7, 20, 3, 28), None);
+        assert_eq!(group.device_offset(7, 20, 3, 8), Some(8));
+        assert_eq!(group.device_offset(8, 20, 2, 8), None);
+        assert_eq!(group.device_offset(7, 21, 1, 8), None);
         assert_eq!(group.offset(7, 16, u64::MAX), None);
     }
 
