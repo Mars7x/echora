@@ -75,6 +75,14 @@ reduced time per submission by 12% in a forest comparison with matching
 memory range counts. The two forest runs with this placement averaged
 22.37 FPS. The room reached 23.59 FPS. Overall frame rates changed little.
 
+The latest [frame breakdown](docs/research.md#draw-timing-and-the-frame-budget)
+measured **22.37 FPS in the forest** and **23.22 FPS in the room**.
+Forest draw recording alone averaged 16.79 ms against a 16.67 ms
+budget. The busiest guest thread exceeded 25 ms on both routes.
+Draw timing now keeps fractional microseconds until the report.
+[Reusing descriptor update storage](docs/research.md#reusing-vulkan-descriptor-update-storage)
+showed no consistent gain, so we dropped that change.
+
 Use the [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
 with `--room` to replay a copy of a post-cutscene save. Use `--leave-room`
 to reach the next autosave and `--forest` to benchmark the ladder outside

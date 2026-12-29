@@ -627,6 +627,8 @@ pub struct Backend {
     pub(super) replay_time: std::time::Duration,
     pub(super) replay_lock_wait: std::time::Duration,
     pub(super) replay_pieces: u64,
+    draws: u64,
+    draw_time: std::time::Duration,
     texture_checks: u64,
     texture_check_time: std::time::Duration,
     /// Draws described in ECHORA_GPU_LOG so far (the first few are).
@@ -1096,6 +1098,8 @@ impl Backend {
             replay_time: Default::default(),
             replay_lock_wait: Default::default(),
             replay_pieces: 0,
+            draws: 0,
+            draw_time: Default::default(),
             texture_checks: 0,
             texture_check_time: Default::default(),
             traced: 0,
@@ -1515,12 +1519,18 @@ impl Backend {
         *self.stats.entry(StatName(name)).or_default() += amount;
     }
 
+    pub(super) fn note_draw(&mut self, elapsed: std::time::Duration) {
+        self.draws += 1;
+        self.draw_time += elapsed;
+    }
+
     fn note_texture_check(&mut self, elapsed: std::time::Duration) {
         self.texture_checks += 1;
         self.texture_check_time += elapsed;
     }
 
     /// A counter's value (its name may be held at several addresses).
+    #[cfg(test)]
     pub(super) fn stat_value(&self, name: &str) -> u64 {
         self.stats
             .iter()
@@ -1543,6 +1553,13 @@ impl Backend {
             "stat: programs from SPIR-V us".into(),
             creation.spirv_time.as_micros() as u64,
         );
+        if self.draws != 0 {
+            notes.insert("stat: draws".into(), self.draws);
+            notes.insert(
+                "stat: draw microseconds".into(),
+                self.draw_time.as_micros() as u64,
+            );
+        }
         if self.texture_checks != 0 {
             notes.insert("stat: texture checks".into(), self.texture_checks);
             notes.insert(
@@ -2415,6 +2432,8 @@ impl Nvn {
             backend.replay_time = Default::default();
             backend.replay_lock_wait = Default::default();
             backend.replay_pieces = 0;
+            backend.draws = 0;
+            backend.draw_time = Default::default();
             backend.texture_checks = 0;
             backend.texture_check_time = Default::default();
             backend.renderer.restart_timing();
@@ -2537,9 +2556,7 @@ impl Nvn {
 
     /// Draws recorded so far (the statistics' count).
     pub(super) fn gpu_draw_count(&self) -> u64 {
-        self.gpu
-            .as_ref()
-            .map_or(0, |backend| backend.stat_value("stat: draws"))
+        self.gpu.as_ref().map_or(0, |backend| backend.draws)
     }
 
     /// Resolve texture bindings anew (`binding_memo`), counted by `why`.
@@ -21241,7 +21258,7 @@ mod pool_tests {
     }
 
     #[test]
-    fn replay_and_texture_times_round_only_after_summing_the_measured_work() {
+    fn draw_replay_and_texture_times_round_only_after_summing_the_measured_work() {
         let Ok(Some(backend)) = Backend::create(None) else {
             return;
         };
@@ -21254,10 +21271,17 @@ mod pool_tests {
                 .as_mut()
                 .unwrap()
                 .note_texture_check(std::time::Duration::from_nanos(800));
+            nvn.gpu
+                .as_mut()
+                .unwrap()
+                .note_draw(std::time::Duration::from_nanos(1_800));
             nvn.note_replay_thread_wait(std::time::Duration::from_nanos(700));
             nvn.note_replay_thread(std::time::Duration::from_nanos(1_400));
         }
         let notes = nvn.gpu.as_ref().unwrap().notes_with_stats();
+        assert_eq!(nvn.gpu_draw_count(), 3);
+        assert_eq!(notes["stat: draws"], 3);
+        assert_eq!(notes["stat: draw microseconds"], 5);
         assert_eq!(notes["stat: texture checks"], 3);
         assert_eq!(notes["stat: texture check microseconds"], 2);
         assert_eq!(notes["stat: replay thread pieces"], 3);
@@ -21268,9 +21292,16 @@ mod pool_tests {
             .as_mut()
             .unwrap()
             .note_texture_check(std::time::Duration::from_nanos(900));
+        assert_eq!(nvn.gpu_draw_count(), 0);
+        nvn.gpu
+            .as_mut()
+            .unwrap()
+            .note_draw(std::time::Duration::from_nanos(900));
         nvn.note_replay_thread_wait(std::time::Duration::from_nanos(950));
         nvn.note_replay_thread(std::time::Duration::from_nanos(900));
         let notes = nvn.gpu.as_ref().unwrap().notes_with_stats();
+        assert_eq!(notes["stat: draws"], 1);
+        assert_eq!(notes["stat: draw microseconds"], 0);
         assert_eq!(notes["stat: texture checks"], 1);
         assert_eq!(notes["stat: texture check microseconds"], 0);
         assert_eq!(notes["stat: replay thread pieces"], 1);

@@ -7354,15 +7354,8 @@ impl Nvn {
                     let start = std::time::Instant::now();
                     let result = self.gpu_draw(core, command);
                     let backend = self.gpu().unwrap();
-                    backend.stat("stat: draws", 1);
-                    backend.stat(
-                        "stat: draw microseconds",
-                        start.elapsed().as_micros() as u64,
-                    );
-                    if let Some(fatal) = self
-                        .gpu()
-                        .and_then(|backend| backend.renderer.fatal.clone())
-                    {
+                    backend.note_draw(start.elapsed());
+                    if let Some(fatal) = backend.renderer.fatal.clone() {
                         return Err(stop(fatal));
                     }
                     if let Err(error) = result {

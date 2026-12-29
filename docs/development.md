@@ -316,6 +316,20 @@ Texture checks can run during replay, and several workers can wait at
 once. Compare each counter across runs of the same length. Adding them
 would count some time more than once.
 
+The presets divide the busiest guest thread's execution time, replay
+time and draw time by the number of present intervals in the window.
+Compare each with 16.667 ms at 60 Hz. Draw recording runs inside replay,
+and guest execution can overlap it. With `ECHORA_GPU_TIME=1` the
+summary also lists draw and renderer phases in descending order within
+each group. These timings cover parts of a draw and add instrumentation
+overhead. Leave the switch unset for FPS comparisons.
+
+Draw timing now sums durations before converting the total to whole
+microseconds. Earlier builds discarded up to a microsecond per draw.
+For example, three draws of 1.8 µs each used to report 3 µs combined
+and now report 5 µs. Use present timestamps to compare FPS across
+this change.
+
 The submission summary gives the number of batches, average shared
 memory ranges held per batch and, for threaded submission, elapsed time
 per batch including the queue lock. The worker reports completed calls

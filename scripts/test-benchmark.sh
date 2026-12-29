@@ -67,6 +67,8 @@ with open("synthetic report.json", "w") as f:
             "stat: programs from SPIR-V us": 0,
             "stat: draws": 1_000,
             "stat: draw microseconds": 12_345,
+            "stat: draw ns binding textures": 1_600_000_000,
+            "stat: renderer ns commands": 800_000_000,
             "stat: replay deferred mapped uniform reads": 1817,
             "stat: replay thread us": 34_500_000,
             "stat: replay thread pieces": 279_328,
@@ -129,6 +131,9 @@ grep -Fxq 'Submission thread 0.630 s at 314.76 µs/submit' output
 grep -Fxq 'Shared memory ranges 97.8 per submission' output
 grep -Fxq 'Replay lock wait 0.911 s over the measured window' output
 grep -Fxq 'GPU replay 34.500 s over the measured window' output
+grep -Fxq 'GPU replay 21.562 ms/frame (60 Hz budget 16.667 ms)' output
+grep -Fxq 'Draw phase binding textures 1.000 ms/frame' output
+grep -Fxq 'Renderer phase commands 0.500 ms/frame' output
 grep -Fxq 'Submission slot reuse 1.803 s over the measured window' output
 grep -Fxq 'Memory pool wait 0.000 s over the measured window' output
 grep -Fxq 'Texture checks 400,000 at 2.809 µs/check' output
@@ -137,13 +142,16 @@ grep -Fxq 'Worker lock waits combined 20.000 s over the measured window' output
 ECHORA_AUTO_START=100 ECHORA_AUTO_END=200 ECHORA_AUTO_HOLD=1 \
     "$benchmark" --forest clean "start save" > output
 grep -Fxq 'Deferred uniform reads 1817' output
+grep -Fxq 'GPU replay 43.125 ms/frame (60 Hz budget 16.667 ms)' output
+grep -Fxq 'Guest thread 42 execution 3.125 ms/frame' output
+grep -Fxq 'Draw calls 0.015 ms/frame' output
 grep -Fxq 'Guest thread 42 ran 4,000,000,000 instructions in 2.500 s (1600.00 instructions/µs)' output
 grep -Fxq 'Draw calls 1,000 at 12.345 µs/draw' output
 grep -q '^3800–4600 ' output
 grep -q '^3800–3900 ' output
 grep -q '^3900–4600 ' output
 "$benchmark" --room idle "start save" > output
-if grep -Eq 'instructions/µs|µs/draw|µs/check|µs/submit|per submission|^3800–3900 ' output; then exit 1; fi
+if grep -Eq 'ms/frame|instructions/µs|µs/draw|µs/check|µs/submit|per submission|^3800–3900 ' output; then exit 1; fi
 "$benchmark" --leave-room clean "start save" > output
 grep -q 'Updated progress' output
 if "$benchmark" --leave-room unchanged "start save" > output 2>&1; then exit 1; fi

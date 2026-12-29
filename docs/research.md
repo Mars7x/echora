@@ -2381,6 +2381,56 @@ prove that a shader used a valid offset. The intermittent fault remains
 open. We exclude these runs from performance comparisons because both
 the table scans and the markers add work.
 
+### Reusing Vulkan descriptor update storage
+
+We tried keeping the temporary vector of Vulkan descriptor writes
+between draws. A test verified that the allocation survived even a
+draw with no writes and that no old bindings survived. The first pair
+ran forest then room. The second ran room then forest.
+
+| Route | Trial | FPS | p95 ms | Replay s | µs/draw |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | First | 22.473 | 64.046 | 23.515 | 11.915 |
+| Forest | Repeat | 22.271 | 68.783 | 24.096 | 11.649 |
+| Room | First | 23.397 | 49.134 | 33.698 | 13.217 |
+| Room | Repeat | 23.284 | 49.810 | 33.707 | 13.304 |
+
+The forest average of 22.372 FPS matched the earlier spare-core
+average. Both room runs took longer per draw than the earlier
+12.953 µs and fell below 23.585 FPS. The runs differ in draw count
+and guest work. We dropped the experiment for lack of a consistent
+gain. All these draw timings used the old per-call rounding.
+
+### Draw timing and the frame budget
+
+Draws now increment a counter and add elapsed time directly, avoiding
+two map updates and a second backend lookup after recording each draw.
+The report converts the total to microseconds once. Three 1.8 µs calls
+now contribute 5 µs instead of 3. The Radeon timing test also verified
+that a reset discards the previous fractional time and draw count.
+
+With normal settings and the single-set path, both routes missed the
+16.667 ms budget on every measured frame. The last three columns are
+milliseconds per frame. Draw time is part of replay. The busiest guest
+thread overlaps replay and its elapsed time includes descheduling.
+
+| Route | FPS | p95 ms | Guest | Replay | Draws |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 22.371 | 64.807 | 26.485 | 29.006 | 16.791 |
+| Room | 23.217 | 49.336 | 25.090 | 20.413 | 11.291 |
+
+The forest approach averaged 15.519 FPS for 100 intervals, followed
+by 23.877 FPS for 700. Across the full window the renderer handled
+1,094,229 draws. Even eliminating all other replay costs would leave
+draw recording alone just over budget. In the room the busiest guest
+thread exceeded the budget by 8.42 ms per frame. Relative to the
+earlier spare-core comparison, forest FPS was flat and room FPS was
+lower by 0.368. This pair establishes a timing baseline without
+demonstrating a frame rate improvement.
+
+Neither run reported skipped GPU work, stale submissions, sync
+timeouts or SPIR-V compilations. Both checkpoint checksums matched.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

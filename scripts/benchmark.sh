@@ -100,7 +100,7 @@ else
 fi
 cat "$trial/pacing.txt"
 if [ -n "$preset" ]; then
-    python3 - "$trial/report.json" "$preset" "$3" "$4" <<'PY'
+    python3 - "$trial/report.json" "$preset" "$3" "$4" "$2" <<'PY'
 import json
 import os
 import sys
@@ -113,11 +113,14 @@ notes = nvn["gpu_notes"]
 scheduler = data.get("thread_model", {}).get("scheduler", {})
 lock = scheduler.get("parallel_lock", {})
 # Select by guest execution time. Thread IDs can change across runs.
+intervals = int(sys.argv[3]) - int(sys.argv[5])
 times = scheduler.get("thread_time_us", {})
 instructions = scheduler.get("thread_window_instructions", {})
 if times:
     thread = max(times, key=lambda tid: times[tid].get("guest", 0))
     micros = times[thread].get("guest", 0)
+    if micros:
+        print(f"Guest thread {thread} execution {micros / intervals / 1000:.3f} ms/frame")
     count = instructions.get(thread)
     if micros and count:
         print(f"Guest thread {thread} ran {count:,} instructions in {micros / 1e6:.3f} s "
@@ -131,6 +134,14 @@ draws = notes.get("stat: draws")
 draw_time = notes.get("stat: draw microseconds")
 if draws and draw_time is not None:
     print(f"Draw calls {draws:,} at {draw_time / draws:.3f} µs/draw")
+    print(f"Draw calls {draw_time / intervals / 1000:.3f} ms/frame")
+    for prefix, label in [("stat: draw ns ", "Draw"), ("stat: renderer ns ", "Renderer")]:
+        phases = [(ns, key[len(prefix):]) for key, ns in notes.items() if key.startswith(prefix)]
+        for ns, phase in sorted(phases, reverse=True):
+            print(f"{label} phase {phase} {ns / intervals / 1e6:.3f} ms/frame")
+replay = notes.get("stat: replay thread us")
+if replay is not None:
+    print(f"GPU replay {replay / intervals / 1000:.3f} ms/frame (60 Hz budget {1000 / 60:.3f} ms)")
 checks = notes.get("stat: texture checks")
 check_time = notes.get("stat: texture check microseconds")
 if checks and check_time is not None:
