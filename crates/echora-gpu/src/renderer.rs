@@ -946,6 +946,14 @@ fn effective_reduction(sampler: &crate::draw::Sampler) -> vk::SamplerReductionMo
     }
 }
 
+/// Only asynchronous slot rotation charges these waits to slot reuse.
+/// Explicit flushes and fence polls can also retire work.
+#[derive(Default)]
+struct SlotWait {
+    submitter_ns: u64,
+    fence_ns: u64,
+}
+
 /// What one submission owns until the GPU finishes it: its command
 /// buffer and fence, the ring its uploads went to, its descriptor pool,
 /// the reads deferred from its ring and the resources retired while it
@@ -4472,7 +4480,10 @@ impl Renderer {
             "stat: flush ns waiting for the other slot",
             submitted.elapsed().as_nanos() as u64,
         );
-        finished
+        let wait = finished?;
+        self.stat("stat: slot reuse ns submitter", wait.submitter_ns);
+        self.stat("stat: slot reuse ns fence", wait.fence_ns);
+        Ok(())
     }
 
     /// After a submission: the slot just submitted joins the spares as
@@ -4685,7 +4696,7 @@ impl Renderer {
 
     /// Wait for the current slot's submission, then free what it retired,
     /// collect its deferred reads and make the slot ready to record.
-    fn finish_current(&mut self, fence_signaled: bool) -> Result<(), String> {
+    fn finish_current(&mut self, fence_signaled: bool) -> Result<SlotWait, String> {
         self.retire_current(fence_signaled)
             .inspect_err(|error| self.note_command_failure(error))
     }
@@ -4711,15 +4722,17 @@ impl Renderer {
         }
     }
 
-    fn retire_current(&mut self, fence_signaled: bool) -> Result<(), String> {
+    fn retire_current(&mut self, fence_signaled: bool) -> Result<SlotWait, String> {
         if !self.slot.in_flight {
-            return Ok(());
+            return Ok(SlotWait::default());
         }
         let wait_start = std::time::Instant::now();
         // A fence is the submit thread's while its vkQueueSubmit runs (the
         // call holds it exclusively). A failed submission never signals.
+        let mut wait = SlotWait::default();
         if let Some(submitter) = &self.submitter {
             submitter.progress.wait(self.slot.handed)?;
+            wait.submitter_ns = wait_start.elapsed().as_nanos() as u64;
         }
         let device = &self.gpu.device;
         // Under ECHORA_HANG_MARKERS a wait over 2 s reports where the GPU
@@ -4735,6 +4748,7 @@ impl Renderer {
             } else {
                 u64::MAX
             };
+            let fence_start = std::time::Instant::now();
             loop {
                 // SAFETY: the submit thread has released the fence and the
                 // queue signals it when it finishes this batch.
@@ -4763,6 +4777,7 @@ impl Renderer {
                     }
                 }
             }
+            wait.fence_ns = fence_start.elapsed().as_nanos() as u64;
         }
         // SAFETY: the fence has signaled and this slot is no longer in use.
         unsafe {
@@ -4840,7 +4855,7 @@ impl Renderer {
         self.slot.ring_used = 0;
         self.slot.sets_used = 0;
         self.slot.descriptors_used = [0; 4];
-        Ok(())
+        Ok(wait)
     }
 
     /// Release this slot's retired resources after every batch that could
@@ -14712,6 +14727,27 @@ mod submission_timeline_tests {
             assert!(report.contains("last marker passed 1 of 1"));
             assert!(report.contains("-> 1 present 1 draw"));
         }
+    }
+
+    #[test]
+    fn only_slot_rotation_charges_reuse_waits() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let mut renderer = Renderer::new(gpu).unwrap();
+        for _ in 0..renderer.spares.len() + 2 {
+            renderer.recording_commands().unwrap();
+            renderer.submit_frame().unwrap();
+        }
+        let stats = renderer.take_stats();
+        let submitter = stats["stat: slot reuse ns submitter"];
+        let fence = stats["stat: slot reuse ns fence"];
+        assert!(submitter + fence <= stats["stat: flush ns waiting for the other slot"]);
+        if renderer.submitter.is_none() {
+            assert_eq!(submitter, 0);
+        }
+        renderer.flush().unwrap();
+        let stats = renderer.take_stats();
+        assert!(!stats.contains_key("stat: slot reuse ns submitter"));
+        assert!(!stats.contains_key("stat: slot reuse ns fence"));
     }
 
     #[test]

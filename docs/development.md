@@ -419,7 +419,13 @@ to spot changes in workload. The rate counts guest instructions per
 microsecond of elapsed guest time. Draw cost divides the time spent in
 `gpu_draw` by its call count and can include waits. Submission slot reuse covers
 the switch to the oldest slot and finishing its previous submission,
-including cleanup. It overlaps replay time.
+including cleanup. It overlaps replay time. The breakdown separates
+waiting for the submission thread to release the fence, waiting for
+Vulkan to signal that fence, and all other work such as switching slots,
+resetting pools, collecting reads and retiring resources. Fence time
+measures the host wait, so it can include scheduling delays. An explicit
+flush or a poll outside slot rotation contributes to none of these three
+numbers. Older reports show only the total.
 
 For a before-and-after graphics measurement, use the same game data,
 driver, settings and warmed shader cache. Run each build through the same

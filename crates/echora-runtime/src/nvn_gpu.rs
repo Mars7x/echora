@@ -6012,33 +6012,6 @@ impl Nvn {
         let target = properties.target;
         let (height, depth_or_layers) =
             texture_height_and_depth(target, properties.height.unwrap_or(1), properties.depth);
-        let astc = info.name.starts_with("ASTC");
-        let mut vk_format = match vk_format(format) {
-            Some(vk_format) => vk_format,
-            // ASTC has no host format on most desktop GPUs: decoded below.
-            None if info.name == "ASTC" => vk::Format::R8G8B8A8_UNORM,
-            None if info.name == "ASTC_SRGB" => vk::Format::R8G8B8A8_SRGB,
-            None => {
-                return Err(format!(
-                    "texture format {} has no host equivalent",
-                    info.name
-                ));
-            }
-        };
-        // Wider than the host's limit (buffer textures a million texels
-        // long): out of specification, but the driver here samples them;
-        // noted.
-        let limit = self.gpu.as_ref().unwrap().max_extent;
-        let beyond_limit = width > limit || height > limit;
-        // The combined NVN encodings are packed. Vulkan transfers the
-        // depth and stencil planes individually.
-        let combined_depth_stencil = echora_gpu::renderer::has_stencil(vk_format);
-        // Vulkan buffer offsets for a depth copy are four-byte aligned.
-        let upload_alignment = if echora_gpu::renderer::is_depth(vk_format) {
-            4
-        } else {
-            1
-        };
         let storage = object
             .builder
             .get("Storage")
@@ -6161,6 +6134,33 @@ impl Nvn {
                 return Ok(source);
             }
         }
+        let astc = info.name.starts_with("ASTC");
+        let mut vk_format = match vk_format(format) {
+            Some(vk_format) => vk_format,
+            // ASTC has no host format on most desktop GPUs: decoded below.
+            None if info.name == "ASTC" => vk::Format::R8G8B8A8_UNORM,
+            None if info.name == "ASTC_SRGB" => vk::Format::R8G8B8A8_SRGB,
+            None => {
+                return Err(format!(
+                    "texture format {} has no host equivalent",
+                    info.name
+                ));
+            }
+        };
+        // Wider than the host's limit (buffer textures a million texels
+        // long): out of specification, but the driver here samples them;
+        // noted.
+        let limit = self.gpu.as_ref().unwrap().max_extent;
+        let beyond_limit = width > limit || height > limit;
+        // The combined NVN encodings are packed. Vulkan transfers the
+        // depth and stencil planes individually.
+        let combined_depth_stencil = echora_gpu::renderer::has_stencil(vk_format);
+        // Vulkan buffer offsets for a depth copy are four-byte aligned.
+        let upload_alignment = if echora_gpu::renderer::is_depth(vk_format) {
+            4
+        } else {
+            1
+        };
         // Every mip level the texture has (linear textures have one), each
         // untiled to packed rows of blocks and, for ASTC, decoded to RGBA.
         let level_count = if stride != 0 {
@@ -16750,6 +16750,41 @@ mod target_tests {
             panic!("expected the updated upload");
         };
         assert_eq!(texels[..4], [11, 13, 17, 255]);
+    }
+
+    #[test]
+    fn sampled_storage_is_rechecked_on_each_present() {
+        let Some((mut nvn, mut memory, base, texture)) =
+            texture_cache_fixture_of_size(0x24, 64, 64)
+        else {
+            return;
+        };
+        let mut cpu = Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut generations = Vec::new();
+        for red in [20, 20, 40] {
+            nvn.presented_frames += 1;
+            guest.memory.write(base, &[red, 0, 0, 255]).unwrap();
+            let (source, backing) = nvn.resolve_sampled_texture(&mut guest, texture).unwrap();
+            assert_eq!(
+                backing,
+                Some(super::TextureBacking::linear(base, 64 * 64 * 4))
+            );
+            let super::TextureSource::Upload {
+                generation, texels, ..
+            } = source
+            else {
+                panic!("expected guest texels");
+            };
+            generations.push(generation);
+            assert_eq!(texels[..4], [red, 0, 0, 255]);
+        }
+        assert_eq!(generations[0], generations[1]);
+        assert_ne!(generations[1], generations[2]);
     }
 
     #[test]

@@ -176,6 +176,12 @@ if submissions:
 slot_ns = notes.get("stat: flush ns waiting for the other slot")
 if slot_ns is not None:
     print(f"Submission slot reuse {slot_ns / 1e9:.3f} s over the measured window")
+    handoff = notes.get("stat: slot reuse ns submitter")
+    fence = notes.get("stat: slot reuse ns fence")
+    if handoff is not None and fence is not None:
+        other = slot_ns - handoff - fence
+        print(f"Slot reuse breakdown {handoff / 1e9:.3f} s submitter, "
+              f"{fence / 1e9:.3f} s fence, {other / 1e9:.3f} s other")
 if "stat: texture pool rewrite wait ns" in notes or "stat: texture pool rotations" in notes:
     rewrite_ns = notes.get("stat: texture pool rewrite wait ns", 0)
     active = notes.get("stat: texture pool flushes for rewritten entries", 0)

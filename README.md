@@ -82,6 +82,12 @@ The busiest guest thread also ran fewer instructions. Replay still took
 27.96–28.42 ms per forest frame and 19.09–19.52 ms per room frame.
 The 60 FPS budget is 16.67 ms.
 
+[Deferring texture upload setup](docs/research.md#draw-setup-and-submission-slot-waits)
+keeps Vulkan format and transfer work off the cache hit path. The latest
+runs measured **22.72 FPS in the forest** and **24.20 FPS in the room**,
+within the earlier range. The benchmark now separates submission thread
+and fence waits from the rest of slot reuse.
+
 A [GPU address cache experiment](docs/research.md#caching-gpu-address-translations)
 nearly halved isolated lookup time, but the forest fell to 22.51 and
 22.07 FPS. We kept the original search, which reached 22.93 FPS on

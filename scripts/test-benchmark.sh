@@ -79,6 +79,8 @@ with open("synthetic report.json", "w") as f:
             "stat: shared spans held at submissions": 195_600,
             "stat: replay thread us waiting for the lock": 911_000,
             "stat: flush ns waiting for the other slot": 1_803_452_056,
+            "stat: slot reuse ns submitter": 0,
+            "stat: slot reuse ns fence": 1_690_000_000,
             "stat: replay finished us for nvnMemoryPoolFinalize": 0,
             "stat: texture pool rewrite wait ns": 236_750_000,
             "stat: texture pool waits for older spare": 123,
@@ -142,6 +144,7 @@ grep -Fxq 'GPU replay 21.562 ms/frame (60 Hz budget 16.667 ms)' output
 grep -Fxq 'Draw phase binding textures 1.000 ms/frame' output
 grep -Fxq 'Renderer phase commands 0.500 ms/frame' output
 grep -Fxq 'Submission slot reuse 1.803 s over the measured window' output
+grep -Fxq 'Slot reuse breakdown 0.000 s submitter, 1.690 s fence, 0.113 s other' output
 grep -Fxq 'Memory pool wait 0.000 s over the measured window' output
 grep -Fxq 'Texture addresses resolved 1,024, repeat resolutions avoided 3,072' output
 grep -Fxq 'Texture pool rewrite waits 0.237 s (7 active, 123 older spare)' output

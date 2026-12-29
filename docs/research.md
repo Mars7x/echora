@@ -2814,6 +2814,63 @@ All five runs completed without device loss, skipped GPU operations,
 stale submissions or sync timeouts. Every interval missed 16.67 ms.
 The earlier Radeon faults remain unexplained.
 
+### Draw setup and submission slot waits
+
+A forest control recorded 1,101,752 draws, including 652,131 that
+reused a graphics descriptor set. We tried building a Vulkan descriptor
+update template per program for the other draws. On Radeon, the uniform
+color readback passed with all four combinations of templates and
+dynamic offsets. In the same release binary, enabling templates gave
+20.810 versus 22.482 FPS in the forest and 22.892 versus 23.508 in the
+room. In separate forest runs with `ECHORA_GPU_TIME=1`, the descriptor
+phase fell from 0.566 to 0.495 ms/frame. We dropped the experiment.
+
+Binding textures took 4.192–4.249 ms/frame in those instrumented runs.
+The ordinary descriptor path checked 454,212 textures and uploaded 259.
+We tried reusing each sampled texture's backing from its GPU write check
+and deferring Vulkan format and transfer setup until an upload was needed.
+The forest reached 22.480 and 22.733 FPS. Room performance varied with
+the time spent waiting to reuse submission slots.
+
+| Room build | FPS | Guest thread 85, billion instructions | Slot reuse s | Deferred uniform reads |
+| --- | ---: | ---: | ---: | ---: |
+| Both changes | 20.971 | 83.61 | 3.551 | 5,010 |
+| Both changes, repeat | 22.216 | 70.75 | 1.226 | 3,956 |
+| Original restored | 23.877 | 59.28 | 0.132 | 1,888 |
+| Deferred upload setup only | 24.202 | 58.81 | 0.139 | 1,723 |
+
+We removed the mapping reuse experiment. The renderer now determines
+the Vulkan format, image limit, stencil handling and copy alignment only
+after the cached upload fails validation. It still resolves the live
+mapping and checks the same guest bytes. A test writes the same pixel
+twice across presents and then changes it. Only the change produces a
+new upload generation.
+
+We also split asynchronous slot reuse into time waiting for the
+submission thread, time in the fence wait, and everything else including
+rotation, pool resets and resource cleanup. Polls and explicit flushes
+outside the rotation are excluded. The figures below cover each whole
+measurement window. The submitter column rounds to the nearest ms.
+
+| Route | FPS | p95 ms | Replay ms/frame | Submitter ms | Fence ms | Other ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 22.721 | 65.467 | 28.795 | 0 | 22 | 240 |
+| Room | 24.202 | 45.185 | 19.624 | 0 | 8 | 131 |
+
+These two runs did not reproduce the long waits. We cannot assign the
+earlier slowdown to a specific phase. Neither route shows a consistent
+FPS improvement over the previous build. The forest averaged 15.765 FPS
+over the first 100 intervals and 24.249 over the next 700. Every measured
+interval on both routes exceeded 16.67 ms. Neither route reported device
+loss, skipped GPU operations, stale submissions or sync timeouts.
+
+In a separate forest run, all 960 GPU page tables passed validation.
+We captured all 800 consecutive presents from 3,800 through 4,599 at
+160 × 90. Mean frame luma reached a minimum of 31.63 on a 0–255 scale.
+No frame fell below the near-black threshold of 5. This check cannot
+exclude localized flicker or an intermittent Radeon fault. Both original
+save checksums matched after testing.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
