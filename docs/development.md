@@ -127,6 +127,22 @@ The three rows give median nanoseconds per list with unchanged bindings,
 an unrelated pending write and a changing ninth handle. The regression
 test also checks missing handles, duplicates and overlapping writes.
 
+### Timing submission flushes
+
+Run on the same driver with validation disabled for timing.
+
+```sh
+ECHORA_GPU=1 cargo test --offline --locked --config 'profile.test.package.echora-gpu.opt-level=3' -p echora-gpu --lib submission_flush_cost -- --ignored --nocapture
+```
+
+Each row gives the number of submissions and mean nanoseconds per
+group. Each submission fills four bytes and schedules a read. The
+last one flushes the group. The test checks every value outside the
+timer. After one warm-up batch it prints eight batches of 64 groups
+per size. Compare the medians with the submit thread enabled and
+again with `ECHORA_SUBMIT_THREAD=0`. Run the `partial_flush` tests
+under synchronization validation to check read ordering separately.
+
 ### Timing indexed draws
 
 Use the same Vulkan driver for both builds. Run without validation

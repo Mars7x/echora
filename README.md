@@ -268,6 +268,10 @@ restores the current binding. A single change among 1,024 slots took
 took 14–35% less CPU time on software Vulkan after removing two sorts.
 The effect on gameplay FPS remains unmeasured.
 
+[GPU submission tests](docs/research.md#waiting-for-gpu-submissions)
+took 1–2% less time on software Vulkan after skipping unused descriptor
+pool resets and disabled logging checks. Gameplay impact is unmeasured.
+
 [Restoring archived images](docs/research.md#decoding-archives-into-the-upload-ring)
 now avoids a full image copy on CPU-cached upload buffers. Three image
 sizes took 9–12% less CPU time to restore on software Vulkan.

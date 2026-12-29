@@ -4927,6 +4927,30 @@ drawing and the wait for the reports. A separate experiment removing
 duplicate condition checks gave mixed timings and was dropped. Gameplay
 FPS and Radeon stability remain unverified for this change.
 
+### Waiting for GPU submissions
+
+In a [transfer test](development.md#timing-submission-flushes) on
+Lavapipe, waiting for all fences together made groups of three and
+six submissions 5% and 8% slower with the submit thread enabled.
+Echora retains individual waits so it can retire earlier work while
+later submissions finish.
+
+Skipping descriptor pool resets for slots that allocated no sets and
+avoiding environment lookups when submission logging is disabled gave
+these median elapsed times across 20 alternating pairs on CPUs 4–7.
+
+| Submissions per flush | Before | After | Faster pairs |
+| --- | ---: | ---: | ---: |
+| 1 | 18.38 µs | 17.99 µs | 20/20 |
+| 3 | 31.38 µs | 30.73 µs | 20/20 |
+| 6 | 50.56 µs | 49.92 µs | 17/20 |
+
+With the submit thread disabled, the median paired reduction was
+2.0–2.4%. These tiny transfers measure submission overhead only.
+Partial waits also check the requested serial before retiring the
+current slot. Tests cover both a newly submitted slot and the oldest
+slot after rotation. Neither saved route has a new Radeon result.
+
 ### Copying completed reports back
 
 A saved room profile recorded 989,753 resident ranges copied from

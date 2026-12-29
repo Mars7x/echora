@@ -4490,9 +4490,9 @@ impl Renderer {
         if serial > self.flushes {
             return self.flush();
         }
-        // Submitted: spare slots up to it can still be running (the
-        // recorded one was waited for before it became current again).
-        if self.slot.in_flight {
+        // After rotation the current slot is the oldest if its reuse
+        // wait failed. Before rotation it holds the newest submission.
+        if self.slot.in_flight && self.slot.serial < self.flushes && self.slot.serial <= serial {
             self.finish_current(false)?;
         }
         for index in 0..self.spares.len() {
@@ -4502,6 +4502,9 @@ impl Renderer {
                 self.swap_with(index);
                 finished?;
             }
+        }
+        if self.slot.in_flight && self.slot.serial <= serial {
+            self.finish_current(false)?;
         }
         Ok(())
     }
@@ -4814,7 +4817,9 @@ impl Renderer {
         let labels = std::mem::take(&mut self.labels);
         // The one before stays beside it (`.prev`): with two submissions in
         // flight, a hang can be in either.
-        if let Some(path) = std::env::var_os("ECHORA_LAST_SUBMIT") {
+        if Self::labelling()
+            && let Some(path) = std::env::var_os("ECHORA_LAST_SUBMIT")
+        {
             let mut previous = path.clone();
             previous.push(".prev");
             let _ = std::fs::rename(&path, previous);
@@ -4822,7 +4827,9 @@ impl Renderer {
         }
         // ECHORA_SUBMIT_LOG=<file> (debugging): every submission's labels
         // from present ECHORA_SUBMIT_LOG_FROM on, appended.
-        if let Some(path) = std::env::var_os("ECHORA_SUBMIT_LOG") {
+        if Self::labelling()
+            && let Some(path) = std::env::var_os("ECHORA_SUBMIT_LOG")
+        {
             let from = std::env::var("ECHORA_SUBMIT_LOG_FROM")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
@@ -5046,12 +5053,14 @@ impl Renderer {
             device
                 .reset_command_pool(self.slot.command_pool, vk::CommandPoolResetFlags::empty())
                 .map_err(vk_error("vkResetCommandPool"))?;
-            device
-                .reset_descriptor_pool(
-                    self.slot.descriptor_pool,
-                    vk::DescriptorPoolResetFlags::empty(),
-                )
-                .map_err(vk_error("vkResetDescriptorPool"))?;
+            if self.slot.sets_used != 0 {
+                device
+                    .reset_descriptor_pool(
+                        self.slot.descriptor_pool,
+                        vk::DescriptorPoolResetFlags::empty(),
+                    )
+                    .map_err(vk_error("vkResetDescriptorPool"))?;
+            }
             if let Some(pool) = self.slot.retired_descriptor_pool.take() {
                 device.destroy_descriptor_pool(pool, None);
             }
@@ -5086,13 +5095,15 @@ impl Renderer {
                 self.flush_wait_microseconds,
             );
         }
-        // ECHORA_SLOW_SUBMITS_MS: the wait that counts as slow (1000).
-        let slow = std::env::var("ECHORA_SLOW_SUBMITS_MS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(1000);
-        if wait_start.elapsed() > std::time::Duration::from_millis(slow) {
-            if let Some(path) = std::env::var_os("ECHORA_SLOW_SUBMITS") {
+        if Self::labelling()
+            && let Some(path) = std::env::var_os("ECHORA_SLOW_SUBMITS")
+        {
+            // ECHORA_SLOW_SUBMITS_MS: the wait that counts as slow (1000).
+            let slow = std::env::var("ECHORA_SLOW_SUBMITS_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(1000);
+            if wait_start.elapsed() > std::time::Duration::from_millis(slow) {
                 use std::io::Write;
                 if let Ok(mut file) = std::fs::OpenOptions::new()
                     .create(true)
@@ -11268,6 +11279,86 @@ mod tests {
                 .unwrap();
             assert_eq!(renderer.read_upload_level(1, 0).unwrap(), [rgba]);
         }
+    }
+
+    #[test]
+    #[ignore = "manual full flush benchmark"]
+    fn submission_flush_cost() {
+        let mut renderer = renderer().expect("benchmark needs Vulkan");
+        renderer.resident_buffer(1, 4).unwrap();
+        for count in [1, 3, SLOTS] {
+            for pass in 0..9 {
+                let mut elapsed = std::time::Duration::ZERO;
+                for round in 0..64 {
+                    let mut tokens = Vec::with_capacity(count);
+                    let start = std::time::Instant::now();
+                    for i in 0..count {
+                        renderer
+                            .fill_resident(1, 0, 4, (round * count + i) as u32)
+                            .unwrap();
+                        tokens.push(renderer.read_resident(1, 0, 4).unwrap());
+                        if i + 1 < count {
+                            renderer.submit_frame().unwrap();
+                        }
+                    }
+                    renderer.flush().unwrap();
+                    elapsed += start.elapsed();
+                    let reads = renderer.take_reads(&tokens);
+                    for (i, token) in tokens.iter().enumerate() {
+                        assert_eq!(reads[token], ((round * count + i) as u32).to_le_bytes());
+                    }
+                }
+                if pass != 0 {
+                    eprintln!("flush {count} {}", elapsed.as_nanos() / 64);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_flush_leaves_a_later_submitted_read_pending() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        renderer.resident_buffer(1, 4).unwrap();
+        renderer.fill_resident(1, 0, 4, 0x1111_1111).unwrap();
+        let first = renderer.read_resident(1, 0, 4).unwrap();
+        renderer.submit_frame().unwrap();
+        let earlier = renderer.recorded_serial();
+        renderer.fill_resident(1, 0, 4, 0x2222_2222).unwrap();
+        let second = renderer.read_resident(1, 0, 4).unwrap();
+        renderer.submit_current(None).unwrap();
+        let later = renderer.recorded_serial();
+
+        renderer.wait_for(earlier).unwrap();
+        assert_eq!(renderer.completed_serial(), earlier);
+        assert!(renderer.slot.in_flight);
+        assert!(renderer.reads_pending());
+        assert_eq!(renderer.take_reads(&[first])[&first], [0x11; 4]);
+        renderer.wait_for(later).unwrap();
+        assert_eq!(renderer.completed_serial(), later);
+        assert_eq!(renderer.take_reads(&[second])[&second], [0x22; 4]);
+    }
+
+    #[test]
+    fn partial_flush_retries_the_oldest_slot_after_rotation() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        renderer.resident_buffer(1, 4).unwrap();
+        for i in 0..SLOTS {
+            renderer.fill_resident(1, 0, 4, i as u32).unwrap();
+            renderer.read_resident(1, 0, 4).unwrap();
+            renderer.submit_current(None).unwrap();
+            renderer.swap_slot();
+        }
+        let oldest = renderer.slot.serial;
+        renderer.wait_for(oldest + 1).unwrap();
+        assert_eq!(renderer.completed_serial(), oldest + 1);
+        assert!(!renderer.slot.in_flight);
+        assert!(renderer.reads_pending());
+        renderer.flush().unwrap();
+        assert!(!renderer.reads_pending());
     }
 
     #[test]
