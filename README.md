@@ -80,6 +80,11 @@ lost the device during loading. A [texture lifetime fix](docs/research.md#images
 keeps views alive for later users of the same descriptor set. The
 second crash occurred with this fix in place. The cause remains open.
 
+A [second texture fix](docs/research.md#first-writes-to-bindless-texture-slots)
+keeps an earlier shader from seeing a texture bound by a later command.
+Software Vulkan reproduced the wrong result before the fix. Radeon
+stability and gameplay speed with this change remain unverified.
+
 [Diagnostic runs](docs/development.md#checking-gpu-page-mappings) now
 compare Radeon fault addresses with live and recently retired buffer
 ranges when the renderer can save a failure report.

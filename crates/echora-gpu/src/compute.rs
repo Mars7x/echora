@@ -1898,13 +1898,19 @@ mod tests {
 
     #[test]
     fn texture_pool_rewrite_preserves_bindings_for_pending_work() {
-        check_texture_pool_rewrite(0, true);
-        check_texture_pool_rewrite(1, false);
-        check_texture_pool_rewrite(1, true);
-        check_texture_pool_rewrite(2, false);
+        check_texture_pool_rewrite(0, true, false);
+        check_texture_pool_rewrite(1, false, false);
+        check_texture_pool_rewrite(1, true, false);
+        check_texture_pool_rewrite(2, false, false);
     }
 
-    fn check_texture_pool_rewrite(spares: usize, submit_first: bool) {
+    #[test]
+    fn texture_pool_first_write_preserves_pending_null_reads() {
+        check_texture_pool_rewrite(1, false, true);
+        check_texture_pool_rewrite(0, true, true);
+    }
+
+    fn check_texture_pool_rewrite(spares: usize, submit_first: bool, first_null: bool) {
         let Ok(gpu) = Gpu::new() else {
             return;
         };
@@ -1975,7 +1981,13 @@ mod tests {
             }]
             .into(),
         };
-        let first = renderer.dispatch_deferred(&dispatch(1)).unwrap()[0].1;
+        // The shader always reads slot 1. Supplying only slot 2 leaves
+        // slot 1 null until the second dispatch populates it.
+        let mut initial = dispatch(1);
+        if first_null {
+            std::sync::Arc::get_mut(&mut initial.pool).unwrap()[0].texture = 2;
+        }
+        let first = renderer.dispatch_deferred(&initial).unwrap()[0].1;
         if submit_first {
             // The first descriptor set belongs to a submitted batch while
             // subsequent work is still being recorded.
@@ -1993,7 +2005,7 @@ mod tests {
         );
         let older_spare = spares == 1 && submit_first;
         let rotate_again = older_spare || spares == 2;
-        let third = if use_spare {
+        let third = if use_spare && !first_null {
             // The original set becomes the spare after the second dispatch.
             let before = renderer.flushes;
             let token = renderer.dispatch_deferred(&dispatch(1)).unwrap()[0].1;
@@ -2011,6 +2023,10 @@ mod tests {
             None
         };
         let stats = renderer.take_stats();
+        renderer.flush().unwrap();
+        let reads = renderer.take_reads(&[first, second]);
+        assert_eq!(reads[&first][..4], 0u32.to_le_bytes());
+        assert_eq!(reads[&second][..4], 1u32.to_le_bytes());
         let count = |name| stats.get(name).copied().unwrap_or(0);
         assert_eq!(
             count("stat: texture pool rotations"),
@@ -2022,12 +2038,8 @@ mod tests {
         );
         assert_eq!(
             count("stat: texture pool flushes for rewritten entries"),
-            u64::from(!rotate_again)
+            u64::from(!use_spare || (!first_null && !rotate_again))
         );
-        renderer.flush().unwrap();
-        let reads = renderer.take_reads(&[first, second]);
-        assert_eq!(reads[&first][..4], 0u32.to_le_bytes());
-        assert_eq!(reads[&second][..4], 1u32.to_le_bytes());
         if let Some(token) = third {
             assert_eq!(
                 renderer.take_reads(&[token])[&token][..4],

@@ -3391,6 +3391,29 @@ overlapping live and retired ranges, exclusive end addresses, malformed
 rows and preservation of the runner exit code. These checks did not
 reproduce the hardware fault.
 
+### First writes to bindless texture slots
+
+A shader can use a computed handle to read a slot the current list
+omits. The original rotation check protected populated slots and
+numeric flag changes. It allowed a later command to fill a null slot
+in the same descriptor set while an earlier command still referenced it.
+
+On Lavapipe, two compute dispatches both fetched the red channel of
+slot 1. The first supplied only slot 2. The second assigned a red
+texture to slot 1. Before the fix, the first dispatch returned 1
+instead of 0. Afterward, the two results were 0 and 1, both when
+recording with a spare set and when submitting the first dispatch
+without a spare.
+
+Any changed descriptor now requires an idle set. To avoid needless
+rotations, the renderer tracks only differences from each slot's
+initial value. A test names another default sampler without changing
+sets or submitting the batch, switches it to nearest filtering, then
+restores the default. This also reduces the entries copied to spares.
+The cost of additional rotations and waits on the two saved routes
+remains unmeasured. The shader test reproduces a rendering error and
+does not establish the cause of the Radeon device loss.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

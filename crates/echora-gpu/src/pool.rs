@@ -77,8 +77,7 @@ pub(crate) struct TexturePool {
     flags: HostBuffer,
     numeric: FastMap<u32, u32>,
     default_samplers: [vk::Sampler; 2],
-    /// What each written (binding, index) holds: a view's or sampler's
-    /// raw handle.
+    /// Only deviations from the initial null views and default samplers.
     written: FastMap<(u32, u32), u64>,
     /// Sampled-image bindings currently populated at each texture index.
     view_masks: FastMap<u32, u32>,
@@ -516,7 +515,26 @@ impl Renderer {
         }
         let changed: Vec<(u32, u32, u64)> = wanted
             .into_iter()
-            .filter(|(array, index, handle)| pool.written.get(&(*array, *index)) != Some(handle))
+            // Zero restores a slot's initial descriptor. Merely naming
+            // an existing default sampler must not rotate the entire set.
+            .filter_map(|(array, index, handle)| {
+                let handle = if array == binding::SAMPLERS
+                    && handle
+                        == pool.default_samplers[usize::from(index >= SAMPLER_POOL_CAPACITY)]
+                            .as_raw()
+                {
+                    0
+                } else {
+                    handle
+                };
+                (pool
+                    .written
+                    .get(&(array, index))
+                    .copied()
+                    .unwrap_or_default()
+                    != handle)
+                    .then_some((array, index, handle))
+            })
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
@@ -527,12 +545,11 @@ impl Renderer {
                 pool.numeric.get(index).copied().unwrap_or_default() != *numeric
             })
             .collect();
-        let rewrites = !flips.is_empty()
-            || changed
-                .iter()
-                .any(|(array, index, _)| pool.written.contains_key(&(*array, *index)));
+        // A computed handle can select a null image or default sampler
+        // that the earlier bind never explicitly named. Even a first
+        // write must preserve the set seen by recorded and submitted work.
         let last_use = pool.last_use;
-        if rewrites && last_use > self.completed_serial {
+        if (!flips.is_empty() || !changed.is_empty()) && last_use > self.completed_serial {
             // ECHORA_POOL_REWRITE_LOG (debugging): the first rewrites of
             // entries work in flight may read, with what each entry asks.
             if std::env::var_os("ECHORA_POOL_REWRITE_LOG").is_some()
@@ -1248,6 +1265,61 @@ mod tests {
     }
 
     #[test]
+    fn naming_an_existing_default_sampler_keeps_the_busy_set() {
+        let Ok(gpu) = crate::vulkan::Gpu::new() else {
+            return;
+        };
+        if gpu.texture_pool_layout.is_none() {
+            return;
+        }
+        let mut renderer = Renderer::new(gpu).unwrap();
+        renderer
+            .target(7, 4, 4, vk::Format::R8G8B8A8_UNORM)
+            .unwrap();
+        let entries = |sampler, min_filter| {
+            vec![PoolEntry {
+                texture: 1,
+                sampler,
+                source: TextureSource::Target(7),
+                sampler_state: Sampler {
+                    min_filter,
+                    ..Default::default()
+                },
+            }]
+            .into()
+        };
+        let original = renderer.bind_pool(&entries(1, vk::Filter::LINEAR)).unwrap();
+        renderer.commands().unwrap();
+        renderer.record_texture_pool_use();
+        let serial = renderer.recorded_serial();
+        let same = renderer.bind_pool(&entries(2, vk::Filter::LINEAR)).unwrap();
+        assert_eq!(original, same);
+        assert_eq!(renderer.recorded_serial(), serial);
+        let changed = renderer
+            .bind_pool(&entries(2, vk::Filter::NEAREST))
+            .unwrap();
+        assert!(changed != original || renderer.completed_serial() >= serial);
+        let slot = (binding::SAMPLERS, 2);
+        assert!(
+            renderer
+                .texture_pool
+                .as_ref()
+                .unwrap()
+                .written
+                .contains_key(&slot)
+        );
+        renderer.bind_pool(&entries(2, vk::Filter::LINEAR)).unwrap();
+        assert!(
+            !renderer
+                .texture_pool
+                .as_ref()
+                .unwrap()
+                .written
+                .contains_key(&slot)
+        );
+    }
+
+    #[test]
     fn retiring_a_view_clears_its_aliases_after_descriptor_rewrites() {
         let Ok(gpu) = crate::vulkan::Gpu::new() else {
             return;
@@ -1265,7 +1337,10 @@ mod tests {
             texture,
             sampler: 1,
             source: TextureSource::Target(key),
-            sampler_state: Sampler::default(),
+            sampler_state: Sampler {
+                min_filter: vk::Filter::NEAREST,
+                ..Default::default()
+            },
         };
         renderer
             .bind_pool(&vec![entry(1, 7), entry(2, 7), entry(3, 7)].into())

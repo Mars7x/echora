@@ -474,6 +474,14 @@ newer work running. Both counts exclude rotations to an idle set. The
 timer excludes descriptor synchronization after a wait. See the
 [texture pool comparison](research.md#rotating-three-texture-pool-sets).
 
+First writes to null images and default samplers also count as
+replacements when a pending shader can see those entries. Requesting
+the current default leaves the set untouched. Run
+`cargo test -p echora-gpu --lib texture_pool_` and
+`cargo test -p echora-gpu --lib pool::tests` on a Vulkan device with
+texture pool support to check the shader results and set reuse.
+The GPU tests can skip devices that lack the required features.
+
 The program creation lines report successful Vulkan program creations
 and elapsed seconds by source. Each linked group counts once. A binary
 hit requires the driver to accept the cached binaries. The SPIR-V line
