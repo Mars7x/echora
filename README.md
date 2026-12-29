@@ -49,6 +49,10 @@ took 49 ns, down from 150 ns.
 took 13–19% less CPU time on software Vulkan. The gameplay figures
 above predate these CPU tests.
 
+[Combining adjacent texture reads](docs/research.md#combining-adjacent-texture-reads)
+reduced the number of gather instructions in 28 captured shaders from
+832 to 547. The effect on gameplay FPS is still unknown.
+
 <details>
 <summary>Earlier benchmarks, rendering fixes and Radeon diagnostics</summary>
 

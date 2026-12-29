@@ -2128,6 +2128,28 @@ Both full and packed half-precision Vulkan readbacks passed.
 
 These tests do not explain the forest lighting difference or device loss.
 
+### Combining adjacent texture reads
+
+The four offsets in a per-tap gather sometimes describe a 2×2 square
+in row order. When the translator can prove both packed words are
+exactly those constants, it emits one ordinary gather and reads lanes
+3, 2, 0 and 1. For other offsets it keeps the four separate gathers.
+An integer multiply-add with both factors zero now preserves the
+addend's value directly, so an immediate loaded this way can also
+establish the pattern. Any carry is still added afterward.
+
+We translated the same 28 saved windows before and after the change.
+Of 208 per-tap gathers, 95 used the square pattern and 113 retained
+separate reads. The generated modules contained 547 `OpImageGather`
+instructions in total, down from 832. All 28 modules passed
+`spirv-val --target-env vulkan1.3` in both builds. The
+[readback tests](development.md#testing-texture-gathers) check the
+order of all four texels on Lavapipe.
+
+The counts describe the emitted shaders. They do not account for how
+often the game runs each instruction or what the driver optimizes.
+We have no gameplay timing for this change.
+
 ### Packing texture scaling flags directly
 
 Graphics and compute shaders read up to 128 texture scaling flags

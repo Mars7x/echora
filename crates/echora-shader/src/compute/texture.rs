@@ -25,6 +25,12 @@ const OPERAND_GRAD: u32 = 0x4;
 const OPERAND_OFFSET: u32 = 0x10;
 const OPERAND_MIN_LOD: u32 = 0x80;
 
+#[derive(Clone, Copy)]
+enum GatherTaps {
+    RowMajor,
+    Separate([u32; 4]),
+}
+
 /// A view type: SPIR-V's dimension and arrayed flag, the runtime's
 /// texture type, and how many coordinates (array index included) it takes.
 struct View {
@@ -770,9 +776,14 @@ impl Emitter {
         // Decode the signed six-bit displacements once, before choosing
         // the float, unsigned or signed view of a bindless texture.
         let tap_offsets = per_tap.map(|packed| {
+            // Compare SPIR-V IDs, so only proven constant displacements
+            // (0,0), (1,0), (0,1), (1,1) take the single-gather path.
+            if packed == [self.constant(0x0001_0000), self.constant(0x0101_0100)] {
+                return GatherTaps::RowMajor;
+            }
             self.module.capability(capability::IMAGE_GATHER_EXTENDED);
             let six = self.constant(6);
-            std::array::from_fn(|tap| {
+            GatherTaps::Separate(std::array::from_fn(|tap| {
                 let word = packed[tap / 2];
                 let mut field = |byte| {
                     let shift = self.constant(byte * 8);
@@ -781,7 +792,7 @@ impl Emitter {
                 let byte = tap as u32 % 2 * 2;
                 let offsets = [field(byte), field(byte + 1)];
                 self.vector(self.u32, &offsets)
-            })
+            }))
         });
         // Match a bindless sample to its bound format and border color.
         let integer = self.pool_integer.take().filter(|_| reference.is_none());
@@ -927,7 +938,7 @@ impl Emitter {
         coordinate: u32,
         operand: u32,
         depth: bool,
-        offsets: [u32; 4],
+        taps: GatherTaps,
     ) -> [u32; 4] {
         let ty = self.module.ty(Type::Vector {
             component: types.component,
@@ -937,6 +948,11 @@ impl Emitter {
             op::IMAGE_DREF_GATHER
         } else {
             op::IMAGE_GATHER
+        };
+        let GatherTaps::Separate(offsets) = taps else {
+            // Vulkan returns (0,1), (1,1), (1,0), (0,0).
+            let gathered = self.value(opcode, ty, &[sampled, coordinate, operand]);
+            return [3, 2, 0, 1].map(|lane| self.texel_bits(types, gathered, lane));
         };
         std::array::from_fn(|tap| {
             let gathered = self.value(

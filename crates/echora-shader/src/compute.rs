@@ -1907,8 +1907,14 @@ impl Emitter {
                 } else {
                     self.signed_integer(index, c)?
                 };
-                let product = self.value(op::I_MUL, self.u32, &[a, b]);
-                let mut sum = self.value(op::I_ADD, self.u32, &[product, c]);
+                // IMAD with two zero registers is also used to load
+                // immediates. Preserve the addend's ID for later users.
+                let mut sum = if a == b && a == self.constant(0) {
+                    c
+                } else {
+                    let product = self.value(op::I_MUL, self.u32, &[a, b]);
+                    self.value(op::I_ADD, self.u32, &[product, c])
+                };
                 if let Some(carry_in) = carry_in {
                     let condition = self.read_predicate(carry_in);
                     let (one, zero) = (self.constant(1), self.constant(0));

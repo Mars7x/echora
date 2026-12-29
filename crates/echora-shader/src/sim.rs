@@ -11072,8 +11072,15 @@ mod tests {
             mov(1, 0),
             mov(2, 0.5f32.to_bits()),
             mov(3, 0.5f32.to_bits()),
-            mov(4, 0),
-            mov(5, 0),
+            // The same row-major offsets loaded by MOV and IMAD R5, RZ, RZ, imm.
+            mov(4, 0x0001_0000),
+            word(&[
+                (0, 12, 0x424),
+                (16, 8, 5),
+                (24, 8, 255),
+                (32, 32, 0x0101_0100),
+                (64, 8, 255),
+            ]),
             fetch,
             gather,
             EXIT,
@@ -11099,12 +11106,20 @@ mod tests {
                 panic!("one resource must supply both instructions");
             };
             let machine = Machine::new(&program.spirv);
+            assert_eq!(
+                machine
+                    .body
+                    .iter()
+                    .filter(|i| i.opcode == op::IMAGE_GATHER)
+                    .count(),
+                1
+            );
             let image = Image {
                 width: 2,
                 height: 2,
                 depth: 1,
                 layers: 1,
-                texels: vec![[value, 0, 0, 0]; 4].into(),
+                texels: (0..4).map(|i| [value + i, 0, 0, 0]).collect(),
             };
             let report = machine.simulate(&Inputs {
                 workgroup_count: [1, 1, 1],
@@ -11112,10 +11127,10 @@ mod tests {
                 ..Inputs::default()
             });
             assert!(report.problems.is_empty(), "{:?}", report.problems);
-            for register in [10, 12, 13, 14, 15] {
+            for (register, offset) in [(10, 0), (12, 0), (13, 1), (14, 2), (15, 3)] {
                 assert_eq!(
                     report.invocations[0][&registers[&register]][0],
-                    u64::from(value)
+                    u64::from(value + offset)
                 );
             }
         }

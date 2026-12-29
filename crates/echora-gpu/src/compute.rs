@@ -813,15 +813,17 @@ mod tests {
                 .instance
                 .get_physical_device_features(renderer.gpu.physical)
         };
-        // TLD4.PTP around (1, 1), displaced left, right, up and down.
-        let gather_code = |bindless: bool, half: bool| {
+        // TLD4.PTP around (1, 1), either a cross or a row-major square.
+        let cross = [0x0001_003f, 0x0100_3f00];
+        let square = [0x0001_0000, 0x0101_0100];
+        let gather_code = |bindless: bool, half: bool, offsets: [u128; 2]| {
             let mut code = vec![
                 mov(4, u128::from(guest_address)),
                 mov(5, 0),
                 mov(0, u128::from(0.5f32.to_bits())),
                 mov(1, u128::from(0.5f32.to_bits())),
-                mov(2, 0x0001_003f),
-                mov(3, 0x0100_3f00),
+                mov(2, offsets[0]),
+                mov(3, offsets[1]),
                 word(&[(0, 0x882), (16, 4), (32, 1)]),
                 word(&[
                     (0, if bindless { 0xf63 } else { 0xb63 }),
@@ -852,9 +854,12 @@ mod tests {
             code.push(exit);
             code
         };
-        let direct = gather_code(false, false);
-        let packed = gather_code(false, true);
-        let pooled = gather_code(true, false);
+        let direct = gather_code(false, false, cross);
+        let adjacent = gather_code(false, false, square);
+        let packed = gather_code(false, true, cross);
+        let packed_square = gather_code(false, true, square);
+        let pooled_square = gather_code(true, false, square);
+        let pooled = gather_code(true, false, cross);
         let output = 1;
         let (buffer, _) = renderer.resident_buffer(output, PAGE_SIZE).unwrap();
         let address = renderer.buffer_address(buffer).unwrap();
@@ -887,7 +892,7 @@ mod tests {
                         .flat_map(|i| {
                             let red = if i == 0 {
                                 texel
-                            } else if [4, 6, 1, 9].contains(&i) {
+                            } else if [4, 6, 1, 9, 5, 10].contains(&i) {
                                 if crate::renderer::integer_format(view) {
                                     texel - i
                                 } else {
@@ -926,16 +931,33 @@ mod tests {
                 border: [expected_border; 4],
                 ..sampler
             };
-            for (code, sampler, expected, bindless, words) in [
-                (fetch_code.as_slice(), sampler, expected, false, 1),
-                (border_code.as_slice(), border, expected_border, false, 1),
-                (packed.as_slice(), sampler, 0x3c00_3c00, false, 2),
-                (direct.as_slice(), sampler, expected, false, 4),
-                (pooled.as_slice(), sampler, expected, true, 4),
+            for (code, sampler, expected, bindless, words, row_major) in [
+                (fetch_code.as_slice(), sampler, expected, false, 1, false),
+                (
+                    border_code.as_slice(),
+                    border,
+                    expected_border,
+                    false,
+                    1,
+                    false,
+                ),
+                (packed.as_slice(), sampler, 0x3c00_3c00, false, 2, false),
+                (
+                    packed_square.as_slice(),
+                    sampler,
+                    0x3c00_3c00,
+                    false,
+                    2,
+                    true,
+                ),
+                (direct.as_slice(), sampler, expected, false, 4, false),
+                (adjacent.as_slice(), sampler, expected, false, 4, true),
+                (pooled.as_slice(), sampler, expected, true, 4, false),
+                (pooled_square.as_slice(), sampler, expected, true, 4, true),
             ] {
                 if (bindless && renderer.gpu.texture_pool_layout.is_none())
                     || (words == 2 && view != vk::Format::R16G16_UNORM)
-                    || (words > 1 && features.shader_image_gather_extended == 0)
+                    || (words > 1 && !row_major && features.shader_image_gather_extended == 0)
                 {
                     continue;
                 }
@@ -987,7 +1009,12 @@ mod tests {
                 let actual = renderer.take_reads(&[token]).remove(&token).unwrap();
                 renderer.destroy_program(program).unwrap();
                 let expected = if words == 4 && crate::renderer::integer_format(view) {
-                    [4, 6, 1, 9]
+                    let indices = if row_major {
+                        [5, 6, 9, 10]
+                    } else {
+                        [4, 6, 1, 9]
+                    };
+                    indices
                         .map(|i| (expected - i).to_le_bytes())
                         .as_flattened()
                         .to_vec()
@@ -996,7 +1023,7 @@ mod tests {
                 };
                 assert_eq!(
                     actual, expected,
-                    "{view:?}, {:?}, bindless gather {bindless}",
+                    "{view:?}, {:?}, bindless {bindless}, row major {row_major}, words {words}",
                     sampler.address,
                 );
             }

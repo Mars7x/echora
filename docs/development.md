@@ -276,7 +276,24 @@ support and extended image gathers. The GPU test can skip unsupported
 cases. The 4×4 test image has a common base at (1, 1). Left, right,
 up and down must read indices 4, 6, 1 and 9 in order. Distinct signed
 and unsigned values catch swapped taps. The normalized case also
-checks two packed pairs of half-precision results.
+checks two packed pairs of half-precision results. For the
+[2×2 square](research.md#combining-adjacent-texture-reads), the expected
+indices are 5, 6, 9 and 10. Run
+`cargo test -p echora-shader --lib compute_fetch_and_per_tap` to verify
+that the simulator sees one gather and returns those four corners
+in row order on a 2×2 image.
+
+To inspect a local set of captured stages, supply its directory as
+`$stages` and an existing private output directory as `$out`.
+
+```sh
+SURVEY_KEYS='*' SURVEY_SPV_DIR="$out" cargo run -p echora-shader --example survey -- "$stages"
+for module in "$out"/*.spv; do
+  spirv-val --target-env vulkan1.3 "$module" || exit 1
+  spirv-dis "$module" | grep -c ' OpImageGather '
+done
+```
+
 See the [readback comparison](research.md#per-tap-gathers-from-the-texture-pool).
 
 ## Testing indirect counts
