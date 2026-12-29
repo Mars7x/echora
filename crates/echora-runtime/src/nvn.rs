@@ -898,7 +898,7 @@ pub struct Nvn {
     layout_memo: std::cell::RefCell<FastMap<u64, Option<gpu::StorageLayout>>>,
     /// Texture addresses also depend on the current memory pools and mappings.
     #[serde(skip)]
-    storage_memo: std::cell::RefCell<FastMap<u64, Option<u64>>>,
+    storage_memo: std::cell::RefCell<StorageMemo>,
     /// Each recording command buffer's recording (see `Recorder`).
     #[serde(skip)]
     recording: Recordings,
@@ -1163,6 +1163,50 @@ pub struct Command {
     /// taken at record time: the application may reuse that memory before
     /// the list executes. Shared: draws read them without copying.
     pub states: StateSnapshots,
+}
+
+/// Physical texture addresses depend only on their own pool and builder.
+/// Virtual addresses can resolve through any overlapping GPU range, so
+/// invalidate them (including failed resolutions) on every pool change.
+#[derive(Debug, Default)]
+struct StorageMemo {
+    direct: FastMap<u64, DirectStorage>,
+    by_pool: FastMap<u64, FastSet<u64>>,
+    indirect: FastMap<u64, Option<u64>>,
+    changes: u64,
+    resolutions: u64,
+    retained_hits: u64,
+}
+
+#[derive(Debug)]
+struct DirectStorage {
+    pool: u64,
+    address: u64,
+    last_change: u64,
+}
+
+impl StorageMemo {
+    fn pool_changed(&mut self, pool: u64) {
+        self.changes += 1;
+        self.indirect.clear();
+        if let Some(textures) = self.by_pool.remove(&pool) {
+            for texture in textures {
+                self.direct.remove(&texture);
+            }
+        }
+    }
+
+    fn forget_texture(&mut self, texture: u64) {
+        if let Some(entry) = self.direct.remove(&texture) {
+            let textures = self.by_pool.get_mut(&entry.pool).expect("indexed texture");
+            textures.remove(&texture);
+            if textures.is_empty() {
+                self.by_pool.remove(&entry.pool);
+            }
+        } else {
+            self.indirect.remove(&texture);
+        }
+    }
 }
 
 /// Recorded fixed-function state, shared by commands binding the same
@@ -3915,7 +3959,7 @@ impl Nvn {
                 self.invalidate_virtual_texture_uploads(this, &mappings);
                 self.pool_epoch += 1;
                 self.pool_ranges.get_mut().epoch = None;
-                self.storage_memo.get_mut().clear();
+                self.storage_memo.get_mut().pool_changed(this);
                 self.invalidate_target_pool(this);
                 let state = &mut self.objects.get_mut(&this).unwrap().state;
                 for [physical, physical_offset, offset, size] in mappings {
@@ -8714,12 +8758,12 @@ impl Nvn {
         match kind {
             "Program" => self.flush_epoch += 1,
             "MemoryPool" => {
-                self.storage_memo.get_mut().clear();
+                self.storage_memo.get_mut().pool_changed(address);
                 self.invalidate_target_pool(address);
             }
             "Texture" => {
                 self.target_shapes.1.remove(&address);
-                self.storage_memo.get_mut().remove(&address);
+                self.storage_memo.get_mut().forget_texture(address);
                 self.texture_properties.get_mut().remove(&address);
                 self.layout_memo.get_mut().remove(&address);
                 self.invalidate_target_texture(address);
@@ -8800,6 +8844,8 @@ impl Nvn {
             "replay_microseconds": self.replay_microseconds,
             "presented_frames": self.presented_frames,
             "texture_log": self.texture_log,
+            "texture_address_resolutions": self.storage_memo.borrow().resolutions,
+            "texture_address_retained_hits": self.storage_memo.borrow().retained_hits,
             "stale_command_submissions": self.stale_command_submissions,
             "capped_command_lists": lists.capped_command_lists,
             "archived_command_lists": lists.archived_lists.len(),
@@ -11547,6 +11593,51 @@ mod tests {
             RecordedCall::classify("nvnSyncWait"),
             Some(RecordedCall::SyncWait)
         ));
+    }
+
+    #[test]
+    fn direct_texture_addresses_follow_only_their_own_pool() {
+        let mut nvn = Nvn::default();
+        let storage = |base, offset| {
+            BTreeMap::from([(
+                "Storage".into(),
+                Args {
+                    x: [base, offset, 0, 0],
+                    ..Default::default()
+                },
+            )])
+        };
+        nvn.initialize(1, "MemoryPool", storage(0x20000, 4096))
+            .unwrap();
+        nvn.initialize(3, "Texture", storage(1, 64)).unwrap();
+        nvn.initialize(4, "Texture", storage(2, 16)).unwrap();
+        assert_eq!(nvn.texture_storage(3), Some(0x20040));
+        assert_eq!(nvn.texture_storage(4), None);
+        nvn.initialize(2, "MemoryPool", storage(0x20000, 4096))
+            .unwrap();
+        nvn.reset_gpu_stats();
+        for _ in 0..2 {
+            assert_eq!(nvn.texture_storage(3), Some(0x20040));
+            assert_eq!(nvn.texture_storage(4), Some(0x20010));
+        }
+        assert_eq!(nvn.storage_memo.borrow().retained_hits, 1);
+        assert_eq!(nvn.storage_memo.borrow().resolutions, 1);
+        nvn.forget_object(1);
+        nvn.object_changed(1, "MemoryPool");
+        assert_eq!(nvn.texture_storage(3), None);
+        nvn.initialize(1, "MemoryPool", storage(0x40000, 4096))
+            .unwrap();
+        assert_eq!(nvn.texture_storage(3), Some(0x40040));
+        // Reuse the handle for a texture belonging to the other pool.
+        nvn.forget_object(3);
+        nvn.initialize(3, "Texture", storage(2, 32)).unwrap();
+        assert_eq!(nvn.texture_storage(3), Some(0x20020));
+        assert!(!nvn.storage_memo.borrow().by_pool.contains_key(&1));
+        nvn.object_changed(1, "MemoryPool");
+        assert_eq!(nvn.texture_storage(3), Some(0x20020));
+        assert_eq!(nvn.texture_storage(4), Some(0x20010));
+        nvn.object_changed(2, "MemoryPool");
+        assert!(nvn.storage_memo.borrow().direct.is_empty());
     }
 
     #[test]

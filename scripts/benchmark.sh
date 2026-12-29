@@ -146,6 +146,10 @@ checks = notes.get("stat: texture checks")
 check_time = notes.get("stat: texture check microseconds")
 if checks and check_time is not None:
     print(f"Texture checks {checks:,} at {check_time / checks:.3f} µs/check")
+resolved = nvn.get("texture_address_resolutions")
+retained = nvn.get("texture_address_retained_hits")
+if resolved is not None and retained is not None:
+    print(f"Texture addresses resolved {resolved:,}, repeat resolutions avoided {retained:,}")
 pieces = notes.get("stat: replay thread pieces")
 if pieces is not None:
     print(f"Replay pieces {pieces:,}")

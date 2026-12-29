@@ -75,11 +75,15 @@ reduced time per submission by 12% in a forest comparison with matching
 memory range counts. The two forest runs with this placement averaged
 22.37 FPS. The room reached 23.59 FPS. Overall frame rates changed little.
 
-The latest Radeon runs measured **22.65 FPS in the forest** and
-**23.56 FPS in the post-cutscene room**. [Removing command list cache scans](docs/research.md#command-list-eviction-without-cache-scans)
+The latest Radeon runs measured **22.43 FPS in the forest** and
+**23.80 FPS in the post-cutscene room**. [Keeping texture addresses across unrelated pool changes](docs/research.md#keeping-texture-addresses-across-unrelated-pool-changes)
+avoided over 70% of address resolutions on both routes. Room replay
+fell to 19.90 ms per frame. Forest replay took 28.86 ms. Both exceed
+the 16.67 ms budget for 60 FPS.
+
+[Removing command list cache scans](docs/research.md#command-list-eviction-without-cache-scans)
 cut the time for 4.2 million isolated lookups by about a third.
-Gameplay stayed within the previous range. Forest replay still took
-28.76 ms per frame against a 16.67 ms budget.
+Gameplay stayed within the previous range.
 
 Earlier [counter report tests](docs/research.md#avoiding-redundant-work-on-counter-reports)
 measured **21.41 and 22.62 FPS in the forest** and **23.50 FPS in the room**.

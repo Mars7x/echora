@@ -60,6 +60,8 @@ if case in ("covered", "partial", "unchecked"):
 with open("synthetic report.json", "w") as f:
     data = {"nvn": nvn}
     if case == "clean":
+        nvn["texture_address_resolutions"] = 1_024
+        nvn["texture_address_retained_hits"] = 3_072
         nvn["gpu_notes"].update({
             "stat: programs from binary": 1_001,
             "stat: programs from binary us": 125_000,
@@ -136,6 +138,7 @@ grep -Fxq 'Draw phase binding textures 1.000 ms/frame' output
 grep -Fxq 'Renderer phase commands 0.500 ms/frame' output
 grep -Fxq 'Submission slot reuse 1.803 s over the measured window' output
 grep -Fxq 'Memory pool wait 0.000 s over the measured window' output
+grep -Fxq 'Texture addresses resolved 1,024, repeat resolutions avoided 3,072' output
 grep -Fxq 'Texture checks 400,000 at 2.809 µs/check' output
 grep -Fxq 'Texture checks 1.123 s over the measured window' output
 grep -Fxq 'Worker lock waits combined 20.000 s over the measured window' output

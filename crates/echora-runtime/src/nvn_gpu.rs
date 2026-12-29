@@ -2425,6 +2425,9 @@ impl Nvn {
 
     /// Restart the GPU statistics ("stat: " notes; ECHORA_PROFILE_FROM).
     pub(crate) fn reset_gpu_stats(&mut self) {
+        let memo = self.storage_memo.get_mut();
+        memo.resolutions = 0;
+        memo.retained_hits = 0;
         if let Some(backend) = self.gpu.as_mut() {
             // Device loss can occur during loading, before the timing window.
             // Include renderer counters still pending since the last present.
@@ -5050,11 +5053,36 @@ impl Nvn {
 
     pub(super) fn texture_storage(&self, texture: u64) -> Option<u64> {
         let mut memo = self.storage_memo.borrow_mut();
-        if let Some(&address) = memo.get(&texture) {
+        let changes = memo.changes;
+        if let Some(entry) = memo.direct.get_mut(&texture) {
+            let address = entry.address;
+            // Only the first hit after a pool change would have missed
+            // under whole-cache invalidation.
+            if entry.last_change != changes {
+                entry.last_change = changes;
+                memo.retained_hits += 1;
+            }
+            return Some(address);
+        }
+        if let Some(&address) = memo.indirect.get(&texture) {
             return address;
         }
-        let address = self.texture_storage_uncached(texture);
-        memo.insert(texture, address);
+        memo.resolutions += 1;
+        let mut owner = None;
+        let address = self.texture_storage_uncached(texture, &mut owner);
+        if let (Some(pool), Some(address)) = (owner, address) {
+            memo.direct.insert(
+                texture,
+                super::DirectStorage {
+                    pool,
+                    address,
+                    last_change: changes,
+                },
+            );
+            memo.by_pool.entry(pool).or_default().insert(texture);
+        } else {
+            memo.indirect.insert(texture, address);
+        }
         address
     }
 
@@ -5070,7 +5098,7 @@ impl Nvn {
         pool.state.get("GpuAddress")?.x[0].checked_add(storage.x[1])
     }
 
-    fn texture_storage_uncached(&self, texture: u64) -> Option<u64> {
+    fn texture_storage_uncached(&self, texture: u64, direct_pool: &mut Option<u64>) -> Option<u64> {
         let texture = self.objects.get(&texture).filter(|o| o.kind == "Texture")?;
         if let Some(backing) = texture.state.get("RetiredBacking") {
             return Some(backing.x[0]);
@@ -5082,6 +5110,7 @@ impl Nvn {
             .filter(|o| o.kind == "MemoryPool")?;
         let base = pool.builder.get("Storage")?.x[0];
         if base != 0 {
+            *direct_pool = Some(storage.x[0]);
             return Some(base + storage.x[1]);
         }
         let gpu = pool.state.get("GpuAddress")?.x[0] + storage.x[1];
@@ -20622,6 +20651,7 @@ mod pool_tests {
             assert!(nvn.call("nvnMemoryPoolMapVirtual", guest).unwrap());
         };
         map(&mut nvn, &mut guest, old);
+        assert_eq!(nvn.texture_storage(image), Some(0x20000));
         nvn.ensure_render_target(image).unwrap();
         nvn.refresh_target_index();
         assert_eq!(
@@ -20646,6 +20676,7 @@ mod pool_tests {
         );
 
         map(&mut nvn, &mut guest, new);
+        assert_eq!(nvn.texture_storage(image), Some(0x30000));
         nvn.ensure_render_target(image).unwrap();
         nvn.refresh_target_index();
         nvn.invalidate_target_pool(old);

@@ -340,6 +340,15 @@ Texture checks can run during replay, and several workers can wait at
 once. Compare each counter across runs of the same length. Adding them
 would count some time more than once.
 
+The texture address line counts lookups that needed a fresh resolution
+(`nvn.texture_address_resolutions`, including failures) and repeat
+resolutions avoided (`nvn.texture_address_retained_hits`). Only the
+first use of a retained address after a pool change counts toward the
+second total. Further uses would also have hit the old cache. Both
+counters reset at `ECHORA_PROFILE_FROM` while the cache stays warm.
+These counts describe address translation. Texture content checks
+still run independently.
+
 The presets divide the busiest guest thread's execution time, replay
 time and draw time by the number of present intervals in the window.
 Compare each with 16.667 ms at 60 Hz. Draw recording runs inside replay,

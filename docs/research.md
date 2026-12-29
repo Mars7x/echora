@@ -2635,6 +2635,54 @@ loss, skipped GPU operations, stale submissions or sync timeouts.
 The checkpoint checksums matched. The intermittent Radeon fault
 remains unconfirmed as fixed.
 
+### Keeping texture addresses across unrelated pool changes
+
+In a sampled forest replay on `12d5c37`, texture storage lookup
+accounted for 0.98% of 6,448 replay thread samples. Each memory pool
+initialization, finalization or virtual mapping change discarded every
+cached address. The previous normal runs recorded 1,552 pool creations
+and releases in the forest and 3,202 in the room.
+
+A texture backed directly by a physical pool gets its address from
+that pool's base and the texture's offset. We now index these textures
+by pool handle so changing a different pool leaves their addresses
+intact, even if the pools share a base. Replacing a texture removes
+its old association. Virtual mappings may depend on other pools and
+overlapping GPU ranges. We still clear virtual, unresolved and retired
+lookups on every pool change. This cache holds no texels or GPU handles.
+
+| Route | Fresh resolutions | Repeat resolutions avoided | Share avoided |
+| --- | ---: | ---: | ---: |
+| Forest | 164,001 | 478,442 | 74.5% |
+| Room | 293,643 | 702,586 | 70.5% |
+
+The second count includes the first reuse of each retained address
+after one or more pool changes. The denominator is the sum of both
+counts, the work the previous policy would have required on this
+same sequence. Ordinary cache hits are excluded.
+
+| Route | Build | FPS | p95 ms | Draws | Draw ms/frame | Replay ms/frame | Shared ranges/submit |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | Previous | 22.647 | 62.854 | 1,095,506 | 16.704 | 28.762 | 137 |
+| Forest | By pool | 22.427 | 63.552 | 1,100,758 | 16.882 | 28.857 | 99 |
+| Room | Previous | 23.559 | 48.688 | 1,375,595 | 12.019 | 20.896 | 99 |
+| Room | By pool | 23.798 | 48.160 | 1,372,018 | 10.931 | 19.903 | 160 |
+
+The approach averaged 16.127 FPS and the remaining forest section
+23.753 FPS. Room replay fell by 0.993 ms per frame while forest replay
+rose by 0.095 ms. Submission range counts differed on both routes.
+These single runs show less repeated work but no consistent FPS gain.
+All 2,400 intervals exceeded 16.67 ms. Both routes finished without
+device loss, skipped GPU operations, stale submissions or sync timeouts.
+
+A separate Radeon run captured 800 consecutive 160×90 RGBA thumbnails
+asynchronously, covering presents 3,800–4,599. We computed mean display
+luma with BT.709 weights on the RGB bytes. The lowest mean was 32.36
+on a 0–255 scale, well above the near-black threshold of 5. The largest
+drop below both immediate neighbors was 0.17 levels. This check cannot
+exclude local flicker or an intermittent fault. The capture run finished
+without device loss, and both original checkpoint checksums matched.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
