@@ -13960,37 +13960,16 @@ impl Nvn {
             false
         };
         if quads {
-            let corners: Vec<u32> = match &indices {
-                Indices::None => (first..first + count).collect(),
-                Indices::U16(bytes) => bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|index| u32::from(u16::from_le_bytes(*index)))
-                    .collect(),
-                Indices::U32(bytes) => bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|index| u32::from_le_bytes(*index))
-                    .collect(),
-                Indices::Guest { .. } | Indices::Shared { .. } => {
-                    unreachable!("quad indices are decoded on the CPU")
-                }
-            };
-            let triangles: Vec<u8> = corners
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|[a, b, c, d]| [*a, *b, *c, *a, *c, *d])
-                .flat_map(u32::to_le_bytes)
-                .collect();
-            if triangles.is_empty() {
+            (indices, count) = index_assembly::quad_triangles(&indices, first, count)?;
+            if count == 0 {
                 return Ok(());
             }
-            count = (triangles.len() / 4) as u32;
+            let backend = self.gpu.as_mut().unwrap();
+            backend.stat("stat: converted quad draws", 1);
+            if matches!(indices, Indices::U16(_)) {
+                backend.stat("stat: quad index bytes saved", u64::from(count) * 2);
+            }
             first = 0;
-            indices = Indices::U32(triangles);
         }
 
         // One past the highest vertex the draw references, for CPU-selected

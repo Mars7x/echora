@@ -1,4 +1,4 @@
-//! Primitive restart translation for indexed strips and fans.
+//! Quad triangulation and primitive restart translation for indexed strips and fans.
 use super::{Indices, vk};
 use vk::PrimitiveTopology as Topology;
 
@@ -139,6 +139,61 @@ pub(super) fn prepare_restart(
     }
 }
 
+/// Emit two triangles per complete quad, preserving the order and
+/// width of copied indices. The first array vertex is already absolute.
+pub(super) fn quad_triangles(
+    indices: &Indices,
+    first: u32,
+    count: u32,
+) -> Result<(Indices, u32), String> {
+    fn emit<const WIDTH: usize>(quads: impl Iterator<Item = [[u8; WIDTH]; 4]>) -> Vec<u8> {
+        quads
+            .map(|[a, b, c, d]| [a, b, c, a, c, d])
+            .collect::<Vec<_>>()
+            .into_flattened()
+            .into_flattened()
+    }
+
+    fn copied<const WIDTH: usize>(bytes: &[u8], count: u32) -> Result<&[[[u8; WIDTH]; 4]], String> {
+        let words = bytes
+            .as_chunks::<WIDTH>()
+            .0
+            .get(..count as usize)
+            .ok_or("short quad index buffer")?;
+        Ok(words.as_chunks::<4>().0)
+    }
+
+    let quads = count / 4;
+    let output = quads.checked_mul(6).ok_or("quad index count overflows")?;
+    let triangles = match indices {
+        Indices::None => {
+            let last = first
+                .checked_add((quads * 4).saturating_sub(1))
+                .ok_or("quad vertex range overflows")?;
+            if last <= u32::from(u16::MAX) {
+                // Both halves fit by the last-vertex check. Form three
+                // little-endian pairs (a,b), (c,a), (c,d) per quad.
+                let pairs = (0..quads).map(|i| {
+                    let a = (first + i * 4) * 0x10001;
+                    [a + 0x10000, a + 2, a + 0x30002].map(u32::to_le_bytes)
+                });
+                Indices::U16(pairs.collect::<Vec<_>>().into_flattened().into_flattened())
+            } else {
+                Indices::U32(emit((0..quads).map(|i| {
+                    let a = first + i * 4;
+                    [a, a + 1, a + 2, a + 3].map(u32::to_le_bytes)
+                })))
+            }
+        }
+        Indices::U16(bytes) => Indices::U16(emit(copied::<2>(bytes, count)?.iter().copied())),
+        Indices::U32(bytes) => Indices::U32(emit(copied::<4>(bytes, count)?.iter().copied())),
+        Indices::Guest { .. } | Indices::Shared { .. } => {
+            return Err("quad indices require synchronized conversion".into());
+        }
+    };
+    Ok((triangles, output))
+}
+
 /// Inclusive range of vertices referenced by copied indices, excluding fixed restart tokens.
 pub(super) fn bounds(indices: &Indices, restart: bool) -> Option<(u32, u32)> {
     fn range(words: impl Iterator<Item = u32>, max: u32, restart: bool) -> Option<(u32, u32)> {
@@ -195,6 +250,63 @@ mod tests {
                 .map(|&v| u32::from(u16::from_le_bytes(v)))
                 .collect(),
             _ => panic!("expected owned indices"),
+        }
+    }
+
+    #[test]
+    fn quad_conversion_keeps_width_winding_and_complete_groups() {
+        let source = [3u16, 1, 0, 65535, 8, 5, 5, 4, 2, 3, 4, 5];
+        let (short, count) = quad_triangles(&u16_indices(&source), 0, 11).unwrap();
+        assert_eq!(count, 12);
+        assert!(matches!(&short, Indices::U16(data) if data.len() == 24));
+        assert_eq!(unpack(&short), [3, 1, 0, 3, 0, 65535, 8, 5, 5, 8, 5, 4]);
+        assert_eq!(bounds(&short, false), Some((0, 65535)));
+        let (wide, count) = quad_triangles(&u32_indices(&[1, 70000, 2, 3]), 0, 4).unwrap();
+        assert_eq!(count, 6);
+        assert_eq!(unpack(&wide), [1, 70000, 2, 1, 2, 3]);
+        assert!(quad_triangles(&wide, 0, 8).is_err());
+    }
+
+    #[test]
+    fn quad_arrays_check_the_last_complete_vertex() {
+        for first in [0, 19, 65536] {
+            let (indices, count) = quad_triangles(&Indices::None, first, 65536).unwrap();
+            assert_eq!(count, 98304);
+            for (i, triangle_pair) in unpack(&indices).chunks_exact(6).enumerate() {
+                let a = first + 4 * i as u32;
+                assert_eq!(triangle_pair, [a, a + 1, a + 2, a, a + 2, a + 3]);
+            }
+        }
+        let (small, _) = quad_triangles(&Indices::None, 65532, 7).unwrap();
+        assert!(matches!(small, Indices::U16(_)));
+        assert_eq!(unpack(&small), [65532, 65533, 65534, 65532, 65534, 65535]);
+        let (large, _) = quad_triangles(&Indices::None, u32::MAX - 3, 4).unwrap();
+        assert_eq!(bounds(&large, false), Some((u32::MAX - 3, u32::MAX)));
+        assert!(quad_triangles(&Indices::None, u32::MAX - 2, 4).is_err());
+        assert_eq!(quad_triangles(&Indices::None, u32::MAX, 3).unwrap().1, 0);
+    }
+
+    #[test]
+    #[ignore = "manual quad conversion benchmark"]
+    fn quad_conversion_cost() {
+        use std::hint::black_box;
+        for count in [4, 4096] {
+            let input = (0..count as u16).collect::<Vec<_>>();
+            let iterations = 4_194_304 / count;
+            for (name, source) in [
+                ("arrays", Indices::None),
+                ("u16", u16_indices(&input)),
+                ("u32", u32_indices(&(0..count).collect::<Vec<_>>())),
+            ] {
+                let start = std::time::Instant::now();
+                for _ in 0..iterations {
+                    black_box(quad_triangles(black_box(&source), 0, black_box(count)).unwrap());
+                }
+                println!(
+                    "{name} {count} {:.2} ns/draw",
+                    start.elapsed().as_nanos() as f64 / f64::from(iterations)
+                );
+            }
         }
     }
 

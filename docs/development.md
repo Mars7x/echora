@@ -58,6 +58,20 @@ default:
 ECHORA_TEST_NUP=/path/to/game.nup cargo test --workspace --release -- --include-ignored
 ```
 
+### Testing quad conversion
+
+```sh
+cargo test --offline --locked -p echora-runtime --lib quad_
+cargo test --offline --locked --config 'profile.test.package.echora-runtime.opt-level=3' --config 'profile.test.package.echora-gpu.opt-level=3' -p echora-runtime --lib quad_conversion_cost -- --ignored --nocapture
+```
+
+The CPU benchmark converts 4,194,304 input vertices per case. Compare
+four and 4,096 vertices separately for arrays and each index width.
+The gameplay report counts `stat: converted quad draws` and
+`stat: quad index bytes saved` against 32-bit output, before ring
+alignment. The older combined counter includes instanced draws of
+other topologies.
+
 ### Checking index buffers
 
 Supply `Indices::Shared::bytes` as the number of readable bytes starting

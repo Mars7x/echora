@@ -91,6 +91,10 @@ Echora [checks index ranges](docs/research.md#checking-indexed-draw-ranges)
 before recording a draw and uploads only the selected indices. A software
 Vulkan test drew a strip with a 16-byte read from a 128 MiB range.
 
+[Quad conversion](docs/research.md#converting-quads-to-triangles) now
+keeps 16-bit indices, halving the upload for those draws. We haven't
+measured how often gameplay uses quads.
+
 Texture cache checks now keep [readable bytes beside a gap](docs/research.md#texture-changes-beside-unreadable-pages).
 A regression test caught a four-byte texture whose first two bytes
 could change without invalidating the cached image.

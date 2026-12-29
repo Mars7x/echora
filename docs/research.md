@@ -2025,6 +2025,38 @@ one push per range across the first three draws. It checks a fresh
 submission, changes each part of the index binding independently,
 changes the page table and switches programs.
 
+### Converting quads to triangles
+
+Echora emits triangles ABC and ACD directly from each complete quad.
+It used to collect every corner in a temporary 32-bit array first.
+Copied indices retain their width. For draws without an index buffer,
+the last vertex of the final complete quad determines whether 16 bits
+suffice. The conversion rejects a vertex range that would wrap past
+the end of the 32-bit addressable vertex set.
+
+The first attempt appended six indices per quad. It took about five
+times as long as the old code for large batches. Collecting fixed-size
+arrays and flattening the allocation removed that regression for
+indexed draws. Writing three pairs of 16-bit indices per quad did the
+same for sequential vertices.
+
+| Input | Vertices | Earlier ns/draw | Revised ns/draw |
+| --- | ---: | ---: | ---: |
+| Sequential from zero | 4 | 34.8 | 22.0 |
+| 16-bit | 4 | 36.5 | 17.0 |
+| 32-bit | 4 | 35.9 | 16.5 |
+| Sequential from zero | 4,096 | 1,024 | 951 |
+| 16-bit | 4,096 | 1,033 | 602 |
+| 32-bit | 4,096 | 1,060 | 785 |
+
+These are medians from 12 alternating pairs on one CPU core after a
+warm-up pair. The [benchmark](development.md#testing-quad-conversion)
+compares the conversion from `7c7ee2e` extracted into the same helper
+with the revised implementation. It excludes guest reads, statistics,
+bounds checks on the resulting triangles and Vulkan recording. Older
+forest reports grouped instanced draws and quads together, so the
+effect on frame time is unknown.
+
 ### Checking indexed draw ranges
 
 The renderer used to reserve and upload the full supplied array and
