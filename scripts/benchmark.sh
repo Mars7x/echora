@@ -160,6 +160,15 @@ if lookups is not None and reused is not None:
 pieces = notes.get("stat: replay thread pieces")
 if pieces is not None:
     print(f"Replay pieces {pieces:,}")
+clears = notes.get("stat: replay deferred buffer clears", 0)
+print(f"Deferred buffer clears {clears:,}")
+waits = notes.get("stat: CPU writes waiting for queued reads", 0)
+wait_us = notes.get("stat: CPU writes waiting for queued reads us", 0)
+print(f"CPU writes waiting for queued GPU reads {waits:,} in {wait_us / 1e6:.3f} s")
+prefix = "stat: queued read waits before "
+for name, count in sorted(notes.items()):
+    if name.startswith(prefix):
+        print(f"Queued read waits before {name[len(prefix):]} {count:,}")
 # These timers overlap across threads. Keep them separate from frame times.
 for label, micros in [
     ("GPU replay", notes.get("stat: replay thread us")),

@@ -770,8 +770,8 @@ struct SharedRange {
     end: u64,
 }
 
-/// Uniforms and condition words can be read directly from a shared
-/// guest file. Keep those bytes stable until the last reader completes,
+/// Draw and dispatch inputs can be read directly from a shared guest
+/// file. Keep those bytes stable until the last reader completes,
 /// even when a subsequent queue command writes through an alias.
 #[derive(Debug, Default)]
 struct QueueReads(VecDeque<(u64, SharedRange)>);
@@ -1170,6 +1170,11 @@ impl Backend {
             draw_attachments: DrawAttachments::default(),
             retired_since: HashMap::default(),
         }))
+    }
+
+    pub(super) fn has_pending_queue_reads(&self) -> bool {
+        self.renderer.supports_submission_wait()
+            && self.queue_reads.pending(self.renderer.completed_serial())
     }
 
     pub(super) fn has_pending_mapped_writes(&self) -> bool {
@@ -4413,7 +4418,12 @@ impl Nvn {
     /// `count` groups (from 0 only), DrawMeshTasksIndirect(cmd, address)
     /// reads one u32 group count at that GPU address, from the device
     /// buffer when the GPU may have written it.
-    fn mesh_groups(&mut self, core: &mut Guest, command: &Command) -> Result<MeshGroups, String> {
+    fn mesh_groups(
+        &mut self,
+        core: &mut Guest,
+        command: &Command,
+        read_spans: &mut Vec<SharedRange>,
+    ) -> Result<MeshGroups, String> {
         match command.name {
             "nvnCommandBufferDrawMeshTasks" => {
                 let (first, count) = (command.x[1] as u32, command.x[2] as u32);
@@ -4448,7 +4458,9 @@ impl Nvn {
                     );
                 }
                 self.diagnostic_probe(core)?;
-                if let Some((buffer, offset)) = self.indirect_arguments(core, guest, length)? {
+                if let Some((buffer, offset)) =
+                    self.indirect_arguments(core, guest, length, |span| read_spans.push(span))?
+                {
                     return Ok(MeshGroups::Indirect { buffer, offset });
                 }
                 Ok(MeshGroups::Direct([read_count(core)?, 1, 1]))
@@ -8308,10 +8320,11 @@ impl Nvn {
         // three group counts at the address when the dispatch runs, from
         // the pool's GPU copy (an earlier pass's writes, a counter its
         // atomics advanced, are there in order).
+        let mut argument_read = None;
         let indirect = if command.name.ends_with("DispatchComputeIndirect") {
             let guest = self.gpu_to_guest(command.x[1], 12)?;
             Some(
-                self.indirect_arguments(core, guest, 12)?
+                self.indirect_arguments(core, guest, 12, |span| argument_read = Some(span))?
                     .ok_or("indirect dispatch arguments are in no memory pool")?,
             )
         } else {
@@ -8671,6 +8684,13 @@ impl Nvn {
                 .into_iter()
                 .collect()
         };
+        if let Some(span) = argument_read {
+            backend.queue_reads.record(
+                backend.renderer.completed_serial(),
+                backend.renderer.recorded_serial(),
+                &[span],
+            );
+        }
         if writes_page_table {
             let serial = backend.renderer.recorded_serial();
             let uniform_writes = bounded
@@ -9051,29 +9071,32 @@ impl Nvn {
         serial
     }
 
-    /// A queued CPU-side store must follow earlier in-place reads. No
-    /// renderer wait is needed for a different file or disjoint range.
-    pub(super) fn wait_for_queue_reads(
-        &mut self,
-        range: std::ops::Range<u64>,
-    ) -> Result<(), String> {
-        let Some(backend) = self.gpu.as_ref() else {
-            return Ok(());
-        };
+    fn queue_read_serial(&self, range: std::ops::Range<u64>) -> Option<u64> {
+        let backend = self.gpu.as_ref()?;
         let completed = backend.renderer.completed_serial();
         if range.is_empty() || !backend.queue_reads.pending(completed) {
-            return Ok(());
+            return None;
         }
-        let latest = self.shared_guest_index().and_then(|index| {
+        self.shared_guest_index().and_then(|index| {
             index
                 .overlapping(range)
                 .filter_map(|span| backend.queue_reads.last_reader(completed, span))
                 .max()
-        });
-        if let Some(serial) = latest {
+        })
+    }
+
+    /// A queued CPU-side store must follow earlier in-place reads. No
+    /// renderer wait is needed for a different file or disjoint range.
+    pub(super) fn wait_for_queue_reads(
+        &mut self,
+        wait_stat: &'static str,
+        range: std::ops::Range<u64>,
+    ) -> Result<(), String> {
+        if let Some(serial) = self.queue_read_serial(range) {
             let backend = self.gpu.as_mut().unwrap();
             let now = std::time::Instant::now();
             backend.renderer.wait_for(serial)?;
+            backend.stat(wait_stat, 1);
             backend.stat("stat: CPU writes waiting for queued reads", 1);
             backend.stat(
                 "stat: CPU writes waiting for queued reads us",
@@ -9164,7 +9187,7 @@ impl Nvn {
         guest: u64,
         length: u64,
         size: u64,
-    ) -> Result<Option<(vk::Buffer, u64)>, String> {
+    ) -> Result<Option<(vk::Buffer, u64, SharedRange)>, String> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *ENABLED.get_or_init(|| {
             super::debug_var_os("ECHORA_INDICES_IN_PLACE").is_none_or(|value| value != "0")
@@ -9185,8 +9208,8 @@ impl Nvn {
             return Ok(None);
         }
         Ok(self
-            .shared_binding(guest, length)?
-            .filter(|&(_, offset)| offset.is_multiple_of(size)))
+            .shared_input(guest, length)?
+            .filter(|&(_, offset, _)| offset.is_multiple_of(size)))
     }
 
     fn uniform_write_serial(&mut self, stages: &[Arc<Translated>]) -> Result<u64, String> {
@@ -9226,7 +9249,28 @@ impl Nvn {
         command: &Command,
     ) -> Result<Option<ReplayInputWait>, String> {
         let condition = command.name == "nvnCommandBufferSetRenderEnableConditional";
-        let (serial, stat) = if condition {
+        let clear = command.name == "nvnCommandBufferClearBuffer";
+        let (serial, stat) = if clear {
+            let size = command.x[2];
+            if size % 4 != 0 || size > 1 << 32 {
+                return Ok(None);
+            }
+            let Ok(to) = self.gpu_to_guest(command.x[1], size) else {
+                return Ok(None);
+            };
+            let Some(serial) = self.queue_read_serial(to..to + size) else {
+                return Ok(None);
+            };
+            // Leave the clear at the queue head until its last reader retires.
+            // Already submitted work without a timeline signal falls back
+            // to the synchronous check in execute_command.
+            self.gpu
+                .as_mut()
+                .unwrap()
+                .renderer
+                .track_submission_wait(serial);
+            (serial, "stat: replay deferred buffer clears")
+        } else if condition {
             if super::debug_var_os("ECHORA_OCCLUSION_ASSUME_VISIBLE").is_some() {
                 return Ok(None);
             }
@@ -9281,11 +9325,15 @@ impl Nvn {
         let Some(submission) = backend.renderer.submission_wait(serial)? else {
             return Ok(None);
         };
-        let timeline_kind = match (condition, backend.has_pending_bounded_write(serial)) {
-            (true, true) => "replay-counter-wait-bounded",
-            (true, false) => "replay-counter-wait-unbounded",
-            (false, true) => "replay-uniform-wait-bounded",
-            (false, false) => "replay-uniform-wait-unbounded",
+        let timeline_kind = if clear {
+            "replay-clear-wait"
+        } else {
+            match (condition, backend.has_pending_bounded_write(serial)) {
+                (true, true) => "replay-counter-wait-bounded",
+                (true, false) => "replay-counter-wait-unbounded",
+                (false, true) => "replay-uniform-wait-bounded",
+                (false, false) => "replay-uniform-wait-unbounded",
+            }
         };
         backend.stat(stat, 1);
         Ok(Some(ReplayInputWait {
@@ -11589,6 +11637,18 @@ impl Nvn {
         guest: u64,
         length: u64,
     ) -> Result<Option<(vk::Buffer, u64)>, String> {
+        Ok(self
+            .shared_input(guest, length)?
+            .map(|(buffer, offset, _)| (buffer, offset)))
+    }
+
+    /// Keep the exact file range paired with the imported buffer. The
+    /// command may land in a later submission than this import.
+    fn shared_input(
+        &mut self,
+        guest: u64,
+        length: u64,
+    ) -> Result<Option<(vk::Buffer, u64, SharedRange)>, String> {
         let Some(range) = self.shared_guest_range(guest, length) else {
             return Ok(None);
         };
@@ -11597,6 +11657,7 @@ impl Nvn {
             .unwrap()
             .renderer
             .import_file(range.file, range.start, length)
+            .map(|import| import.map(|(buffer, offset)| (buffer, offset, range)))
     }
 
     /// Where the GPU reads `length` bytes of indirect arguments at guest
@@ -11611,6 +11672,7 @@ impl Nvn {
         core: &mut Guest,
         guest: u64,
         length: u64,
+        on_shared: impl FnOnce(SharedRange),
     ) -> Result<Option<(vk::Buffer, u64)>, String> {
         let range = guest..guest + length;
         // A storage binding may have written to a temporary GPU buffer.
@@ -11625,12 +11687,13 @@ impl Nvn {
                     .any(|dirty| dirty.start < range.end && range.start < dirty.end)
         });
         if !copy_newer {
-            if let Some(shared) = self.shared_binding(guest, length)? {
+            if let Some((buffer, offset, span)) = self.shared_input(guest, length)? {
+                on_shared(span);
                 self.gpu
                     .as_mut()
                     .unwrap()
                     .stat("stat: indirect arguments read in place", 1);
-                return Ok(Some(shared));
+                return Ok(Some((buffer, offset)));
             }
         }
         self.resident_pool_binding(core, guest, length)
@@ -12310,7 +12373,10 @@ impl Nvn {
                 );
                 self.sequence_note(&line);
             }
-            self.wait_for_queue_reads(guest.clone())?;
+            self.wait_for_queue_reads(
+                "stat: queued read waits before dispatch copy-back",
+                guest.clone(),
+            )?;
             core.memory
                 .write(guest.start, &bytes)
                 .map_err(|trap| format!("storing compute results: {trap:?}"))?;
@@ -12649,7 +12715,7 @@ impl Nvn {
         let keys = program.keys;
         let stages = &*program.stages;
         let mesh_groups = if mesh_draw {
-            let groups = self.mesh_groups(core, command)?;
+            let groups = self.mesh_groups(core, command, &mut bindings.read_spans)?;
             if matches!(groups, MeshGroups::Direct(groups) if groups.contains(&0)) {
                 return Ok(());
             }
@@ -13058,7 +13124,11 @@ impl Nvn {
                             {
                                 self.resident_pool_binding(core, guest, length)?
                             } else {
-                                self.shared_binding(guest, length)?
+                                self.shared_input(guest, length)?
+                                    .map(|(buffer, offset, span)| {
+                                        read_spans.push(span);
+                                        (buffer, offset)
+                                    })
                             };
                             if let Some((buffer, offset)) = in_place {
                                 storage_in_place
@@ -13536,7 +13606,8 @@ impl Nvn {
                     };
                     self.resolve_draw_input_of(core, kind, guest, length)?;
                 }
-                let indices = if let Some((buffer, offset)) = in_place {
+                let indices = if let Some((buffer, offset, span)) = in_place {
+                    read_spans.push(span);
                     self.gpu
                         .as_mut()
                         .unwrap()
@@ -20502,7 +20573,9 @@ mod pool_tests {
             states: Default::default(),
         };
         command.x[1] = address + size - 4;
-        let groups = nvn.mesh_groups(&mut guest, &command).unwrap();
+        let mut reads = Vec::new();
+        let groups = nvn.mesh_groups(&mut guest, &command, &mut reads).unwrap();
+        assert!(reads.is_empty());
         assert!(matches!(groups, super::MeshGroups::Indirect { .. }));
 
         // An earlier dispatch wrote a temporary storage binding at the
@@ -20519,7 +20592,9 @@ mod pool_tests {
         backend
             .pending_storage
             .push((token, base + size - 4..base + size, 0, 0, command.x[1]));
-        let groups = nvn.mesh_groups(&mut guest, &command).unwrap();
+        let mut reads = Vec::new();
+        let groups = nvn.mesh_groups(&mut guest, &command, &mut reads).unwrap();
+        assert!(reads.is_empty());
         assert!(matches!(groups, super::MeshGroups::Indirect { .. }));
         assert_eq!(guest.memory.read_u32(base + size - 4).unwrap(), 31);
         let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
@@ -23366,6 +23441,82 @@ mod replay_input_wait_tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn shared_indices_and_indirect_inputs_protect_only_their_file_bytes() {
+        use echora_guest::memory::{READ, STATE_NORMAL, WRITE};
+        let Some((mut nvn, _, gpu, serial)) = uniform_fixture() else {
+            return;
+        };
+        let base = 0x10_0000;
+        let alias = 0x30_0000;
+        let mut memory = Memory::new(1 << 39);
+        memory
+            .map(base, 4096, READ | WRITE, STATE_NORMAL, "shared inputs")
+            .unwrap();
+        let (file, offset) = memory.shared_span(base, 4096).unwrap();
+        let backend = nvn.gpu.as_mut().unwrap();
+        backend.shared_pieces.remove(&base);
+        for guest in [base, alias] {
+            backend.shared_pools.insert(guest, (4096, file, offset));
+            backend.record_pool_share(guest, 4096);
+        }
+        backend.record_page_table_write(serial, None);
+        let mut cpu = Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        if nvn.shared_binding(base, 4).unwrap().is_none() {
+            return;
+        }
+        eprintln!("checking shared index and indirect input ranges");
+        let mut reads = Vec::new();
+        let mesh = command(
+            "nvnCommandBufferDrawMeshTasksIndirect",
+            [0, gpu + 64, 0, 0, 0, 0, 0, 0],
+        );
+        nvn.mesh_groups(&mut guest, &mesh, &mut reads).unwrap();
+        nvn.indirect_arguments(&mut guest, base + 96, 12, |span| reads.push(span))
+            .unwrap()
+            .unwrap();
+        if super::super::debug_var_os("ECHORA_INDICES_IN_PLACE").is_none_or(|v| v != "0") {
+            let (_, _, indices) = nvn.indices_in_place(base + 128, 6, 2).unwrap().unwrap();
+            assert_eq!(indices, nvn.shared_guest_range(alias + 128, 6).unwrap());
+            assert!(nvn.indices_in_place(base + 129, 6, 2).unwrap().is_none());
+            reads.push(indices);
+        }
+        assert_eq!(reads[0], nvn.shared_guest_range(alias + 64, 4).unwrap());
+        assert_eq!(reads[1], nvn.shared_guest_range(alias + 96, 12).unwrap());
+        nvn.gpu
+            .as_mut()
+            .unwrap()
+            .queue_reads
+            .record(0, serial, &reads);
+        nvn.wait_for_queue_reads("stat: test write", alias + 68..alias + 96)
+            .unwrap();
+        assert!(nvn.gpu.as_ref().unwrap().renderer.completed_serial() < serial);
+        nvn.wait_for_queue_reads("stat: test write", alias + 107..alias + 108)
+            .unwrap();
+        assert!(nvn.gpu.as_ref().unwrap().renderer.completed_serial() >= serial);
+    }
+
+    #[test]
+    fn clear_yields_before_overwriting_a_pending_reader() {
+        let Some((mut nvn, _, gpu, serial)) = uniform_fixture() else {
+            return;
+        };
+        let span = nvn.shared_guest_range(0x10_0000 + 8, 4).unwrap();
+        nvn.gpu
+            .as_mut()
+            .unwrap()
+            .queue_reads
+            .record(0, serial, &[span]);
+        let clear = command("nvnCommandBufferClearBuffer", [0, gpu, 12, 0, 0, 0, 0, 0]);
+        assert_replay_input_wait(nvn, clear, serial, "replay-clear-wait");
+    }
+
+    #[test]
     fn a_queued_uniform_update_waits_for_an_aliased_read_only() {
         let Some((mut nvn, _, gpu, serial)) = uniform_fixture() else {
             return;
@@ -23403,6 +23554,13 @@ mod replay_input_wait_tests {
         update.x[3] = 8;
         nvn.execute_command(&update, &mut core).unwrap();
         assert!(nvn.gpu.as_ref().unwrap().renderer.completed_serial() >= serial);
+        assert_eq!(
+            nvn.gpu
+                .as_ref()
+                .unwrap()
+                .stat_value("stat: queued read waits before uniform update"),
+            1
+        );
         assert_eq!(core.memory.read_u64(base + 8).unwrap(), 123);
     }
 

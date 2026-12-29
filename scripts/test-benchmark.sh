@@ -74,6 +74,11 @@ with open("synthetic report.json", "w") as f:
             "stat: replay deferred mapped uniform reads": 1817,
             "stat: replay thread us": 34_500_000,
             "stat: replay thread pieces": 279_328,
+            "stat: replay deferred buffer clears": 1_100,
+            "stat: CPU writes waiting for queued reads": 1_024,
+            "stat: CPU writes waiting for queued reads us": 1_752_148,
+            "stat: queued read waits before uniform update": 1_000,
+            "stat: queued read waits before counter report": 24,
             "stat: texture lookups covered by one virtual mapping": 123_456,
             "stat: shared span index lookups": 8_300_000,
             "stat: draw input write lookups reused": 6_400_000,
@@ -138,6 +143,10 @@ test "$(find work -name progress | wc -l)" -eq 2
 grep -Fxq 'Programs from binary 1,001 in 0.125 s' output
 grep -Fxq 'Programs from SPIR-V 0 in 0.000 s' output
 grep -Fxq 'Replay pieces 279,328' output
+grep -Fxq 'CPU writes waiting for queued GPU reads 1,024 in 1.752 s' output
+grep -Fxq 'Deferred buffer clears 1,100' output
+grep -Fxq 'Queued read waits before uniform update 1,000' output
+grep -Fxq 'Queued read waits before counter report 24' output
 grep -Fxq 'GPU submissions 2,000' output
 grep -Fxq 'Submission thread 0.630 s at 314.76 µs/submit' output
 grep -Fxq 'Shared memory ranges 97.8 per submission' output

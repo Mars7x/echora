@@ -3121,6 +3121,65 @@ over the remaining 700 intervals. Guest execution and replay overlap.
 Each took longer per frame than the 16.67 ms budget on both routes.
 No measured interval met that budget.
 
+### Longer replay pieces without contention
+
+We tested a dedicated replay worker that could execute 384 commands
+between lock releases while retaining the first handoff at 24 commands
+when another caller was waiting. Calls outside that worker kept their
+normal budget. The control used the same binary with a limit of 96.
+Input dependencies could stop either version earlier. The two stop
+counts below exclude completed pieces and waits for GPU inputs.
+
+| Route | Limit | Pieces | Hit limit | Early handoffs | CPU writes waiting for reads | Wait s | Replay s | FPS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 96 | 279,700 | 217,327 | 60,836 | 0 | 0 | 23.173 | 22.660 |
+| Forest | 384 | 128,715 | 47,189 | 80,354 | 436 | 1.752 | 24.639 | 22.008 |
+| Room | 384 | 104,080 | 85,134 | 16,312 | 888 | 3.947 | 35.055 | 23.050 |
+| Room | 96 | 372,644 | 357,850 | 11,276 | 0 | 0 | 31.472 | 23.717 |
+
+The table follows run order. Replay ran in 54% fewer pieces in the
+forest and 72% fewer in the room. Both longer runs spent more time
+in replay and had lower frame rates. The waits for earlier GPU reads
+can occur during replay, so adding those times would double count them.
+We removed the experiment and kept the 96-command limit.
+
+### Queued writes after shared draw and dispatch inputs
+
+When a command writes guest memory on the CPU, an earlier GPU command
+may still be reading it through a different mapping of the same file.
+The runtime already checked shared uniforms and condition words. It
+now includes shared indices, read-only graphics storage buffers, mesh
+group counts and indirect compute arguments. Each imported buffer
+carries the exact file range to the point where the command is recorded.
+A submission during preparation can change the required serial.
+Copies and resident buffers do not add shared ranges.
+
+The Linux test imports a real guest mapping, checks index alignment,
+four-byte mesh counts and twelve-byte dispatch arguments, and checks a
+write through a second mapping. A write between two spans leaves the
+submission pending. A write touching the last byte waits for it.
+
+With those ranges tracked, one buffer clear per frame waited for an
+earlier GPU read. We tested leaving the clear at the head of the queue
+and releasing the replay lock while the GPU finishes. Replay checks the
+range again on resumption. Inline replay and submissions without a
+timeline signal still wait synchronously. A Vulkan test holds a submission
+behind a semaphore and verifies that replay yields with the queue cursor
+unchanged, then releases the submission and checks that the wait clears.
+
+| Route | Clear wait | FPS | p95 ms | Replay ms/frame | Synchronous waits | Pauses |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Under lock | 21.457 | 66.237 | 31.522 | 800 | 0 |
+| Forest | Lock released | 22.045 | 65.452 | 29.156 | 0 | 1,430 |
+| Room | Under lock | 22.190 | 50.975 | 24.615 | 1,600 | 0 |
+| Room | Lock released | 22.787 | 51.105 | 20.443 | 0 | 4,123 |
+
+Synchronous waits took 2.260 s in the forest and 7.534 s in the room.
+The worker checks again after at most 1 ms of requested semaphore wait,
+so the same clear can pause several times. Each row is a single run.
+Both routes remained below the earlier 96-command controls. Neither
+route reported skipped GPU operations, stale submissions or sync timeouts.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

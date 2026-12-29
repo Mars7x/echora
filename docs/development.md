@@ -368,6 +368,19 @@ Texture checks can run during replay, and several workers can wait at
 once. Compare each counter across runs of the same length. Adding them
 would count some time more than once.
 
+The queued GPU read line reports how many CPU writes waited for an
+earlier submission to finish reading the same file bytes, followed by
+the total wait in seconds. The breakdown counts waits by the command
+making the write. It covers CPU-side queue stores and dispatch copy-back.
+Some of that time is included in replay. Deferred buffer clears count
+pauses before a clear, when the worker can release the replay lock
+while the GPU finishes. A zero synchronous wait count can therefore
+still mean a clear had to wait. To exercise the shared input
+path on Linux, run
+`ECHORA_GPU=1 cargo test -p echora-runtime --lib shared_indices_and_indirect_inputs -- --nocapture`.
+Look for `checking shared index and indirect input ranges` to confirm
+that DMA-BUF import succeeded.
+
 The virtual mapping line counts texture storage lookups that fit in one
 live virtual mapping. Each avoids building a temporary vector of physical
 ranges. A texture may have several lookups per frame. Direct physical

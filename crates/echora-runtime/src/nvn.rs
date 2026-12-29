@@ -6074,12 +6074,16 @@ impl Nvn {
                     }
                     if !force
                         && self.replay_budget.is_some()
-                        && (rest.starts_with("Draw") || rest == "SetRenderEnableConditional")
+                        && (rest.starts_with("Draw")
+                            || matches!(rest, "SetRenderEnableConditional" | "ClearBuffer"))
                         && Self::replay_thread()
-                        && self
-                            .gpu
-                            .as_ref()
-                            .is_some_and(gpu::Backend::has_pending_mapped_writes)
+                        && self.gpu.as_ref().is_some_and(|backend| {
+                            if rest == "ClearBuffer" {
+                                backend.has_pending_queue_reads()
+                            } else {
+                                backend.has_pending_mapped_writes()
+                            }
+                        })
                     {
                         if let Some(wait) =
                             self.defer_replay_input_reads(core, command)
@@ -6960,8 +6964,11 @@ impl Nvn {
                 let guest = self.gpu_to_guest(address, size).map_err(stop)?;
                 self.resolve_queued_buffer_read(core, address, guest, size)
                     .map_err(stop)?;
-                self.wait_for_queue_reads(guest..guest + size)
-                    .map_err(stop)?;
+                self.wait_for_queue_reads(
+                    "stat: queued read waits before texture readback",
+                    guest..guest + size,
+                )
+                .map_err(stop)?;
                 if !self
                     .gpu_read_texels(core, texture, transfer, guest)
                     .map_err(stop)?
@@ -6994,7 +7001,11 @@ impl Nvn {
                         .and_then(|value| value.parse::<u64>().ok())
                 {
                     let to = self.gpu_to_guest(command.x[2], 16).map_err(stop)?;
-                    self.wait_for_queue_reads(to..to + 16).map_err(stop)?;
+                    self.wait_for_queue_reads(
+                        "stat: queued read waits before counter report",
+                        to..to + 16,
+                    )
+                    .map_err(stop)?;
                     self.resolve_storage(core, Some(to..to + 16))
                         .map_err(|message| stop(format!("{}: {message}", command.name)))?;
                     let mut report = [0u8; 16];
@@ -7024,7 +7035,11 @@ impl Nvn {
                 let to = self.gpu_to_guest(command.x[2], 16).map_err(stop)?;
                 // Written on the CPU: earlier GPU writes to the slot land
                 // first, so this one is the newest.
-                self.wait_for_queue_reads(to..to + 16).map_err(stop)?;
+                self.wait_for_queue_reads(
+                    "stat: queued read waits before counter report",
+                    to..to + 16,
+                )
+                .map_err(stop)?;
                 self.resolve_storage(core, Some(to..to + 16))
                     .map_err(|message| stop(format!("{}: {message}", command.name)))?;
                 let mut report = [0u8; 16];
@@ -7061,7 +7076,11 @@ impl Nvn {
                     return Err(stop(format!("{size:#x}-byte clear")));
                 }
                 let to = self.gpu_to_guest(address, size).map_err(stop)?;
-                self.wait_for_queue_reads(to..to + size).map_err(stop)?;
+                self.wait_for_queue_reads(
+                    "stat: queued read waits before buffer clear",
+                    to..to + size,
+                )
+                .map_err(stop)?;
                 // Written a megabyte at a time from one repeated pattern.
                 let pattern: Vec<u8> =
                     std::iter::repeat_n(value.to_le_bytes(), (size as usize / 4).min(1 << 18))
@@ -7479,8 +7498,11 @@ impl Nvn {
                         .flat_map(|word| word.to_le_bytes())
                         .take(size as usize)
                         .collect();
-                    self.wait_for_queue_reads(guest..guest + size)
-                        .map_err(stop)?;
+                    self.wait_for_queue_reads(
+                        "stat: queued read waits before uniform update",
+                        guest..guest + size,
+                    )
+                    .map_err(stop)?;
                     core.memory.write(guest, &bytes)?;
                     self.gpu_invalidate(guest..guest + size, None);
                     return Ok(());
@@ -7489,8 +7511,11 @@ impl Nvn {
                     let serial = self.gpu_recorded_serial();
                     self.gpu_observable(serial);
                     let address = self.event_address(command.x[1]).map_err(stop)?;
-                    self.wait_for_queue_reads(address..address + 4)
-                        .map_err(stop)?;
+                    self.wait_for_queue_reads(
+                        "stat: queued read waits before event signal",
+                        address..address + 4,
+                    )
+                    .map_err(stop)?;
                     let value = command.x[5] as u32;
                     let new = match command.x[2] as u32 {
                         0 => value,
@@ -7680,8 +7705,11 @@ impl Nvn {
         let single_sample = get("Samples").unwrap_or(1) <= 1;
         if to_texture {
             for (_, range) in backing.pieces() {
-                self.wait_for_queue_reads(range.clone())
-                    .map_err(TexelError::Stop)?;
+                self.wait_for_queue_reads(
+                    "stat: queued read waits before texture write",
+                    range.clone(),
+                )
+                .map_err(TexelError::Stop)?;
             }
         }
         // A copy into the whole of a single 2D block-linear level (a movie
