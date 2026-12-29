@@ -3180,6 +3180,39 @@ so the same clear can pause several times. Each row is a single run.
 Both routes remained below the earlier 96-command controls. Neither
 route reported skipped GPU operations, stale submissions or sync timeouts.
 
+A diagnostic repeat of `be24d98` checked all 1,023 forest and 1,706
+room page tables. Capture at 160 × 90 covered every present from 3,800
+through 4,599 in the forest and 4,000 through 5,599 in the room.
+No thumbnail met the blackout threshold or the isolated black or white
+tile criteria. The diagnostic runs averaged 21.616 and 22.589 FPS,
+respectively. Both checkpoint hashes matched. The Radeon crash did
+not recur in these runs. Its cause remains unconfirmed.
+
+### Moving eight-byte clears onto the Radeon
+
+We tested a Vulkan fill when a pending GPU read overlapped a clear
+and every page mapped to the same shared file range. Both routes
+cleared eight bytes per frame this way. A first implementation used
+the existing in-place storage write list. This made later CPU reads
+flush the queue once per forest frame. A second tracked the submission
+of each transfer by file offset, so a CPU read could wait just through
+the last overlapping fill, including through an alias.
+
+| Route | Method | Submissions | Replay ms/frame | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Release lock | 15,546 | 29.156 | 22.045 | 65.452 |
+| Forest | GPU fill | 14,825 | 29.416 | 21.994 | 64.164 |
+| Room | Release lock | 22,858 | 20.443 | 22.787 | 51.105 |
+| Room | GPU fill | 21,309 | 19.290 | 22.984 | 50.754 |
+
+These runs used normal release settings. The second implementation
+eliminated pauses at the clear but still had 766 CPU reads waiting for
+a fill over 800 forest frames and 1,561 over 1,600 room frames.
+It saved 4.6% and 6.8% of submissions respectively. The small changes
+in FPS went in opposite directions. We removed the GPU fill experiment
+and retained the replay lock change. The next useful measurement is
+which CPU consumers need the cleared bytes and how long they wait.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

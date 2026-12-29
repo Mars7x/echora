@@ -79,7 +79,10 @@ memory range counts. The two forest runs with this placement averaged
 exposed a wait once per frame. Releasing the replay lock during the wait
 brought the forest from 21.46 to **22.05 FPS** and the post-cutscene room
 from 22.19 to **22.79 FPS**. Both remain slower than before the additional
-checks. The intermittent Radeon crash is still under investigation.
+checks. [Moving the clears onto the GPU](docs/research.md#moving-eight-byte-clears-onto-the-radeon)
+reduced submissions but left a wait on most frames, so we kept the
+simpler replay change. The intermittent Radeon crash is still under
+investigation.
 
 Earlier [Radeon runs](docs/research.md#private-pages-and-larger-host-visible-mirrors)
 measured **22.42 FPS in the forest** and **23.87 FPS in the post-cutscene
