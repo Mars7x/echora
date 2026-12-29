@@ -17,10 +17,15 @@ if [ "$ECHORA_PROFILE_FROM" != 1 ]; then
     grep -qx original "$ECHORA_SAVE_DIR/progress"
     case "$2" in
         lost)
+            echo 'radv: GPUVM fault detected at address 0x2000.'
+            printf '%s\n' '# submitted 3 completed 1' 'resident 0x1000 4096' \
+                'retired-import 0x2000 4096 2' 'packed 0x1ff0 48' > "$ECHORA_GPU_FAULT_MAP"
             echo 'report: stop report.json'
             echo '{"stop":{"kind":"InvalidState"},"nvn":{"presented_frames":3893}}' > "stop report.json"
             exit 7 ;;
         missing)
+            echo 'radv: GPUVM fault detected at address 0x3000.'
+            printf '%s\n' 'ring 0x2000 4096' 'table invalid bytes' > "$ECHORA_GPU_FAULT_MAP"
             echo 'report: missing report.json'
             exit 9 ;;
     esac
@@ -209,16 +214,20 @@ for case in skip stale timeout; do
 done
 for failure in lost missing; do
     status=0
-    "$benchmark" --forest "$failure" "start save" > output 2>&1 || status=$?
+    ECHORA_CHECK_PAGE_TABLE=1 "$benchmark" --forest "$failure" "start save" > output 2>&1 || status=$?
     trial=$(sed -n 's/^Trial directory: //p' output)
     test -f "$trial/run.log"
     test ! -e "$trial/report.json"
     test ! -e "$trial/pacing.txt"
     if [ "$failure" = lost ]; then
         test "$status" -eq 7
+        grep -qx 'GPU fault 1 matches retired-import at offset 0x0' output
+        grep -qx 'GPU fault 1 matches packed at offset 0x10' output
+        test "$(grep -c '^GPU fault' output)" -eq 2
         cmp "stop report.json" "$trial/failed-report.json"
     else
         test "$status" -eq 9
+        grep -qx 'GPU fault 1 outside recorded buffer ranges' output
         test ! -e "$trial/failed-report.json"
     fi
 done

@@ -3373,6 +3373,24 @@ and the new guard did not prevent it. We stopped hardware runs after
 the recurrence. The benchmark now separates retention counts before
 and after the profiling reset, so loading events survive a complete run.
 
+### Matching Radeon faults to buffer ranges
+
+Neither room failure has a buffer map. Future page table diagnostics
+can [record one](development.md#checking-gpu-page-mappings) at the first
+command failure. It covers addressable rings, the current page table,
+resident buffers, individual and superseded imports, packed subranges
+and the last 4,096 recorded retirements. Retirement marks an ownership
+change. The GPU may still be using the allocation, and addresses can
+be reused. A match alone cannot establish a use after free. Images,
+driver allocations and imports used only for binding without a recorded
+device address are outside this inventory.
+
+A simulated command failure on software Vulkan checked that the first
+snapshot survives a second error. Synthetic benchmark failures checked
+overlapping live and retired ranges, exclusive end addresses, malformed
+rows and preservation of the runner exit code. These checks did not
+reproduce the hardware fault.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

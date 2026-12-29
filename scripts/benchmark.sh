@@ -59,6 +59,9 @@ test -x target/release/echora && test -x target/debug/examples/frame_times || {
 mkdir -p work
 trial=$(mktemp -d "$PWD/work/trial-XXXXXXXX")
 echo "Trial directory: $trial"
+if [ "${ECHORA_CHECK_PAGE_TABLE:-}" = 1 ]; then
+    export ECHORA_GPU_FAULT_MAP="$trial/gpu-fault-map.txt"
+fi
 export ECHORA_SAVE_DIR="$trial/save"
 mkdir "$ECHORA_SAVE_DIR"
 if [ "$#" -eq 4 ]; then
@@ -87,6 +90,33 @@ if [ "$status" -ne 0 ]; then
     # separate from complete trials and preserve the runner's status.
     if [ -f "$report" ] && cp -- "$report" "$trial/failed-report.json"; then
         echo "Failed run report: $trial/failed-report.json" >&2
+    fi
+    if [ -f "$trial/gpu-fault-map.txt" ]; then
+        echo "GPU buffer map: $trial/gpu-fault-map.txt" >&2
+        python3 - "$trial/run.log" "$trial/gpu-fault-map.txt" >&2 <<'PY' || echo 'Could not classify GPU fault' >&2
+import re, sys
+
+pattern = re.compile(r"GPUVM fault detected at address (0x[0-9a-fA-F]+)")
+with open(sys.argv[1], errors="replace") as log:
+    faults = sorted({int(m[1], 16) for line in log if (m := pattern.search(line))})
+matched = set()
+with open(sys.argv[2], errors="replace") as ranges:
+    for line in ranges:
+        fields = line.split()
+        if len(fields) < 3 or fields[0].startswith("#"):
+            continue
+        try:
+            base, size = int(fields[1], 16), int(fields[2])
+        except ValueError:
+            continue
+        for index, address in enumerate(faults, 1):
+            if base <= address < base + size:
+                matched.add(index)
+                print(f"GPU fault {index} matches {fields[0]} at offset {address-base:#x}")
+for index in range(1, len(faults) + 1):
+    if index not in matched:
+        print(f"GPU fault {index} outside recorded buffer ranges")
+PY
     fi
     tail -20 "$trial/run.log" >&2
     exit "$status"

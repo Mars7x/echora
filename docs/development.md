@@ -202,6 +202,21 @@ failed device. A discrepancy can reflect changes since the failed
 submission. A clean check cannot rule out an invalid shader access or
 an error in an older table.
 
+With `ECHORA_CHECK_PAGE_TABLE=1`, the benchmark also sets
+`ECHORA_GPU_FAULT_MAP` to a private `gpu-fault-map.txt` in the trial
+directory. Outside the benchmark, set it to an unused file path to
+enable tracking independently. The first command failure writes CPU
+records without querying the failed device or copying guest bytes.
+An abrupt exit can leave no map or an incomplete one. Keep device
+addresses private and compare only files from the same run.
+
+The header gives submission and completion counts. Each row lists a
+buffer category, hexadecimal base and decimal byte length. Retired
+rows add the submission count at retirement. The benchmark numbers
+distinct RADV GPUVM fault addresses in ascending order and prints all
+matching categories and byte offsets on failure. An address at the end
+of a range falls outside it. The original exit status is preserved.
+
 Run the range tests with `cargo test -p echora-gpu --lib page_address_check`.
 The retirement case requires a Vulkan device with buffer device addresses.
 It checks the stale entry on the CPU without dispatching through it.

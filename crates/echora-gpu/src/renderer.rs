@@ -5,6 +5,8 @@
 //! NVN layer needs the results (a present, a readback, a fence), then waited
 //! for: simple and ordered, not fast.
 
+mod fault_map;
+
 use std::collections::HashMap;
 
 use crate::fast_map::{FastMap, FastSet};
@@ -879,6 +881,7 @@ pub struct Renderer {
     /// over MAX_UPLOAD_BYTES): the runtime takes it after each draw and
     /// dispatch and stops with it.
     pub fatal: Option<String>,
+    fault_map: Option<Box<fault_map::FaultMap>>,
     /// Where linked shader objects' driver binaries are kept between runs
     /// (see `crate::shader_cache`), if anywhere.
     pub(crate) shader_cache: Option<std::path::PathBuf>,
@@ -1468,6 +1471,7 @@ impl Renderer {
             shader_cache: None,
             shader_creation: Default::default(),
             fatal: None,
+            fault_map: None,
             gpu,
             submission_timeline,
             queue_lock,
@@ -1566,6 +1570,9 @@ impl Renderer {
         for index in 0..renderer.spares.len() {
             let ring = renderer.host_buffer_with(RING_SIZE, usage, addressable)?;
             renderer.spares[index].ring = ring;
+        }
+        if let Some(path) = std::env::var_os("ECHORA_GPU_FAULT_MAP") {
+            renderer.fault_map = Some(Box::new(fault_map::FaultMap::new(path.into(), &renderer)));
         }
         Ok(renderer)
     }
@@ -1955,7 +1962,11 @@ impl Renderer {
     /// already using it retain its memory through the recording slot's fence.
     pub fn retire_resident_buffer(&mut self, key: u64) {
         if let Some((buffer, memory, size)) = self.resident.remove(&key) {
-            self.report_buffers.remove(&buffer);
+            if let Some((base, size)) = self.report_buffers.remove(&buffer)
+                && let Some(map) = &mut self.fault_map
+            {
+                map.retire("resident", base, size, self.flushes);
+            }
             if self
                 .condition
                 .is_some_and(|(source, _, _)| source == buffer)
@@ -2195,6 +2206,11 @@ impl Renderer {
         self.mark_recycled_page_tables_dirty(changed.clone());
         for range in changed.clone() {
             storage.mark_dirty(range);
+        }
+        if let Some(map) = &mut self.fault_map
+            && let Some(old) = &self.page_table
+        {
+            map.retire("table", old.address, old.buffer.size, self.flushes);
         }
         let (mut entries, retired) = self
             .page_table
@@ -4769,6 +4785,11 @@ impl Renderer {
         // Later draws cannot safely reuse a slot after a command-buffer,
         // submission or fence error. Keep the first error for the caller.
         if self.fatal.is_none() {
+            if let Some(map) = &self.fault_map
+                && let Err(error) = map.save(self)
+            {
+                eprintln!("GPU failure map unavailable: {error}");
+            }
             // Device loss can reach submission or polling before a fence
             // wait times out. Keep the first observation across teardown.
             if let Some(hang) = &self.hang {
@@ -5435,6 +5456,9 @@ impl Renderer {
     pub fn take_superseded(&mut self, count: usize) {
         let count = count.min(self.superseded.len());
         for entry in self.superseded.drain(..count) {
+            if let Some(map) = &mut self.fault_map {
+                map.retire("import", entry.address, entry.size, self.flushes);
+            }
             self.binding_retirements
                 .retire(&mut self.slot, (entry.buffer, entry.memory));
         }
@@ -5468,6 +5492,13 @@ impl Renderer {
                 .any(|&(start, size, _)| offset < start + size)
             {
                 self.dropped_shared_span = true;
+                if let Some(map) = &mut self.fault_map {
+                    for &(_, size, offset) in &group.ranges {
+                        if let Some(base) = group.address.checked_add(offset) {
+                            map.retire("packed", base, size, self.flushes);
+                        }
+                    }
+                }
                 self.binding_retirements
                     .retire(&mut self.slot, (group.buffer, group.memory));
                 false
@@ -5480,6 +5511,9 @@ impl Renderer {
             .partition(|entry| entry.overlaps(file, offset, end));
         self.addressed = kept;
         for entry in gone {
+            if let Some(map) = &mut self.fault_map {
+                map.retire("import", entry.address, entry.size, self.flushes);
+            }
             if entry.start < offset || end < entry.start + entry.size {
                 self.dropped_shared_span = true;
             }
@@ -5493,6 +5527,9 @@ impl Renderer {
             .partition(|entry| entry.overlaps(file, offset, end));
         self.superseded = kept;
         for entry in gone {
+            if let Some(map) = &mut self.fault_map {
+                map.retire("import", entry.address, entry.size, self.flushes);
+            }
             self.dropped_shared_span = true;
             self.binding_retirements
                 .retire(&mut self.slot, (entry.buffer, entry.memory));

@@ -80,6 +80,10 @@ lost the device during loading. A [texture lifetime fix](docs/research.md#images
 keeps views alive for later users of the same descriptor set. The
 second crash occurred with this fix in place. The cause remains open.
 
+[Diagnostic runs](docs/development.md#checking-gpu-page-mappings) now
+compare Radeon fault addresses with live and recently retired buffer
+ranges when the renderer can save a failure report.
+
 The previous [completed Radeon runs](docs/research.md#shared-uniform-descriptor-bounds)
 averaged **21.93 FPS in the forest** and **23.59 FPS in the post-cutscene
 room**. Echora now checks the full range a shared uniform exposes to
