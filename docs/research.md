@@ -1929,6 +1929,29 @@ branches. Total SPIR-V size for those modules fell from 38,691,515 to
 These counts precede driver optimization. Neither the frequency of the
 overflow case in gameplay nor its relevance to Radeon faults is known.
 
+### Skipping division for direct vertex inputs
+
+The vertex fetch helper used to divide the relative instance index on
+every bound input, even when it selected the vertex index afterward.
+A divisor of zero now selects the vertex index directly. A divisor of
+one selects the instance index, which already includes the base instance.
+For larger divisors the shader still subtracts the base before dividing
+and adds it back afterward. The branch condition is constant across a
+draw for each attribute.
+
+The [simulator](development.md#testing-vertex-reads) counted zero unsigned
+divisions for divisors zero and one and one each for 2, 3 and 4,294,967,295.
+With vertex index 9, instance index 7 and base instance 2, the five inputs
+read elements 9, 7, 4, 3 and 2 respectively.
+
+The translator also uses the fixed mantissa widths of the packed 11/11/10
+format and omits its absent fourth channel's conversion. Fifteen packed
+values matched the CPU decoder bit for bit, including subnormals,
+infinities and NaNs. All 7,679 saved shader stages translated. Compared
+with `9d71cb2`, the 1,862 changed modules shrank from 38,446,539 to
+38,100,563 SPIR-V words and passed Vulkan 1.3 validation. Driver
+optimization and gameplay frame times remain unmeasured.
+
 ### Why the starting room instruction count varies
 
 Across ten runs of presents 4,000–5,600, thread 85 executed 63.77 to

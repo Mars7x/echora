@@ -387,6 +387,10 @@ up to five data reads for a [partial vertex element](research.md#reading-vertex-
 The test maps adjacent guest pages to separate allocations and also
 checks each page missing in turn.
 
+The same test counts executed unsigned divisions with five stream
+divisors and a nonzero base instance. It compares packed 11/11/10
+floating-point inputs against the CPU decoder, including NaN payloads.
+
 The simulator also checks [both ends of a one-page table](research.md#sharing-page-checks-for-vertex-inputs)
 and verifies that address overflow causes no page or data reads.
 Run `cargo test -p echora-runtime --lib vertex_layouts_reuse` to check

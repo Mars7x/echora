@@ -305,12 +305,21 @@ impl Emitter {
         // The element: the vertex, or the instance over the divisor.
         let vertex = self.scalar_builtin(BUILTIN_VERTEX_INDEX);
         let instance = self.scalar_builtin(BUILTIN_INSTANCE_INDEX);
-        let since = self.value(op::I_SUB, self.u32, &[instance, base_instance]);
-        let safe = self.glsl(self.u32, glsl::U_MAX, &[divisor, one]);
-        let steps = self.value(op::U_DIV, self.u32, &[since, safe]);
-        let per_instance = self.value(op::I_ADD, self.u32, &[base_instance, steps]);
+        // The divisor is shared by the whole draw. Only streams with
+        // multiple instances per element need a quotient.
         let per_vertex = self.equals(divisor, 0);
-        let element = self.pick(per_vertex, vertex, per_instance);
+        let direct = self.pick(per_vertex, vertex, instance);
+        let index = self.function.variable(&mut self.module, self.u32_ptr, None);
+        self.function.emit(op::STORE, &[index, direct]);
+        let grouped = self.value(op::U_GREATER_THAN, self.bool, &[divisor, one]);
+        let _ = self.when(grouped, |e| {
+            let since = e.value(op::I_SUB, e.u32, &[instance, base_instance]);
+            let steps = e.value(op::U_DIV, e.u32, &[since, divisor]);
+            let element = e.value(op::I_ADD, e.u32, &[base_instance, steps]);
+            e.function.emit(op::STORE, &[index, element]);
+            Ok(())
+        });
+        let element = self.value(op::LOAD, self.u32, &[index]);
         let element = self.widen(element, false);
         let stride = self.widen(stride, false);
         let start = self.value(op::I_MUL, u64, &[element, stride]);
@@ -386,7 +395,7 @@ impl Emitter {
             let bits_b = self.constant(packed_bits_b);
             let packed_bits = self.pick(is111110, bits_b, bits_a);
             let bits = self.pick(packed, packed_bits, plain_bits);
-            let value = self.decode_component(word, shift, bits, numeric, is111110);
+            let value = self.decode_component(word, shift, bits, numeric, is111110, packed_bits_b);
             // Components the format lacks: (0, 0, 0, 1).
             let missing = if c == 3 {
                 let one_float = self.constant(ONE);
@@ -413,6 +422,7 @@ impl Emitter {
         bits: u32,
         numeric: u32,
         ufloat: u32,
+        ufloat_bits: u32,
     ) -> u32 {
         let raw = self.value(op::BIT_FIELD_U_EXTRACT, self.u32, &[word, shift, bits]);
         let signed = self.value(op::BIT_FIELD_S_EXTRACT, self.u32, &[word, shift, bits]);
@@ -447,11 +457,15 @@ impl Emitter {
         let pair = self.glsl(vec2, glsl::UNPACK_HALF_2X16, &[raw]);
         let half = self.value(op::COMPOSITE_EXTRACT, self.f32, &[pair, 0]);
         let half = as_float(self, half);
-        let small = self.small_float(raw, bits);
         let is16 = self.equals(bits, 16);
         let float = self.pick(is16, half, raw);
-        let float = self.pick(ufloat, small, float);
         let mut value = float;
+        // The fourth channel is absent in 11/11/10. Each other channel's
+        // exponent and mantissa positions are fixed at translation time.
+        if ufloat_bits != 0 {
+            let small = self.small_float(raw, ufloat_bits - 5);
+            value = self.pick(ufloat, small, float);
+        }
         for (kind, candidate) in [
             (UNORM, unorm),
             (SNORM, snorm),
@@ -467,13 +481,8 @@ impl Emitter {
     }
 
     /// An unsigned 11- or 10-bit float (five exponent bits) as float bits.
-    fn small_float(&mut self, raw: u32, bits: u32) -> u32 {
-        // Every format computes this (only 11 and 10 bits pick it): the
-        // width clamped to 5-11 so each shift stays defined.
-        let (five, eleven) = (self.constant(5), self.constant(11));
-        let bits = self.glsl(self.u32, glsl::U_MIN, &[bits, eleven]);
-        let bits = self.glsl(self.u32, glsl::U_MAX, &[bits, five]);
-        let mantissa_bits = self.value(op::I_SUB, self.u32, &[bits, five]);
+    fn small_float(&mut self, raw: u32, mantissa_width: u32) -> u32 {
+        let mantissa_bits = self.constant(mantissa_width);
         let exponent = self.value(op::SHIFT_RIGHT_LOGICAL, self.u32, &[raw, mantissa_bits]);
         let zero = self.constant(0);
         let mantissa = self.value(
@@ -482,7 +491,7 @@ impl Emitter {
             &[raw, zero, mantissa_bits],
         );
         let twenty_three = self.constant(23);
-        let up = self.value(op::I_SUB, self.u32, &[twenty_three, mantissa_bits]);
+        let up = self.constant(23 - mantissa_width);
         let fraction = self.value(op::SHIFT_LEFT_LOGICAL, self.u32, &[mantissa, up]);
         // Normal: the exponent rebased from 15 to 127.
         let rebase = self.constant(112);
@@ -494,12 +503,7 @@ impl Emitter {
         let special = self.value(op::BITWISE_OR, self.u32, &[top, fraction]);
         // Denormal: mantissa * 2^-14 / 2^mantissa_bits.
         let mantissa_f = self.value(op::CONVERT_U_TO_F, self.f32, &[mantissa]);
-        let six = self.equals(mantissa_bits, 6);
-        let (scale6, scale5) = (
-            self.float_constant(2f32.powi(-20)),
-            self.float_constant(2f32.powi(-19)),
-        );
-        let scale = self.value(op::SELECT, self.f32, &[six, scale6, scale5]);
+        let scale = self.float_constant(2f32.powi(-14 - mantissa_width as i32));
         let denormal = self.value(op::F_MUL, self.f32, &[mantissa_f, scale]);
         let denormal = self.value(op::BITCAST, self.u32, &[denormal]);
         let is_zero = self.equals(exponent, 0);

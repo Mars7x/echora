@@ -660,6 +660,8 @@ pub struct Report {
     pub images: HashMap<(u32, u32), Image>,
     #[cfg(test)]
     physical_reads: usize,
+    #[cfg(test)]
+    unsigned_divisions: usize,
     /// The uniform buffer bytes the run read: (descriptor set, binding,
     /// byte offset), each a 4-byte word.
     pub uniform_reads: std::collections::BTreeSet<(u32, u32, u32)>,
@@ -801,6 +803,8 @@ struct Shared {
     loop_limit: u32,
     #[cfg(test)]
     physical_reads: usize,
+    #[cfg(test)]
+    unsigned_divisions: usize,
     /// Uniform buffer words read: (set, binding, byte offset).
     uniform_reads: std::collections::BTreeSet<(u32, u32, u32)>,
     /// The uniform buffer variables, with their set and binding.
@@ -2118,6 +2122,8 @@ impl Machine {
             notes: Vec::new(),
             #[cfg(test)]
             physical_reads: 0,
+            #[cfg(test)]
+            unsigned_divisions: 0,
             uniform_reads: std::collections::BTreeSet::new(),
             page_table: {
                 let at = echora_shader_abi::PUSH_PAGE_TABLE_OFFSET as usize;
@@ -2352,6 +2358,8 @@ impl Machine {
             images: shared.images,
             #[cfg(test)]
             physical_reads: shared.physical_reads,
+            #[cfg(test)]
+            unsigned_divisions: shared.unsigned_divisions,
             uniform_reads: shared.uniform_reads,
             unmapped_pages: shared.unmapped_pages,
             mesh_outputs: shared.mesh_outputs,
@@ -3505,6 +3513,10 @@ impl Machine {
                     continue;
                 }
                 _ => {}
+            }
+            #[cfg(test)]
+            if opcode == op::U_DIV {
+                shared.unsigned_divisions += 1;
             }
             // Instructions with a result.
             let (ty, id, args) = (operands[0], operands[1], &operands[2..]);
@@ -9519,6 +9531,26 @@ mod tests {
                 ..Inputs::default()
             };
             let original = (vertex * stride) as usize;
+            if layout == L::Packed111110 {
+                // Zero, subnormal limits, normal limits, infinity and NaN.
+                // Give each channel a different mantissa and compare bits.
+                for exponent in [0u32, 1, 15, 30, 31] {
+                    for fraction in [0, 1, 31] {
+                        let r = (exponent << 6) | (fraction * 2);
+                        let g = r | 1;
+                        let b = (exponent << 5) | fraction;
+                        let packed = (r | (g << 11) | (b << 22)).to_le_bytes();
+                        inputs.memory.get_mut(&page).unwrap()[original..original + 4]
+                            .copy_from_slice(&packed);
+                        let report = machine.simulate(&inputs);
+                        assert!(report.problems.is_empty(), "{:?}", report.problems);
+                        let got =
+                            [0, 1, 2, 3].map(|n| report.invocations[0][&registers[&n]][0] as u32);
+                        assert_eq!(got, expected(format, &packed));
+                    }
+                }
+                inputs.memory.insert(page, data[..4096].to_vec());
+            }
             let both = [page, next_page];
             for (at, pages, stream_stride) in [
                 (original, both, stride),
@@ -9646,10 +9678,22 @@ mod tests {
             ]),
             ..Inputs::default()
         };
-        let report = machine.simulate(&inputs);
-        let at = (3 * stride) as usize;
-        let expected = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
-        assert_eq!(report.invocations[0][&registers[&0]][0] as u32, expected);
+        // Divisor zero uses VertexIndex, one uses InstanceIndex directly.
+        for (divisor, element, divisions) in
+            [(0, 9, 0), (1, 7, 0), (2, 4, 1), (3, 3, 1), (u32::MAX, 2, 1)]
+        {
+            let entry = VertexAttribute {
+                divisor,
+                ..attribute
+            };
+            inputs.memory.insert(table, entry.to_bytes().to_vec());
+            let report = machine.simulate(&inputs);
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            let at = (element * stride) as usize;
+            let expected = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+            assert_eq!(report.invocations[0][&registers[&0]][0] as u32, expected);
+            assert_eq!(report.unsigned_divisions, divisions, "divisor {divisor}");
+        }
 
         // Only one page is in the table. The low or high half of a
         // straddling word can still be visible. Never wrap to page zero.

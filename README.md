@@ -179,6 +179,9 @@ Changing the table every draw gave similar timings to the previous build.
 now share one page table setup. Inputs crossing the end of the address
 space no longer read unrelated data from page zero.
 
+The vertex shader [skips integer division](docs/research.md#skipping-division-for-direct-vertex-inputs)
+for inputs that advance once per vertex or once per instance.
+
 An earlier [vertex input experiment](docs/research.md#reusing-vertex-input-tables)
 sped up setup in isolation. The forest held at 21.88 FPS and the room
 fell to 22.61 FPS, so we reverted the experiment.
