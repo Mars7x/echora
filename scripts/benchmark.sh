@@ -150,6 +150,9 @@ resolved = nvn.get("texture_address_resolutions")
 retained = nvn.get("texture_address_retained_hits")
 if resolved is not None and retained is not None:
     print(f"Texture addresses resolved {resolved:,}, repeat resolutions avoided {retained:,}")
+single = notes.get("stat: texture lookups covered by one virtual mapping")
+if single is not None:
+    print(f"Texture lookups covered by one virtual mapping {single:,}")
 lookups = notes.get("stat: shared span index lookups")
 reused = notes.get("stat: draw input write lookups reused")
 if lookups is not None and reused is not None:

@@ -660,6 +660,7 @@ pub struct Backend {
     /// The present during which each cached texture's sample last matched:
     /// within one frame a texture is sampled once, not on every draw.
     texture_checked: HashMap<u64, u64>,
+    single_mapping_textures: std::cell::Cell<u64>,
     /// The largest image extent the host GPU supports.
     max_extent: u32,
     /// Byte ranges (from the storage start) of cached uploads that
@@ -1138,6 +1139,7 @@ impl Backend {
             textures: HashMap::default(),
             pending_texel_releases: Default::default(),
             texture_checked: HashMap::default(),
+            single_mapping_textures: Default::default(),
             dirty: HashMap::default(),
             storage_hashes: HashMap::default(),
             cached_texture_ranges: None,
@@ -1637,6 +1639,10 @@ impl Backend {
         notes.insert(
             "stat: draw input write lookups reused".into(),
             self.input_write_hits.get(),
+        );
+        notes.insert(
+            "stat: texture lookups covered by one virtual mapping".into(),
+            self.single_mapping_textures.get(),
         );
         if let Ok(index) = self.shared_guest_index.try_borrow() {
             let [lookups, walked] = index.walks.get();
@@ -2507,6 +2513,7 @@ impl Nvn {
             backend.projection_counts.set([0; 4]);
             backend.shared_guest_index.get_mut().walks.set([0; 2]);
             backend.input_write_hits.set(0);
+            backend.single_mapping_textures.set(0);
         }
     }
 
@@ -5227,6 +5234,11 @@ impl Nvn {
             if offset >= end {
                 break;
             }
+            // The mapping's virtual length is known even before resolving
+            // its physical pool. Skip earlier mappings that end at the start.
+            if offset <= start && start - offset >= mapping.x[2] {
+                continue;
+            }
             let Some(range) = self.virtual_mapping_storage(mapping) else {
                 continue;
             };
@@ -5234,6 +5246,15 @@ impl Nvn {
             let right = end.min(offset + (range.end - range.start));
             if left >= right {
                 continue;
+            }
+            // MapVirtual splits overlapping registrations, so no later
+            // mapping can contribute when this one covers the whole request.
+            if left == start && right == end {
+                if let Some(backend) = &self.gpu {
+                    let count = &backend.single_mapping_textures;
+                    count.set(count.get() + 1);
+                }
+                return Ok(TextureBacking::linear(range.start + (start - offset), size));
             }
             let physical = range.start + (left - offset)..range.start + (right - offset);
             if let Some((last_offset, last)) = pieces.last_mut()
@@ -17030,6 +17051,7 @@ mod target_tests {
 
     #[test]
     fn virtual_texture_uploads_follow_each_mapping_and_its_flushes() {
+        use super::TextureBacking;
         let Some((mut nvn, mut memory, base, texture)) = texture_cache_fixture(0x24) else {
             return;
         };
@@ -17074,6 +17096,21 @@ mod target_tests {
             &mut guest,
             [physical_pool, 0x40_000, 0x2000, 0x1000],
         );
+        let backing =
+            |nvn: &Nvn, start, size| nvn.texture_backing(&args([virtual_pool, start, 0, 0]), size);
+        assert_eq!(
+            backing(&nvn, 0x2100, 0xf00).unwrap(),
+            TextureBacking::linear(base + 0x40_100, 0xf00)
+        );
+        assert!(backing(&nvn, 0x1000, 0x1000).is_err());
+        assert_eq!(
+            backing(&nvn, 0x1fff, 2).unwrap(),
+            TextureBacking::Virtual {
+                size: 2,
+                pieces: vec![(1, base + 0x40_000..base + 0x40_001)],
+            }
+        );
+        assert_eq!(nvn.gpu.as_ref().unwrap().single_mapping_textures.get(), 1);
         let red = [255, 0, 0, 255];
         let green = [0, 255, 0, 255];
         let blue = [0, 0, 255, 255];
@@ -17191,6 +17228,10 @@ mod target_tests {
             &mut nvn,
             &mut guest,
             [physical_pool, 0x2000, 0x2000, 0x1000],
+        );
+        assert_eq!(
+            backing(&nvn, 0x2100, 0xf00).unwrap(),
+            TextureBacking::linear(base + 0x2100, 0xf00)
         );
         let texels = upload(&mut nvn, &mut guest);
         assert_eq!(texels[..4], [0; 4]);

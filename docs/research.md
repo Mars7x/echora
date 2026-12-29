@@ -3030,6 +3030,38 @@ submissions or sync timeouts. None of the 2,400 captures triggered the
 blackout or tile flash checks. The largest forest dip again occurred
 at present 3,888. Both checkpoint checksums matched.
 
+### Textures inside a single virtual mapping
+
+A forest diagnostic counted 130,512 virtual texture storage lookups
+and 130,512 physical mapping checks in the measured window. This gave
+little reason to build another index. Each lookup used to allocate a
+list on its first matching piece, then convert the list back to a
+linear range when that piece covered the texture.
+
+The lookup now checks the requested end against the pool size, skips
+mappings ending at or before the requested start and resolves the live
+physical allocation. A single mapping covering the request can return
+the linear range immediately. MapVirtual splits older mappings on
+overlap. The segmented path still merges adjacent pieces and preserves
+gaps. The Radeon test checks a nonzero offset ending at a mapping
+boundary, an unmapped page, a two-byte read crossing a gap and the new
+physical address after remapping.
+
+With page checks and capture enabled as in the preceding runs, the
+benchmark counted each lookup that avoided allocating the list.
+
+| Route | Lists avoided | FPS | p95 ms | Replay ms/frame | Tables checked |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 130,567 | 22.239 | 62.968 | 29.759 | 925 of 925 |
+| Room | 255,046 | 23.332 | 47.312 | 20.704 | 1,603 of 1,603 |
+
+The earlier runs measured 22.304 and 23.303 FPS respectively. This
+change removed 385,613 allocations without a measurable speedup on
+either route. Both runs finished without device loss, skipped work,
+stale submissions or sync timeouts. The 2,400 thumbnails showed no
+blackouts or tile flashes under the existing tests. The saves retained
+their checksums. Every interval still exceeded 16.67 ms.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

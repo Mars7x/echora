@@ -74,6 +74,7 @@ with open("synthetic report.json", "w") as f:
             "stat: replay deferred mapped uniform reads": 1817,
             "stat: replay thread us": 34_500_000,
             "stat: replay thread pieces": 279_328,
+            "stat: texture lookups covered by one virtual mapping": 123_456,
             "stat: shared span index lookups": 8_300_000,
             "stat: draw input write lookups reused": 6_400_000,
             "stat: submissions": 2_000,
@@ -147,6 +148,7 @@ grep -Fxq 'Draw phase binding textures 1.000 ms/frame' output
 grep -Fxq 'Renderer phase commands 0.500 ms/frame' output
 grep -Fxq 'Submission slot reuse 1.803 s over the measured window' output
 grep -Fxq 'Slot reuse breakdown 0.000 s submitter, 1.690 s fence, 0.113 s other' output
+grep -Fxq 'Texture lookups covered by one virtual mapping 123,456' output
 grep -Fxq 'Shared span searches 8,300,000, draw input write checks reused 6,400,000' output
 grep -Fxq 'Memory pool wait 0.000 s over the measured window' output
 grep -Fxq 'Texture addresses resolved 1,024, repeat resolutions avoided 3,072' output

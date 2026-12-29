@@ -75,6 +75,12 @@ reduced time per submission by 12% in a forest comparison with matching
 memory range counts. The two forest runs with this placement averaged
 22.37 FPS. The room reached 23.59 FPS. Overall frame rates changed little.
 
+[Textures inside a single virtual mapping](docs/research.md#textures-inside-a-single-virtual-mapping)
+now skip a temporary allocation. Both Radeon routes together avoided
+385,613 allocations. With page checks and frame capture enabled, the
+forest ran at **22.24 FPS** and the room at **23.33 FPS**, close to the
+previous diagnostic runs.
+
 [Reusing draw input write checks](docs/research.md#reusing-draw-input-write-checks)
 avoided 43–45% of shared memory range searches. Two runs per route
 measured **22.45–22.52 FPS in the forest** and **23.59–23.72 FPS in the post-cutscene

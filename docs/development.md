@@ -360,6 +360,12 @@ Texture checks can run during replay, and several workers can wait at
 once. Compare each counter across runs of the same length. Adding them
 would count some time more than once.
 
+The virtual mapping line counts texture storage lookups that fit in one
+live virtual mapping. Each avoids building a temporary vector of physical
+ranges. A texture may have several lookups per frame. Direct physical
+pools and contiguous ranges assembled from multiple mappings are excluded.
+The counter resets at `ECHORA_PROFILE_FROM`.
+
 The shared span line shows searches for guest ranges overlapping file
 mappings and draw input checks that reused a previous result. Searches
 include callers outside draw preparation. The two counters together
