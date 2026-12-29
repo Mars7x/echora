@@ -112,6 +112,17 @@ pub struct VertexStream {
 }
 
 impl VertexStream {
+    /// Reservation and recording must agree even when only the local copy
+    /// is usable. Flushing between uploads would invalidate this draw's set.
+    fn guest_source(&self, has_reader: bool) -> Option<(u64, usize)> {
+        self.guest.filter(|&(_, length)| has_reader && length != 0)
+    }
+
+    fn upload_len(&self, has_reader: bool) -> usize {
+        self.guest_source(has_reader)
+            .map_or(self.data.len(), |(_, length)| length)
+    }
+
     /// The stream's length in bytes.
     pub fn len(&self) -> usize {
         self.guest.map_or(self.data.len(), |(_, length)| length)
@@ -196,6 +207,9 @@ pub(crate) struct GraphicsState {
     index: Option<((vk::Buffer, u64), vk::IndexType)>,
     // Dynamic vertex input remains set across shader object bindings.
     vertex_input: Option<VertexInput>,
+    // Immutable table bytes in this command buffer's upload ring.
+    fetch_entries: Vec<echora_shader_abi::VertexAttribute>,
+    fetch_address: u64,
     /// At least one draw in this submission may write mapped guest memory.
     pub(crate) guest_writes: bool,
     // Per-draw working space, kept to reuse its allocations.
@@ -244,6 +258,8 @@ impl GraphicsState {
         self.blends.clear();
         self.guest_writes = false;
         self.vertex_input = None;
+        self.fetch_entries.clear();
+        self.fetch_address = 0;
         self.index = None;
         self.reset_program_bindings();
     }
@@ -1483,7 +1499,7 @@ impl Renderer {
         bytes += draw
             .streams
             .iter()
-            .map(|stream| stream.len() as u64 + 16)
+            .map(|stream| stream.upload_len(draw.read_guest.is_some()) as u64 + 16)
             .sum::<u64>();
         bytes += match &draw.indices {
             Indices::None => 0,
@@ -1492,7 +1508,11 @@ impl Renderer {
             Indices::Shared { .. } => 0,
         };
         let vertex_fetch_bytes = draw.vertex_fetch.len() as u64 * 32;
-        bytes += vertex_fetch_bytes + 256;
+        // Reserve even on a potential hit. A submission here invalidates
+        // the previous table, and the new slot must have room to upload it.
+        if vertex_fetch_bytes != 0 {
+            bytes += vertex_fetch_bytes + 32;
+        }
         if matches!(draw.mesh, Some(MeshGroups::Indirect { .. })) {
             bytes += 32;
         }
@@ -1648,8 +1668,11 @@ impl Renderer {
         scratch.vertex_buffers.clear();
         scratch.vertex_offsets.clear();
         for stream in &draw.streams {
-            let (buffer, offset) = match (stream.guest, draw.read_guest) {
-                (Some((guest, length)), Some(read)) if length > 0 => {
+            let (buffer, offset) = match (
+                stream.guest_source(draw.read_guest.is_some()),
+                draw.read_guest,
+            ) {
+                (Some((guest, length)), Some(read)) => {
                     self.ring_upload_with(length as u64, 16, |bytes| read(guest, bytes))?
                 }
                 _ => self.ring_upload(&stream.data, 16)?,
@@ -1825,21 +1848,26 @@ impl Renderer {
                 ..Default::default()
             };
             if !draw.vertex_fetch.is_empty() {
-                let (buffer, offset) = self.ring_upload_with(vertex_fetch_bytes, 256, |ring| {
-                    for (entry, attribute) in ring
-                        .as_chunks_mut::<32>()
-                        .0
-                        .iter_mut()
-                        .zip(&draw.vertex_fetch)
-                    {
-                        *entry = attribute.to_bytes();
-                    }
-                    Ok(())
-                })?;
-                fetch.table = self
-                    .buffer_address(buffer)
-                    .ok_or("vertex pulling needs buffer device addresses")?
-                    + offset;
+                if self.graphics.fetch_entries != draw.vertex_fetch {
+                    let (buffer, offset) =
+                        self.ring_upload_with(vertex_fetch_bytes, 32, |ring| {
+                            for (entry, attribute) in ring
+                                .as_chunks_mut::<32>()
+                                .0
+                                .iter_mut()
+                                .zip(&draw.vertex_fetch)
+                            {
+                                *entry = attribute.to_bytes();
+                            }
+                            Ok(())
+                        })?;
+                    self.graphics.fetch_address = self
+                        .buffer_address(buffer)
+                        .ok_or("vertex pulling needs buffer device addresses")?
+                        + offset;
+                    self.graphics.fetch_entries.clone_from(&draw.vertex_fetch);
+                }
+                fetch.table = self.graphics.fetch_address;
                 let count = draw
                     .vertex_fetch
                     .len()
@@ -2332,17 +2360,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stream_reservation_uses_the_selected_source() {
+        let mut stream = VertexStream {
+            data: vec![0; 4096],
+            guest: Some((0x1000, 16)),
+            ..Default::default()
+        };
+        assert_eq!(stream.upload_len(false), 4096);
+        assert_eq!(stream.upload_len(true), 16);
+        stream.guest = Some((0x1000, 0));
+        assert_eq!(stream.upload_len(true), 4096);
+        stream.guest = None;
+        assert_eq!(stream.upload_len(true), 4096);
+    }
+
+    #[test]
     fn a_triangle_draws_with_a_uniform_color() {
-        triangle(false);
+        triangle(false, false);
     }
 
     #[test]
     #[ignore = "manual indexed draw recording benchmark"]
     fn indexed_draw_recording_cost() {
-        triangle(true);
+        triangle(true, false);
     }
 
-    fn triangle(benchmark: bool) {
+    #[test]
+    #[ignore = "manual vertex table upload benchmark"]
+    fn vertex_table_recording_cost() {
+        triangle(true, true);
+    }
+
+    fn triangle(benchmark: bool, pulled: bool) {
         let Ok(gpu) = Gpu::new() else {
             assert!(!benchmark, "benchmark requires Vulkan");
             return; // No device (CI).
@@ -2494,6 +2543,13 @@ pub(crate) mod tests {
             offset: 0,
             kind: vk::IndexType::UINT16,
         };
+        if pulled {
+            assert!(renderer.gpu.buffer_device_address);
+            verify_pulled_vertex_positions(&mut renderer, draw, true);
+            indices.destroy(&renderer.gpu.device);
+            renderer.destroy_program(program).unwrap();
+            return;
+        }
         if benchmark {
             for pass in 0..11 {
                 renderer.draw(&draw).unwrap();
@@ -2511,8 +2567,11 @@ pub(crate) mod tests {
             renderer.destroy_program(program).unwrap();
             return;
         }
+        // Without a reader even a huge guest range uses the local positions.
+        draw.streams[0].guest = Some((0x1000, 128 << 20));
         renderer.draw(&draw).unwrap();
         let allocated = renderer.descriptor_usage();
+        draw.streams[0].guest = None;
         renderer.draw(&draw).unwrap();
 
         draw.fixed.scissor = [0, 0, 1, 4];
@@ -2792,7 +2851,7 @@ pub(crate) mod tests {
             verify_deferred_queries(&mut renderer, &draw);
             verify_completed_counts(&mut renderer, &draw);
             draw.fixed.scissor = scissor;
-            verify_pulled_vertex_positions(&mut renderer, draw);
+            verify_pulled_vertex_positions(&mut renderer, draw, false);
         }
         renderer.destroy_program(partial).unwrap();
         renderer.destroy_program(alternate).unwrap();
@@ -2917,7 +2976,7 @@ pub(crate) mod tests {
         renderer.flush().unwrap();
     }
 
-    fn verify_pulled_vertex_positions(renderer: &mut Renderer, draw: Draw<'_>) {
+    fn verify_pulled_vertex_positions(renderer: &mut Renderer, draw: Draw<'_>, benchmark: bool) {
         use echora_shader::compute::Layout;
         use echora_shader::decode::{Instruction, Op, Pred, Reg};
         use echora_shader_abi::{
@@ -3035,6 +3094,35 @@ pub(crate) mod tests {
             .create_program_specialized(program.stages.clone(), &specialization)
             .unwrap();
         draw.program = &aligned_program;
+        if benchmark {
+            draw.vertex_fetch.resize(7, Default::default());
+            for change in [false, true] {
+                for pass in 0..11 {
+                    renderer.draw(&draw).unwrap();
+                    let before = renderer.staged_upload_bytes;
+                    let start = std::time::Instant::now();
+                    for i in 0..1024 {
+                        if change {
+                            draw.vertex_fetch[0].size = bytes.len() as u32 + (i & 1) * 16;
+                        }
+                        renderer.draw(&draw).unwrap();
+                    }
+                    let elapsed = start.elapsed();
+                    let staged = renderer.staged_upload_bytes - before;
+                    renderer.flush().unwrap();
+                    if pass > 0 {
+                        println!(
+                            "changed {change} ns {} bytes {}",
+                            elapsed.as_nanos() / 1024,
+                            staged / 1024
+                        );
+                    }
+                }
+            }
+            renderer.destroy_program(aligned_program).unwrap();
+            renderer.destroy_program(program).unwrap();
+            return;
+        }
         let aligned_pixels = render(renderer, &draw);
         assert_eq!(
             aligned_pixels
@@ -3058,7 +3146,28 @@ pub(crate) mod tests {
         renderer.flush().unwrap();
         let before = barriers(renderer);
         renderer.draw(&draw).unwrap();
+        let table = renderer.graphics.fetch_address;
+        assert_ne!(table, 0);
+        let staged = renderer.staged_upload_bytes;
+        draw.first_instance = 1;
+        renderer.draw(&draw).unwrap();
+        let repeated = renderer.staged_upload_bytes - staged;
+        assert_eq!(renderer.graphics.fetch_address, table);
+        // Changing only the bound length still requires a fresh table.
+        let staged = renderer.staged_upload_bytes;
+        draw.vertex_fetch[0].size += 16;
+        renderer.draw(&draw).unwrap();
+        assert_ne!(renderer.graphics.fetch_address, table);
+        assert_eq!(renderer.staged_upload_bytes - staged, repeated + 32);
         renderer.flush().unwrap();
+        assert!(renderer.graphics.fetch_entries.is_empty());
+        assert_eq!(renderer.graphics.fetch_address, 0);
+        let staged = renderer.staged_upload_bytes;
+        renderer.draw(&draw).unwrap();
+        assert_eq!(renderer.staged_upload_bytes - staged, repeated + 32);
+        renderer.flush().unwrap();
+        draw.first_instance = 0;
+        draw.vertex_fetch[0].size -= 16;
         assert_eq!(barriers(renderer), before);
 
         // SAFETY: the physical device belongs to the live instance.

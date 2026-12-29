@@ -1752,6 +1752,40 @@ skipped GPU operations, stale submissions and sync timeouts. Both
 checkpoint checksums matched. The experimental runner SHA-256 was
 `fd000e74ed2e4c05d04dda2c9bbfeebbbf3f671bd9017d2157d11f72c79923f6`.
 
+### Reusing vertex uploads
+
+When two draws use identical vertex fetch entries, the renderer now
+reuses the table already in the current command buffer’s upload ring.
+The comparison includes guest addresses, strides, divisors, formats,
+sizes and reserved words. Each draw supplies its own first instance.
+A submission clears the cached address and entries. Space for a fresh
+table is reserved before checking for reuse because that reservation
+can itself cause a submission. Each entry is 32 bytes and new tables
+start on a 32-byte boundary.
+
+We [timed draw recording](development.md#timing-vertex-table-uploads)
+on Lavapipe with seven entries and one position attribute. These are
+medians of ten timed batches per run, then medians over 12 pairs in
+alternating order. Each batch times 1,024 draws. The final flush is
+outside the timer.
+
+| Table | Previous ns per draw | Revised ns per draw | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Unchanged | 5,033 | 4,787 | 11 of 12 |
+| Alternating stream size | 5,007 | 5,013 | 6 of 12 |
+
+The unchanged case staged about 34 bytes per draw including uniforms,
+down from 256. The alternating case still staged 256 bytes. The earlier
+forest profile counted matching input state snapshots, which can still
+produce different table entries. The gameplay reuse rate is unknown.
+
+Fixed vertex streams also had a reservation mismatch. With no guest
+reader, the triangle test supplied a 128 MiB guest range but only 32
+bytes of local positions. The renderer rejected the draw as too large
+despite using the local bytes. In the other direction, reserving too
+little could force a flush between uploads. Both steps now select the
+same source. We have no evidence linking this case to the Radeon fault.
+
 ### Reading vertex data once
 
 The vertex shader used to fetch each component separately. Components

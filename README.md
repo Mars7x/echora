@@ -125,6 +125,9 @@ average barely changed. All 4,800 measured intervals exceeded 16.67 ms.
 A four-component, 32-bit floating-point position at an odd address takes
 five data reads instead of eight in the shader simulator. Gameplay
 timings for this change are pending.
+[Reusing an unchanged vertex table within a submission](docs/research.md#reusing-vertex-uploads)
+cut CPU recording time by 4.9% for repeated draws on software Vulkan.
+Changing the table every draw gave similar timings to the previous build.
 
 An earlier [vertex input experiment](docs/research.md#reusing-vertex-input-tables)
 sped up setup in isolation. The forest held at 21.88 FPS and the room

@@ -73,6 +73,25 @@ in nanoseconds per draw. Each batch starts with one untimed draw, times
 1,024 more and flushes after the timer stops. Compare the medians across
 alternating runs. See the [recording results](research.md#repeated-indexed-draws).
 
+### Timing vertex table uploads
+
+Run the [vertex table comparison](research.md#reusing-vertex-uploads)
+with buffer device addresses enabled. Leave `ECHORA_SUBMIT_ITEMS`
+at its default in both builds. The first series uses the same seven
+entries throughout. The second changes the first entry’s size every
+draw. The test prints ns and staged bytes per draw.
+
+```sh
+cargo test --offline --locked --config 'profile.test.package.echora-gpu.opt-level=3' \
+  -p echora-gpu --lib vertex_table_recording_cost -- --ignored --nocapture
+```
+
+The triangle test above checks that changing only the first instance
+preserves the table address, changing a stream size requires a new
+upload and submitting the command buffer clears the cache. Run
+`cargo test -p echora-gpu --lib stream_reservation` to check local
+fallback data with a missing guest reader or a zero-length guest range.
+
 ### Testing descriptor pool recovery
 
 The triangle test simulates a full descriptor pool after the draw
