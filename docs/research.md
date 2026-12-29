@@ -3196,6 +3196,26 @@ in replay and had lower frame rates. The waits for earlier GPU reads
 can occur during replay, so adding those times would double count them.
 We removed the experiment and kept the 96-command limit.
 
+### Indirect counts in overlapping buffers
+
+Two GPU copies can cover the same guest address. The runtime checked
+whether either had newer bytes, then selected the first covering copy.
+On Lavapipe the selected buffer held a mesh count of 1 even though the
+other copy had received 3. This can change how much work runs.
+
+Echora now searches the sorted dirty ranges in each overlapping pool.
+When a single writer covers the binding, the runtime binds that exact
+allocation. If different copies supply different words, it gathers the
+requested range before choosing a shared or resident binding. This
+second path can wait for GPU completion.
+
+The [regression](development.md#testing-indirect-counts) reads the
+selected four-byte mesh count and twelve-byte compute grid back from
+Vulkan buffers. It verifies 3 and (3, 3, 3), then (5, 3, 3) when the
+first word comes from a separate writer. It does not establish which
+write wins if separate copies both claim newer data for the same word.
+The effect on Radeon stability and gameplay FPS remains unknown.
+
 ### Queued writes after shared draw and dispatch inputs
 
 When a command writes guest memory on the CPU, an earlier GPU command

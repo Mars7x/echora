@@ -11844,27 +11844,44 @@ impl Nvn {
         length: u64,
         on_shared: impl FnOnce(SharedRange),
     ) -> Result<Option<(vk::Buffer, u64)>, String> {
-        let range = guest..guest + length;
+        let range = guest
+            ..guest
+                .checked_add(length)
+                .ok_or("indirect argument range overflows")?;
         // A storage binding may have written to a temporary GPU buffer.
         // Its results must reach guest memory before choosing an argument
         // source, for draws and dispatches alike.
         self.resolve_copies(core, Some(range.clone()))?;
-        let copy_newer = self.gpu.as_ref().unwrap().resident.values().any(|pool| {
-            pool.contains(guest)
-                && pool
-                    .gpu_dirty
-                    .iter()
-                    .any(|dirty| dirty.start < range.end && range.start < dirty.end)
+        // Use the same mirror that established GPU ownership. A second
+        // first-match lookup can pick a stale alias of the argument bytes.
+        let mut writers = self.gpu.as_ref().unwrap().resident.values().filter(|pool| {
+            pool.base < range.end
+                && guest < pool.base + pool.size
+                && ranges_overlap(&pool.gpu_dirty, &range)
         });
-        if !copy_newer {
-            if let Some((buffer, offset, span)) = self.shared_input(guest, length)? {
-                on_shared(span);
-                self.gpu
-                    .as_mut()
-                    .unwrap()
-                    .stat("stat: indirect arguments read in place", 1);
-                return Ok(Some((buffer, offset)));
+        if let Some(pool) = writers.next() {
+            if pool.base <= guest && range.end <= pool.base + pool.size && writers.next().is_none()
+            {
+                return self
+                    .bind_resident_allocation(core, guest, length, false, pool.allocation())
+                    .map(Some);
             }
+            // Separate bindings can produce different words of a grid.
+            // Publish those words before reading through another alias.
+            self.resolve_resident(core, Some(range.clone()))?;
+            self.gpu_invalidate(range, None);
+            self.gpu
+                .as_mut()
+                .unwrap()
+                .stat("stat: indirect arguments gathered across mirrors", 1);
+        }
+        if let Some((buffer, offset, span)) = self.shared_input(guest, length)? {
+            on_shared(span);
+            self.gpu
+                .as_mut()
+                .unwrap()
+                .stat("stat: indirect arguments read in place", 1);
+            return Ok(Some((buffer, offset)));
         }
         self.resident_pool_binding(core, guest, length)
     }
@@ -11902,16 +11919,7 @@ impl Nvn {
             .resident
             .values()
             .find(|pool| pool.base <= guest && guest + length <= pool.base + pool.size)
-            .map(|pool| {
-                let flags = if pool.uncached {
-                    2
-                } else if pool.host_visible {
-                    4
-                } else {
-                    0
-                };
-                (pool.base, pool.size, flags)
-            });
+            .map(ResidentPool::allocation);
         let Some((base, size, flags)) = known.or_else(|| {
             self.memory_pools
                 .iter()
@@ -15080,6 +15088,17 @@ struct ResidentPool {
 }
 
 impl ResidentPool {
+    fn allocation(&self) -> (u64, u64, u64) {
+        let flags = if self.uncached {
+            2
+        } else if self.host_visible {
+            4
+        } else {
+            0
+        };
+        (self.base, self.size, flags)
+    }
+
     /// A finished `NVNcounterData` can be recovered from the same 64-bit
     /// sum the resolve pass wrote to the destination. Never synthesize
     /// partial reports or read expired entries from the history ring.
@@ -15112,10 +15131,6 @@ impl ResidentPool {
                 reports.remove(&at);
             }
         }
-    }
-
-    fn contains(&self, guest: u64) -> bool {
-        (self.base..self.base + self.size).contains(&guest)
     }
 }
 
@@ -24029,6 +24044,105 @@ mod replay_input_wait_tests {
             .state
             .insert("GpuAddress".into(), args([address, 0, 0, 0]));
         Some((nvn, memory, base, address))
+    }
+
+    #[test]
+    fn indirect_arguments_follow_the_writing_mirror_across_aliases() {
+        let Some((mut nvn, mut memory, base, _)) = counter_fixture(0x24) else {
+            return;
+        };
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let guest = base + 8192;
+        // Both mirrors initially contain one group. Supply the new
+        // counts through the alias that a first-match search skips.
+        let mut bindings = Vec::new();
+        for start in [base, base + 4096] {
+            let binding = nvn
+                .bind_resident_allocation(
+                    &mut core,
+                    guest,
+                    12,
+                    true,
+                    (start, 16384 - (start - base), 0x24),
+                )
+                .unwrap();
+            nvn.gpu
+                .as_mut()
+                .unwrap()
+                .renderer
+                .fill_resident(start, guest - start, 12, 1)
+                .unwrap();
+            bindings.push((start, binding));
+        }
+        let backend = nvn.gpu.as_mut().unwrap();
+        let first = *backend.resident.keys().next().unwrap();
+        let writer = bindings.iter().find(|(key, _)| *key != first).unwrap().0;
+        backend
+            .renderer
+            .fill_resident(writer, guest - writer, 12, 3)
+            .unwrap();
+        backend
+            .resident
+            .get_mut(&writer)
+            .unwrap()
+            .gpu_dirty
+            .push(guest..guest + 12);
+        backend.dirty_removals += 1;
+        let read = |nvn: &mut Nvn, core: &mut Guest, length| {
+            let bound = nvn
+                .indirect_arguments(core, guest, length, |_| unreachable!())
+                .unwrap()
+                .unwrap();
+            let key = bindings
+                .iter()
+                .find(|(_, binding)| *binding == bound)
+                .unwrap()
+                .0;
+            nvn.gpu
+                .as_mut()
+                .unwrap()
+                .renderer
+                .read_resident(key, bound.1, length)
+                .unwrap()
+        };
+        let tokens = [4, 12].map(|length| read(&mut nvn, &mut core, length));
+        let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
+        renderer.flush().unwrap();
+        let bytes = renderer.take_reads(&tokens);
+        assert_eq!(bytes[&tokens[0]], 3u32.to_le_bytes());
+        assert_eq!(bytes[&tokens[1]], [3u32.to_le_bytes(); 3].as_flattened());
+
+        // The first mirror now supplies x, the second supplies y and z.
+        let backend = nvn.gpu.as_mut().unwrap();
+        backend
+            .renderer
+            .fill_resident(first, guest - first, 4, 5)
+            .unwrap();
+        backend
+            .resident
+            .get_mut(&first)
+            .unwrap()
+            .gpu_dirty
+            .push(guest..guest + 4);
+        backend.resident.get_mut(&writer).unwrap().gpu_dirty[0].start += 4;
+        backend.dirty_removals += 1;
+        let token = read(&mut nvn, &mut core, 12);
+        let backend = nvn.gpu.as_mut().unwrap();
+        assert_eq!(
+            backend.stat_value("stat: indirect arguments gathered across mirrors"),
+            1
+        );
+        let renderer = &mut backend.renderer;
+        renderer.flush().unwrap();
+        assert_eq!(
+            renderer.take_reads(&[token])[&token],
+            [5u32, 3, 3].map(u32::to_le_bytes).as_flattened()
+        );
     }
 
     #[test]

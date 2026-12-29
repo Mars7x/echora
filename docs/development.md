@@ -165,6 +165,16 @@ moving scene with image capture disabled.
 | `ECHORA_PC_STACKS=LO-HI` | Record up to 16 frames per sample for guest PCs in the hexadecimal range `LO <= PC < HI`. The report lists the 32 most frequent chains in `pc_stacks`. The first two entries are the sampled PC and link register, followed by saved return addresses. |
 | `ECHORA_PC_SAMPLES_FROM=N` | Sample guest PCs and stacks only from presented frame N on. Every sixteenth host boundary contributes 16 hits. These counts do not measure elapsed time. |
 
+## Testing indirect counts
+
+Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib indirect_arguments_follow`
+with Vulkan available. It checks the selected buffer and offset by reading
+the count bytes back for [overlapping allocations](research.md#indirect-counts-in-overlapping-buffers).
+The test skips without a GPU backend. In gameplay reports,
+`stat: indirect arguments gathered across mirrors` counts requests
+that needed a readback because no single writer supplied the whole
+binding or more than one mirror had pending writes.
+
 ## Testing visibility counter order
 
 Run `cargo test -p echora-gpu --lib pending_reports_precede` with a
