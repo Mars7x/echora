@@ -1064,7 +1064,7 @@ pub struct Nvn {
     pool_inputs: u64,
     /// Texture binds that changed a stage's bound handle, by NVN stage.
     #[serde(skip)]
-    stage_binds: FastMap<u64, u64>,
+    stage_binds: StageChanges,
     /// Each NVN stage's resolved texture pool entries. Draws share the
     /// list when its bindings still name the same resources.
     #[serde(skip)]
@@ -1502,10 +1502,37 @@ impl SlotBinding {
 /// shown in draw dumps. Keep a single copy even for array binds.
 pub type TextureBindings = StageBindings<[u64; 3]>;
 
+const INLINE_STAGES: usize = 8;
+
+/// Keep the texture pool invalidation counters indexed like the bindings.
+#[derive(Debug, Default)]
+struct StageChanges {
+    stages: [u64; INLINE_STAGES],
+    extended: FastMap<u64, u64>,
+}
+
+impl StageChanges {
+    fn add(&mut self, stage: u64, count: u64) {
+        if stage < INLINE_STAGES as u64 {
+            self.stages[stage as usize] += count;
+        } else {
+            *self.extended.entry(stage).or_default() += count;
+        }
+    }
+
+    fn count(&self, stage: u64) -> u64 {
+        if stage < INLINE_STAGES as u64 {
+            self.stages[stage as usize]
+        } else {
+            self.extended.get(&stage).copied().unwrap_or(0)
+        }
+    }
+}
+
 /// Resource bindings indexed by stage and slot.
 #[derive(Clone, Debug)]
 pub struct StageBindings<T> {
-    stages: [Vec<Option<T>>; 8],
+    stages: [Vec<Option<T>>; INLINE_STAGES],
     extended: BTreeMap<(u64, u64), T>,
 }
 
@@ -6484,7 +6511,7 @@ impl Nvn {
     fn bind_texture(&mut self, stage: u64, slot: u64, args: [u64; 3]) {
         let old = self.render.bound_textures.insert((stage, slot), args);
         if old.is_none_or(|previous| previous[0] != args[0]) {
-            *self.stage_binds.entry(stage).or_default() += 1;
+            self.stage_binds.add(stage, 1);
         }
     }
 
@@ -6596,7 +6623,7 @@ impl Nvn {
                 .bound_textures
                 .bind_handles(stage, command.x[2], values);
             if changed != 0 {
-                *self.stage_binds.entry(stage).or_default() += changed;
+                self.stage_binds.add(stage, changed);
             }
             return Ok(());
         }
@@ -14608,21 +14635,21 @@ mod tests {
         core.memory.write_u64(address + 8, 99).unwrap();
         nvn.execute_command(&command, &mut core).unwrap();
         assert_eq!(nvn.render.bound_textures.handle(1, 3), Some(&12));
-        assert_eq!(nvn.stage_binds[&1], 4);
+        assert_eq!(nvn.stage_binds.count(1), 4);
         command.captured.pop();
         assert!(nvn.execute_command(&command, &mut core).is_err());
         command.name = "nvnCommandBufferBindTexturesDeferred";
         nvn.execute_command(&command, &mut core).unwrap();
         nvn.execute_command(&command, &mut core).unwrap();
         assert_eq!(nvn.render.bound_textures.handle(1, 3), Some(&99));
-        assert_eq!(nvn.stage_binds[&1], 5);
+        assert_eq!(nvn.stage_binds.count(1), 5);
         command.x[4] = base + 8192 - 24;
         assert!(nvn.execute_command(&command, &mut core).is_err());
         assert_eq!(
             nvn.render.bound_textures.handles(1).collect::<Vec<_>>(),
             [0, 99, 13, 14]
         );
-        assert_eq!(nvn.stage_binds[&1], 5);
+        assert_eq!(nvn.stage_binds.count(1), 5);
         command.x[3] = 0;
         command.x[4] = u64::MAX;
         nvn.execute_command(&command, &mut core).unwrap();
@@ -14714,6 +14741,8 @@ mod tests {
         assert_eq!(bindings.handle(1, 128), Some(&4003));
         assert_eq!(bindings.handles(1).collect::<Vec<_>>(), [0, 4002, 4003]);
         assert_eq!(bindings.handles(7).collect::<Vec<_>>(), [9001]);
+        assert_eq!(nvn.stage_binds.count(7), 1);
+        assert_eq!(nvn.stage_binds.count(8), 0);
         let uniforms = &nvn.render.bound_uniforms;
         assert!(uniforms.get(1, 2).is_none());
         assert_eq!(uniforms.get(1, 3).unwrap().x[3..5], [0, 0]);
@@ -14726,6 +14755,21 @@ mod tests {
             .collect();
         assert!(named.contains(&"BindUniformBuffer/1/128"));
         assert!(named.contains(&"BindUniformBuffer/5/1"));
+    }
+
+    #[test]
+    fn texture_changes_are_independent_across_stage_boundaries() {
+        let mut nvn = Nvn::default();
+        for stage in [0, 7, 8, u64::MAX] {
+            assert_eq!(nvn.stage_binds.count(stage), 0);
+            nvn.bind_texture(stage, 0, [12, 0, 0]);
+            nvn.bind_texture(stage, 0, [12, 1, 2]);
+        }
+        nvn.bind_texture(8, 0, [0, 0, 0]);
+        assert_eq!(
+            [0, 7, 8, u64::MAX].map(|stage| nvn.stage_binds.count(stage)),
+            [1, 1, 2, 1]
+        );
     }
 
     #[test]
@@ -14757,7 +14801,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(nvn.stage_binds[&9], 2);
+        assert_eq!(nvn.stage_binds.count(9), 2);
         let mut named: Vec<_> = nvn
             .render
             .named_bindings()
@@ -15376,7 +15420,7 @@ mod tests {
             nvn.render.bound_storage.get(1, 2).unwrap().x,
             [0, 1, 2, 34, 4, 5]
         );
-        assert_eq!(nvn.stage_binds[&1], 2);
+        assert_eq!(nvn.stage_binds.count(1), 2);
         assert!(nvn.pending.is_empty());
     }
 

@@ -213,7 +213,12 @@ cargo test --offline --locked --config 'profile.test.package.echora-runtime.opt-
 
 The benchmark discards three warmups and prints ten timings in ns for
 a complete batch. It checks the last texture, buffer and scissor values.
-See [the comparison](research.md#single-slot-binding-replay).
+For a paired comparison, pin both binaries to the same CPU, alternate
+the order of builds and compare the medians of the ten timings.
+See [single-slot replay](research.md#single-slot-binding-replay) and
+[texture change tracking](research.md#tracking-texture-changes-by-stage).
+Run `cargo test -p echora-runtime --lib texture_changes_are_independent`
+to check that a change in one stage leaves other stages untouched.
 Run `cargo test -p echora-runtime --lib replay_resumes_mixed_bindings`
 with and without `ECHORA_NVN_PROFILE=1` to check both execution paths
 with a two-command budget.

@@ -4885,10 +4885,7 @@ impl Nvn {
             ),
             self.gpu_writes_now(),
             self.pool_inputs,
-            self.stage_binds
-                .get(&u64::from(stage))
-                .copied()
-                .unwrap_or(0),
+            self.stage_binds.count(u64::from(stage)),
         )
     }
 

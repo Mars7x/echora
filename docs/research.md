@@ -1986,6 +1986,26 @@ per-run medians fell from 1.194 to 0.996 ms per batch, with the revised
 path faster in every pair. The benchmark excludes draws and GPU waits.
 Gameplay FPS remains unmeasured on this build.
 
+### Tracking texture changes by stage
+
+A texture handle change tells replay to rebuild the cached texture pool
+entries for that shader stage. Looking up the counter used to require a
+hash table both when updating a binding and when checking the cached
+list. Stages 0 through 7 now use an array, matching their binding slots.
+Other stage IDs retain independent counters in a map. Rebinding the
+same handle with different trailing arguments leaves the counter alone.
+
+We ran the [mixed replay benchmark](development.md#timing-queued-bindings)
+on one CPU with the build order alternating over 25 pairs. The median
+of the per-run medians fell from 964,845 to 897,906 ns per batch
+(6.9%). The new build was faster in all 25 pairs. This measures the
+counter updates during replay. The benchmark has no draws, so it
+excludes the cache checks and gives no gameplay FPS estimate.
+
+A separate 25-pair run of the deferred array test below changed median
+times for 1, 4, 8, 16 and 32 handles from 48, 48, 51, 57 and 69 ns to
+47, 46, 49, 56 and 67 ns per command, respectively.
+
 ### Reading deferred binding arrays
 
 The forest and room profiles above counted 1,134,113 and 1,892,064
