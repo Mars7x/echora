@@ -268,6 +268,10 @@ restores the current binding. A single change among 1,024 slots took
 took 14–35% less CPU time on software Vulkan after removing two sorts.
 The effect on gameplay FPS remains unmeasured.
 
+[Restoring archived images](docs/research.md#decoding-archives-into-the-upload-ring)
+now avoids a full image copy on CPU-cached upload buffers. Three image
+sizes took 9–12% less CPU time to restore on software Vulkan.
+
 [Packed buffer lookups](docs/research.md#matching-overlapping-packed-ranges)
 now check the exact address selected by the shader when multiple
 imports cover the same bytes. Searches through gaps also stop earlier.

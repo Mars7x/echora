@@ -1156,12 +1156,29 @@ the number of bytes reaching a physical bus can be inferred from them.
 | `stat: ring readback bytes` | Bytes queued for the CPU through the ring. Includes captures and archive requests that may later be canceled. |
 | `stat: resident readback bytes` | Portion of ring readbacks from resident buffers. Packed batches count the requested ranges, including repeated ranges. |
 | `stat: target archive readback bytes` | Portion of ring readbacks requested for inactive targets, before compression. |
+| `stat: target archive bytes decoded in ring` | Restored bytes decoded directly into a CPU-cached staging buffer. These bytes still count as ring uploads. |
 | `stat: dma-buf bytes imported` | Size of successful Linux imports. Mapping the same pages twice counts twice. Sharing pages does not itself copy their contents. |
 
 The rows for resident data and archives are subsets of the ring totals.
 A pool flush only notifies the runtime about a range. A wait for
 copy-back can include previously queued GPU work. Check resident memory
 and paging separately when investigating a slowdown.
+
+#### Restoring archived images
+
+To reproduce the [archive restore timings](research.md#decoding-archives-into-the-upload-ring),
+run the following on a Vulkan device.
+
+```sh
+ECHORA_GPU=1 cargo test --offline --locked --config 'profile.test.package.echora-gpu.opt-level=3' \
+  -p echora-gpu --lib archive_restore_cost -- --ignored --nocapture
+```
+
+Check that the benchmark reports a cached upload ring. Each `restore`
+line gives decoded bytes and elapsed nanoseconds. Readback checks all
+pixels outside the timer. Run `failed_archive_decode` and
+`retiring_an_image` separately without `--ignored` for retry behavior
+and scaled image coverage.
 
 **GPU heap budgets**
 

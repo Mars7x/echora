@@ -1204,10 +1204,14 @@ impl Slot {
         alignment: u64,
         fill: impl FnOnce(&mut [u8]) -> Result<(), String>,
     ) -> Result<Option<(vk::Buffer, u64)>, String> {
+        let previous = self.ring_used;
         let Some(offset) = self.ring_place(size, alignment) else {
             return Ok(None);
         };
-        fill(self.ring.slice_mut(offset as usize, size as usize))?;
+        if let Err(error) = fill(self.ring.slice_mut(offset as usize, size as usize)) {
+            self.ring_used = previous;
+            return Err(error);
+        }
         Ok(Some((self.ring.buffer, offset)))
     }
 
@@ -6734,9 +6738,8 @@ impl Renderer {
         let started = std::time::Instant::now();
         let info = archived.info;
         let compressed_bytes = archived.compressed.len() as u64;
-        let bytes = zstd::bulk::decompress(&archived.compressed, archived.decoded_bytes)
-            .map_err(|error| error.to_string())?;
-        let decode_us = started.elapsed().as_micros() as u64;
+        let decoded_bytes = archived.decoded_bytes;
+        let compressed = archived.compressed.clone();
         let target = self.create_target(
             info.width,
             info.height,
@@ -6747,7 +6750,32 @@ impl Renderer {
         )?;
         self.register_views(&target);
         self.targets.insert(key, target);
-        if let Err(error) = self.restore_target_archive(key, &bytes) {
+        // Zstd reads back previously decoded bytes. Keep those reads
+        // off uncached mappings, which can be across PCIe.
+        let direct = self.slot.ring.host_cached;
+        let mut decode_us = 0;
+        let restored = self.restore_target_with(key, decoded_bytes, |ring| {
+            let decode = std::time::Instant::now();
+            if direct {
+                let written = zstd::bulk::decompress_to_buffer(&compressed, ring)
+                    .map_err(|error| error.to_string())?;
+                decode_us = decode.elapsed().as_micros() as u64;
+                if written != ring.len() {
+                    return Err("incomplete target archive".into());
+                }
+            } else {
+                let bytes = zstd::bulk::decompress(&compressed, ring.len())
+                    .map_err(|error| error.to_string())?;
+                decode_us = decode.elapsed().as_micros() as u64;
+                if bytes.len() != ring.len() {
+                    return Err("incomplete target archive".into());
+                }
+                ring.copy_from_slice(&bytes);
+            }
+            Ok(())
+        });
+        drop(compressed);
+        if let Err(error) = restored {
             let failed = self.targets.remove(&key).unwrap();
             self.retire_image(failed);
             return Err(error);
@@ -6756,13 +6784,19 @@ impl Renderer {
         self.target_changes += 1;
         self.changed_targets.push(key);
         self.stat("stat: target archives restored", 1);
+        if direct {
+            self.stat(
+                "stat: target archive bytes decoded in ring",
+                decoded_bytes as u64,
+            );
+        }
         self.stat(
             "stat: restored target archive compressed bytes",
             compressed_bytes,
         );
         self.stat(
             "stat: restored target archive image bytes",
-            bytes.len() as u64,
+            decoded_bytes as u64,
         );
         self.stat("stat: target archive decode us", decode_us);
         self.stat(
@@ -9842,11 +9876,23 @@ impl Renderer {
     }
 
     pub fn restore_target_archive(&mut self, key: u64, bytes: &[u8]) -> Result<(), String> {
+        self.restore_target_with(key, bytes.len(), |ring| {
+            ring.copy_from_slice(bytes);
+            Ok(())
+        })
+    }
+
+    fn restore_target_with(
+        &mut self,
+        key: u64,
+        length: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
         let (copy, size) = self.archive_copy(key)?;
-        if bytes.len() as u64 != size {
+        if length as u64 != size {
             return Err("archived texel count does not match the target".into());
         }
-        let (buffer, offset) = self.ring_upload(bytes, 16)?;
+        let (buffer, offset) = self.ring_upload_with(size, 16, fill)?;
         self.transition(key, vk::ImageLayout::GENERAL)?;
         self.order_target(key)?;
         let image = self.targets[&key].image;
@@ -10424,10 +10470,12 @@ impl Renderer {
             unsafe { device.create_buffer(&info, None) }.map_err(vk_error("vkCreateBuffer"))?;
         // SAFETY: the buffer is live.
         let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let mut host_cached = false;
         let mut allocation = Err(String::from("no memory type preference"));
         for &flags in preferences {
             allocation = self.allocate_with(requirements, flags, addressable);
             if allocation.is_ok() {
+                host_cached = flags.contains(vk::MemoryPropertyFlags::HOST_CACHED);
                 break;
             }
         }
@@ -10450,6 +10498,7 @@ impl Renderer {
             buffer,
             memory,
             mapped: mapped.cast(),
+            host_cached,
             size: size.max(4),
         })
     }
@@ -10547,6 +10596,7 @@ pub(crate) struct HostBuffer {
     pub buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     mapped: *mut u8,
+    host_cached: bool,
     pub size: u64,
 }
 
@@ -10561,6 +10611,7 @@ impl HostBuffer {
             buffer: vk::Buffer::null(),
             memory: vk::DeviceMemory::null(),
             mapped: std::ptr::null_mut(),
+            host_cached: false,
             size: 0,
         }
     }
@@ -14219,6 +14270,114 @@ mod tests {
             ordered,
             "a new rendering pass must wait for the prior store"
         );
+    }
+
+    #[test]
+    fn failed_archive_decode_keeps_the_ring_and_allows_retry() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        let cached = renderer.slot.ring.host_cached;
+        let raw = [12, 23, 34, 255].repeat(16 * 16);
+        let encode = |bytes: &[u8]| {
+            std::sync::Arc::new(zstd::bulk::compress(bytes, 1).unwrap().into_boxed_slice())
+        };
+        for (key, direct) in [(7, cached), (8, false)] {
+            renderer.slot.ring.host_cached = direct;
+            let info = TargetInfo {
+                width: 16,
+                height: 16,
+                format: vk::Format::R8G8B8A8_UNORM,
+                shape: ImageShape::D2 { layers: 1 },
+                levels: 1,
+                scale: Scale::ONE,
+                initialized: true,
+            };
+            let good = encode(&raw);
+            renderer.guest_target_keys.push(key);
+            renderer.archived_targets.insert(
+                key,
+                ArchivedTarget {
+                    info,
+                    compressed: encode(&raw[..raw.len() - 4]),
+                    hash: key,
+                    decoded_bytes: raw.len(),
+                },
+            );
+            // A failed fill must release alignment padding as well as data.
+            renderer.ring_upload(&[1, 2, 3], 1).unwrap();
+            let cursor = renderer.slot.ring_used;
+            let uploads = renderer.staged_uploads;
+            for truncated in [false, true] {
+                if truncated {
+                    renderer.archived_targets.get_mut(&key).unwrap().compressed =
+                        std::sync::Arc::new(good[..good.len() - 1].into());
+                }
+                assert!(renderer.restore_archived_target(key).is_err());
+                assert!(renderer.archived_targets.contains_key(&key));
+                assert!(renderer.existing_target(key).is_none());
+                assert_eq!(renderer.slot.ring_used, cursor);
+                assert_eq!(renderer.staged_uploads, uploads);
+            }
+            renderer.archived_targets.get_mut(&key).unwrap().compressed = good;
+            let old = renderer.counted("stat: target archive bytes decoded in ring");
+            renderer.restore_archived_target(key).unwrap();
+            assert!(!renderer.archived_targets.contains_key(&key));
+            assert_eq!(
+                renderer.counted("stat: target archive bytes decoded in ring") - old,
+                if direct { raw.len() as u64 } else { 0 }
+            );
+            assert_eq!(renderer.read_target_bytes(key, 4).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual target archive restore benchmark"]
+    fn archive_restore_cost() {
+        let mut renderer = renderer().expect("benchmark needs Vulkan");
+        eprintln!(
+            "archive upload ring cached: {}",
+            renderer.slot.ring.host_cached
+        );
+        let key = 7;
+        for (width, height) in [(512, 512), (1280, 720), (1920, 1080)] {
+            let info = TargetInfo {
+                width,
+                height,
+                format: vk::Format::R8G8B8A8_UNORM,
+                shape: ImageShape::D2 { layers: 1 },
+                levels: 1,
+                scale: Scale::ONE,
+                initialized: true,
+            };
+            let row: Vec<_> = (0..width)
+                .flat_map(|x| x.wrapping_mul(0x9e3779b9).to_le_bytes())
+                .collect();
+            let raw = row.repeat(height as usize);
+            let compressed =
+                std::sync::Arc::new(zstd::bulk::compress(&raw, 1).unwrap().into_boxed_slice());
+            for pass in 0..13 {
+                renderer.guest_target_keys.push(key);
+                renderer.archived_targets.insert(
+                    key,
+                    ArchivedTarget {
+                        info,
+                        compressed: compressed.clone(),
+                        hash: 0,
+                        decoded_bytes: raw.len(),
+                    },
+                );
+                let start = std::time::Instant::now();
+                renderer.restore_archived_target(key).unwrap();
+                let elapsed = start.elapsed();
+                if pass > 1 {
+                    eprintln!("restore {} {}", raw.len(), elapsed.as_nanos());
+                }
+                assert_eq!(renderer.read_target_bytes(key, 4).unwrap(), raw);
+                renderer.discard_target(key);
+                renderer.flush().unwrap();
+            }
+        }
     }
 
     #[test]

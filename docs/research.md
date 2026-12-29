@@ -609,6 +609,39 @@ the upper median time per operation fell from 5,642 ns to 30 ns. With
 exclude GPU waits and guest memory transfers. The frequency of this
 pattern in gameplay remains unmeasured.
 
+### Decoding archives into the upload ring
+
+Two earlier Radeon reports counted 98 target restores totaling
+561,361,028 decoded bytes over 1,600 room frames and 21 restores
+totaling 110,592,000 bytes over 800 forest frames. Restoring an image
+used to allocate a temporary buffer, decompress into it and copy the
+full image into the staging ring.
+
+Zstd now decodes directly into a reserved range when the ring was
+allocated with host caching. On uncached memory it still uses the
+temporary buffer because decompression can read its own output.
+A failed fill rolls back the ring cursor, including alignment padding.
+A short or truncated frame leaves the archive available for retry.
+Only a complete image can reach the transfer command.
+
+The [restore benchmark](development.md#restoring-archived-images)
+used Lavapipe with a CPU-cached ring, echora-gpu at optimization level
+3 and CPUs 4–7. Twelve pairs alternated build order. Each process
+restored a repeating RGBA8 row twice to warm up and eleven times for
+measurement at each size. The timer includes image creation, decode and
+transfer recording. Every readback matched the input bytes. GPU completion
+and readback are outside the timer.
+
+| Image | Previous median µs | Direct median µs | Median paired reduction |
+| --- | ---: | ---: | ---: |
+| 512 × 512 | 193.89 | 171.20 | 11.7% |
+| 1280 × 720 | 696.47 | 636.82 | 9.1% |
+| 1920 × 1080 | 1,480.89 | 1,306.94 | 11.9% |
+
+The revised build was faster in all twelve pairs at each size.
+The workload is synthetic. The frequency of restores varies by scene,
+and these measurements do not establish a gameplay FPS gain.
+
 ### Cancelled image readbacks
 
 When a target is reused or discarded, the renderer cancels its pending
