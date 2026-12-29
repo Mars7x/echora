@@ -94,6 +94,12 @@ cargo test --offline --locked -p echora-gpu --lib cached_texture_slots
 ECHORA_SUBMIT_ITEMS=1000 cargo test --offline --locked --config 'profile.test.package.echora-gpu.opt-level=3' -p echora-gpu --lib texture_descriptor_recording_cost -- --ignored --nocapture
 ```
 
+The [mixed binding test](research.md#writing-texture-descriptors-once)
+uses a storage value to halve the green channel and checks that a
+texel buffer leaves the expected gap in the sampled image cache.
+Repeat `cached_texture_slots` with `ECHORA_DYNAMIC_UNIFORMS=0` to
+exercise fixed offsets as well. The timed draws omit these extra bindings.
+
 Run the same benchmark with `indexed_draw_recording_cost` as the
 zero-texture control. Use the same Vulkan driver, CPU affinity and
 submission limit for both binaries. The larger batch reduces time

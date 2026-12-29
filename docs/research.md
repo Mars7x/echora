@@ -2281,6 +2281,43 @@ of 1,024 draws after a warm-up batch. The no-texture case shares the
 descriptor set change. These results cannot isolate the texture lock's
 contribution or establish an FPS gain on either saved route.
 
+### Writing texture descriptors once
+
+A graphics draw used to collect resolved textures in a temporary vector
+and walk all stage descriptors again to assemble the writes. Vulkan
+writes identify each binding explicitly. The renderer can append sampled
+images and texel buffers directly to the final list in stage order.
+Texture uploads still finish before ring reservation. The second pass
+handles only uniform and storage buffers. Dynamic offsets keep Vulkan
+binding order even when the stage lists them in a different order.
+
+The [pixel test](development.md#timing-texture-descriptors) interleaves
+two uniforms, a storage buffer, five sampled textures and one texel
+buffer. A storage value of 0.5 halves the green channel. The test also
+checks the sampler cache, the gap left by the texel buffer and the scale
+bit when an upload changes to a render target.
+
+We ran the five-texture and zero-texture recording tests on Lavapipe
+with echora-gpu at optimization level 3 and `ECHORA_SUBMIT_ITEMS=1000`.
+Each comparison alternated build order for 20 pairs on CPUs 4–7. Each
+process measured ten batches of 1,024 draws after one warm-up batch.
+The table gives the median of the process medians in ns per draw.
+
+| Buffer metadata | Textures | Original | Revised | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Per draw | 5 | 1,699.25 | 1,666.25 | 15 |
+| Per draw | 0 | 1,512.25 | 1,526.75 | 7 |
+| Per program | 5 | 1,683.25 | 1,650.50 | 16 |
+| Per program | 0 | 1,525.25 | 1,514.00 | 11 |
+
+We kept the per-program version. It records stage, binding and storage
+write-back requirements when linking the shaders. Each draw only plans
+where to get the current bytes. Median paired time fell 2.8% with five
+textures. The zero-texture control changed little at 0.4%. Six draw
+tests passed with dynamic uniforms enabled and disabled under Vulkan
+synchronization validation. Neither benchmark establishes a change in
+frame rate or Radeon stability.
+
 ### Converting quads to triangles
 
 Echora emits triangles ABC and ACD directly from each complete quad.

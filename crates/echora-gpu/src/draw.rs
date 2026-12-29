@@ -37,6 +37,8 @@ pub struct Program {
     pub(crate) pool: bool,
     /// Dynamic offset positions in the order uniforms occur in stages.
     dynamic_uniforms: Vec<usize>,
+    /// Buffer destinations in the same order the draw plans their uploads.
+    buffer_bindings: Vec<BufferBinding>,
     /// Each texture binding's (in descriptor order) last guest texture
     /// upload and its resolved descriptor (`TextureMemo`).
     texture_memo: std::sync::Mutex<Vec<Option<TextureMemo>>>,
@@ -220,13 +222,23 @@ pub(crate) struct GraphicsState {
 struct DrawScratch {
     /// The draw's descriptors by binding.
     writes: Vec<(u32, DescriptorSource)>,
-    /// Texture and texel buffer descriptors, in the program's order.
-    textures: Vec<DescriptorSource>,
     dynamic_offsets: Vec<u32>,
     vertex_buffers: Vec<vk::Buffer>,
     vertex_offsets: Vec<u64>,
     /// Buffer bindings' sources (`BufferPlan`), emptied between draws.
     plans: Vec<BufferPlan<'static>>,
+}
+
+enum BufferBinding {
+    Uniform {
+        stage: usize,
+        binding: u32,
+    },
+    Storage {
+        stage: usize,
+        binding: u32,
+        written: bool,
+    },
 }
 
 /// Where a uniform or storage buffer binding's contents come from, as the
@@ -896,9 +908,23 @@ impl Renderer {
     ) -> Result<Program, String> {
         let objects = self.gpu.shader_objects()?;
         let mut descriptors: Vec<(Descriptor, vk::ShaderStageFlags)> = Vec::new();
-        for stage in &stages {
+        let mut buffer_bindings = Vec::new();
+        for (index, stage) in stages.iter().enumerate() {
             for descriptor in &stage.descriptors {
                 descriptors.push((*descriptor, stage_flags(stage.stage)));
+                let binding = descriptor.binding;
+                match descriptor.kind() {
+                    DescriptorKind::UniformBuffer => buffer_bindings.push(BufferBinding::Uniform {
+                        stage: index,
+                        binding,
+                    }),
+                    DescriptorKind::StorageBuffer => buffer_bindings.push(BufferBinding::Storage {
+                        stage: index,
+                        binding,
+                        written: descriptor.flags & 1 != 0,
+                    }),
+                    _ => {}
+                }
             }
         }
         let mut dynamic_uniforms = Vec::new();
@@ -1165,6 +1191,7 @@ impl Renderer {
             abi_stages,
             pool,
             dynamic_uniforms,
+            buffer_bindings,
             texture_memo: Default::default(),
             last_set: Default::default(),
         })
@@ -1460,10 +1487,11 @@ impl Renderer {
         self.lap("stat: renderer ns texture pool", &mut since);
         // Textures first: an upload may flush. Then room for everything
         // else, so nothing flushes while this draw is recorded.
-        // Each texture's view and sampler are resolved here, once, and
-        // written below.
+        // Writes name their destination binding. Keep resolved textures
+        // first, then append buffers in stage order after reservation.
         let mut scratch = std::mem::take(&mut self.graphics.scratch);
-        scratch.textures.clear();
+        let mut writes = std::mem::take(&mut scratch.writes);
+        writes.clear();
         let mut samples_targets = false;
         // Uploaded images share one program cache. Acquire it lazily so
         // draws sampling only targets never have to lock it.
@@ -1486,7 +1514,7 @@ impl Renderer {
                             source,
                             TextureSource::Target(_) | TextureSource::TargetView { .. }
                         );
-                        let slot = scratch.textures.len();
+                        let slot = writes.len();
                         let upload = source.upload_revision();
                         let memoized = upload.and_then(|upload| {
                             let memo = texture_memo
@@ -1533,7 +1561,7 @@ impl Renderer {
                                 info
                             }
                         };
-                        scratch.textures.push(DescriptorSource::Image(info));
+                        writes.push((descriptor.binding, DescriptorSource::Image(info)));
                         descriptors[1] += 1;
                     }
                     DescriptorKind::TextureBuffer => {
@@ -1543,8 +1571,9 @@ impl Renderer {
                                 descriptor.binding
                             ));
                         };
-                        scratch.textures.push(DescriptorSource::TexelBuffer(
-                            self.texel_buffer_view(source)?,
+                        writes.push((
+                            descriptor.binding,
+                            DescriptorSource::TexelBuffer(self.texel_buffer_view(source)?),
                         ));
                         descriptors[1] += 1;
                     }
@@ -1563,7 +1592,7 @@ impl Renderer {
                         plans.push(plan);
                         descriptors[2] += 1;
                     }
-                    _ => {
+                    DescriptorKind::UniformBuffer => {
                         let plan = match draw.uniforms_in_place.get(&key) {
                             Some(&(buffer, offset, length)) => {
                                 BufferPlan::InPlace(buffer, offset, length)
@@ -1589,6 +1618,7 @@ impl Renderer {
                         plans.push(plan);
                         descriptors[0] += 1;
                     }
+                    other => return Err(format!("{other:?} bindings are not modeled")),
                 }
             }
         }
@@ -1617,84 +1647,82 @@ impl Renderer {
         self.lap("stat: renderer ns reserve", &mut since);
         // Uploads and descriptor writes first: they record copies that must
         // precede rendering.
-        let mut writes = std::mem::take(&mut scratch.writes);
-        writes.clear();
         let mut written = Vec::new();
         let mut dynamic_offsets = std::mem::take(&mut scratch.dynamic_offsets);
         dynamic_offsets.clear();
         dynamic_offsets.resize(program.dynamic_uniforms.len(), 0);
         let mut slots = program.dynamic_uniforms.iter();
-        let mut textures = scratch.textures.drain(..);
-        let mut buffer_plans = plans.drain(..);
-        for (stage_index, stage) in program.stages.iter().enumerate() {
-            for descriptor in &stage.descriptors {
-                let key = (stage_index, descriptor.binding);
-                let source = match descriptor.kind() {
-                    DescriptorKind::UniformBuffer => {
-                        let plan = buffer_plans.next().expect("planned with the sizes");
-                        let (buffer, offset, range) = match (plan, draw.read_guest) {
-                            (BufferPlan::InPlace(buffer, offset, length), _) => {
-                                if length == 0 || !length.is_multiple_of(16) {
-                                    return Err(format!(
-                                        "incomplete shared uniform vector for stage {stage_index} binding {}",
-                                        descriptor.binding
-                                    ));
-                                }
-                                (buffer, offset, length)
+        debug_assert_eq!(program.buffer_bindings.len(), plans.len());
+        for (destination, plan) in program.buffer_bindings.iter().zip(plans.drain(..)) {
+            let (binding, source) = match *destination {
+                BufferBinding::Uniform {
+                    stage: stage_index,
+                    binding,
+                } => {
+                    let (buffer, offset, range) = match (plan, draw.read_guest) {
+                        (BufferPlan::InPlace(buffer, offset, length), _) => {
+                            if length == 0 || !length.is_multiple_of(16) {
+                                return Err(format!(
+                                    "incomplete shared uniform vector for stage {stage_index} binding {binding}"
+                                ));
                             }
-                            (BufferPlan::Bytes(bytes), _) => self.ring_upload_padded(bytes)?,
-                            (BufferPlan::Guest(guest, length), Some(read)) => {
-                                let range = descriptor_buffer_range(length);
-                                let (buffer, offset) =
-                                    self.ring_upload_with(range, 256, |ring| {
-                                        let (data, padding) = ring.split_at_mut(length);
-                                        if !data.is_empty() {
-                                            read(guest, data)?;
-                                        }
-                                        padding.fill(0);
-                                        Ok(())
-                                    })?;
-                                (buffer, offset, range)
-                            }
-                            (BufferPlan::Guest(..), None) => self.ring_upload_padded(&[])?,
-                        };
-                        let mut info = vk::DescriptorBufferInfo {
-                            buffer,
-                            offset,
-                            range,
-                        };
-                        if dynamic_offsets.is_empty() {
-                            DescriptorSource::Buffer(vk::DescriptorType::UNIFORM_BUFFER, info)
-                        } else {
-                            let &slot = slots
-                                .next()
-                                .expect("program layout includes this uniform binding");
-                            dynamic_offsets[slot] = offset as u32;
-                            info.offset = 0;
-                            DescriptorSource::Buffer(
-                                vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
-                                info,
-                            )
+                            (buffer, offset, length)
                         }
-                    }
-                    DescriptorKind::StorageBuffer => {
-                        let plan = buffer_plans.next().expect("planned with the sizes");
-                        let (buffer, offset, range) =
-                            if let BufferPlan::InPlace(buffer, offset, length) = plan {
-                                self.check_storage_descriptor(offset, length)?;
-                                (buffer, offset, length)
-                            } else {
-                                let BufferPlan::Bytes(bytes) = plan else {
-                                    unreachable!("storage is in place or copied");
-                                };
-                                let (buffer, offset, range) = self.ring_upload_storage(bytes)?;
-                                // Only buffers the stage writes come back
-                                // (flags bit 0).
-                                if descriptor.flags & 1 != 0 {
-                                    written.push((key, offset, bytes.len()));
+                        (BufferPlan::Bytes(bytes), _) => self.ring_upload_padded(bytes)?,
+                        (BufferPlan::Guest(guest, length), Some(read)) => {
+                            let range = descriptor_buffer_range(length);
+                            let (buffer, offset) = self.ring_upload_with(range, 256, |ring| {
+                                let (data, padding) = ring.split_at_mut(length);
+                                if !data.is_empty() {
+                                    read(guest, data)?;
                                 }
-                                (buffer, offset, range)
+                                padding.fill(0);
+                                Ok(())
+                            })?;
+                            (buffer, offset, range)
+                        }
+                        (BufferPlan::Guest(..), None) => self.ring_upload_padded(&[])?,
+                    };
+                    let mut info = vk::DescriptorBufferInfo {
+                        buffer,
+                        offset,
+                        range,
+                    };
+                    let source = if dynamic_offsets.is_empty() {
+                        DescriptorSource::Buffer(vk::DescriptorType::UNIFORM_BUFFER, info)
+                    } else {
+                        let &slot = slots
+                            .next()
+                            .expect("program layout includes this uniform binding");
+                        dynamic_offsets[slot] = offset as u32;
+                        info.offset = 0;
+                        DescriptorSource::Buffer(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, info)
+                    };
+                    (binding, source)
+                }
+                BufferBinding::Storage {
+                    stage,
+                    binding,
+                    written: copy_back,
+                } => {
+                    let (buffer, offset, range) =
+                        if let BufferPlan::InPlace(buffer, offset, length) = plan {
+                            self.check_storage_descriptor(offset, length)?;
+                            (buffer, offset, length)
+                        } else {
+                            let BufferPlan::Bytes(bytes) = plan else {
+                                unreachable!("storage is in place or copied");
                             };
+                            let (buffer, offset, range) = self.ring_upload_storage(bytes)?;
+                            // Only buffers the stage writes come back
+                            // (flags bit 0).
+                            if copy_back {
+                                written.push(((stage, binding), offset, bytes.len()));
+                            }
+                            (buffer, offset, range)
+                        };
+                    (
+                        binding,
                         DescriptorSource::Buffer(
                             vk::DescriptorType::STORAGE_BUFFER,
                             vk::DescriptorBufferInfo {
@@ -1702,18 +1730,12 @@ impl Renderer {
                                 offset,
                                 range,
                             },
-                        )
-                    }
-                    DescriptorKind::Texture | DescriptorKind::TextureBuffer => textures
-                        .next()
-                        .expect("each texture was resolved before the uploads"),
-                    other => return Err(format!("{other:?} bindings are not modeled")),
-                };
-                writes.push((descriptor.binding, source));
-            }
+                        ),
+                    )
+                }
+            };
+            writes.push((binding, source));
         }
-        drop(textures);
-        drop(buffer_plans);
         scratch.plans = relifetime(plans);
         self.lap("stat: renderer ns uniforms storage textures", &mut since);
         let mut last_set = program.last_set.lock().unwrap();
@@ -2559,15 +2581,22 @@ pub(crate) mod tests {
             }",
             naga::ShaderStage::Vertex,
         );
-        let fragment = spirv(
-            "@group(0) @binding(0) var<uniform> color: vec4<f32>;
+        let mixed_bindings = !benchmark && texture_count != 0;
+        let fragment = "@group(0) @binding(0) var<uniform> color: vec4<f32>;
             @group(0) @binding(3) var<uniform> tint: vec4<f32>;
             struct Abi { words: array<vec4<u32>, 8>, };
             var<immediate> abi: Abi;
             @fragment fn main() -> @location(0) vec4<f32> {
                 let blue = max(color.b, f32(abi.words[7].z) / 255.0);
-                return vec4<f32>(color.r, tint.g, blue, tint.a);
-            }",
+                return vec4<f32>(color.r, tint.g * factor, blue, tint.a);
+            }";
+        let factor = if mixed_bindings {
+            "@group(0) @binding(1) var<storage, read> factor: f32;"
+        } else {
+            "const factor: f32 = 1.0;"
+        };
+        let fragment = spirv(
+            &format!("{factor}\n{fragment}"),
             naga::ShaderStage::Fragment,
         );
         let uniform = Descriptor {
@@ -2620,6 +2649,32 @@ pub(crate) mod tests {
                 }]),
             };
             textures.insert((1, binding), (source, Sampler::default()));
+        }
+        let mut storage = crate::FastMap::default();
+        if mixed_bindings {
+            // Interleave both kinds of buffer with sampled and texel views.
+            fragment_data.descriptors.swap(1, 2);
+            fragment_data.descriptors.insert(
+                4,
+                Descriptor {
+                    kind: DescriptorKind::StorageBuffer as u32,
+                    binding: 1,
+                    count: 1,
+                    flags: 2,
+                    ..Default::default()
+                },
+            );
+            storage.insert((1, 1), 0.5_f32.to_le_bytes().to_vec());
+            fragment_data.descriptors.insert(
+                6,
+                Descriptor {
+                    kind: DescriptorKind::TextureBuffer as u32,
+                    binding: 2,
+                    count: 1,
+                    ..Default::default()
+                },
+            );
+            textures.insert((1, 2), textures[&(1, 4)].clone());
         }
         fragment_data.texture_pool_bindings = u32::from(has_pool);
         fragment_data.push_fields =
@@ -2689,7 +2744,7 @@ pub(crate) mod tests {
             read_guest: None,
             textures: &textures,
             pool: Default::default(),
-            storage: &crate::FastMap::default(),
+            storage: &storage,
             storage_in_place: &crate::FastMap::default(),
             uniforms_in_place: &crate::FastMap::default(),
             fixed: Fixed {
@@ -2771,7 +2826,8 @@ pub(crate) mod tests {
             assert_eq!(renderer.graphics.rescaling.unwrap()[0], 1 << 2);
             {
                 let memo = program.texture_memo.lock().unwrap();
-                assert_eq!(memo.len(), 5);
+                assert_eq!(memo.len(), 6);
+                assert!(memo[3].is_none());
                 assert_eq!(memo[1].as_ref().unwrap().sampler, mixed[&(1, 5)].1);
             }
             draw.textures = &textures;
@@ -2784,7 +2840,10 @@ pub(crate) mod tests {
                     .sampler,
                 textures[&(1, 5)].1
             );
-            assert_eq!(renderer.read_target(7).unwrap()[0], [0.0, 1.0, 0.0, 1.0]);
+            assert_eq!(
+                renderer.read_target(7).unwrap()[0],
+                [0.0, 128.0 / 255.0, 0.0, 1.0]
+            );
             indices.destroy(&renderer.gpu.device);
             renderer.destroy_program(program).unwrap();
             return;

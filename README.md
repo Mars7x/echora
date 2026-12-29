@@ -349,6 +349,9 @@ took about 9% less time in a separate CPU test. Gameplay timing for
 these sizes is pending.
 [Draw timing](docs/research.md#draw-timing-and-the-frame-budget)
 keeps fractional microseconds until the report.
+[Draw recording](docs/research.md#writing-texture-descriptors-once)
+now writes resolved textures directly into the descriptor list.
+Only buffer bindings need a second pass after reserving upload space.
 [Reusing descriptor update storage](docs/research.md#reusing-vulkan-descriptor-update-storage)
 showed no consistent gain, so we dropped that change.
 
