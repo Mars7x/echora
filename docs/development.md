@@ -379,6 +379,14 @@ when the next batch is handed off, so the average can include work
 across the timing boundary. Compare runs with similar range counts.
 See [Vulkan submission on the spare core](research.md#vulkan-submission-on-the-spare-core).
 
+The texture pool rewrite line measures time waiting for a descriptor
+set before replacing an entry. The active count includes waits for the
+currently bound set, which can submit the batch still being recorded.
+The older spare count includes waits for earlier submissions that leave
+newer work running. Both counts exclude rotations to an idle set. The
+timer excludes descriptor synchronization after a wait. See the
+[texture pool comparison](research.md#rotating-three-texture-pool-sets).
+
 The program creation lines report successful Vulkan program creations
 and elapsed seconds by source. Each linked group counts once. A binary
 hit requires the driver to accept the cached binaries. The SPIR-V line

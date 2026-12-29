@@ -176,6 +176,12 @@ if submissions:
 slot_ns = notes.get("stat: flush ns waiting for the other slot")
 if slot_ns is not None:
     print(f"Submission slot reuse {slot_ns / 1e9:.3f} s over the measured window")
+if "stat: texture pool rewrite wait ns" in notes or "stat: texture pool rotations" in notes:
+    rewrite_ns = notes.get("stat: texture pool rewrite wait ns", 0)
+    active = notes.get("stat: texture pool flushes for rewritten entries", 0)
+    spare = notes.get("stat: texture pool waits for older spare", 0)
+    print(f"Texture pool rewrite waits {rewrite_ns / 1e9:.3f} s "
+          f"({active:,} active, {spare:,} older spare)")
 reads = notes.get("stat: replay deferred mapped uniform reads")
 if reads is not None:
     print(f"Deferred uniform reads {reads}")

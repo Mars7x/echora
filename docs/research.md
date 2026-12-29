@@ -2720,6 +2720,61 @@ previous pair. All 2,400 intervals exceeded the 60 Hz budget. Neither
 run reported device loss, skipped GPU operations, stale submissions or
 sync timeouts. Both checkpoint checksums matched.
 
+### Rotating three texture pool sets
+
+Each draw or dispatch that uses bindless textures can read descriptors
+from a shared Vulkan set. Rewriting an entry while earlier work uses
+the set risks changing what that work sees. Echora first tries to
+synchronize an idle set with the active one and apply the changes there.
+
+On `2e4b4de`, when both sets were busy, Echora waited for the active
+one. The first experiment waited for the older submission when the
+spare could be reclaimed sooner. This left newer work in progress but
+still stalled when both sets belonged to the same batch.
+
+Echora now allows up to three sets. It allocates a spare only on demand,
+within the device's update-after-bind descriptor limit. Each additional
+set uses 860,161 descriptors and a 256 KiB numeric flags buffer. The
+driver determines descriptor memory usage. Allocation failure leaves
+the existing sets in service. When all sets are busy we wait for the
+earliest last use. All copies participate in image view retirement.
+
+A software Vulkan regression reproduced an unnecessary submission
+with two sets before the fix. It now checks the single-set fallback,
+two sets used in one batch or separate batches, and three sets when
+supported. Alternating the same slot between two images must preserve
+the shader's readbacks of 0, 1 and 0 across consecutive dispatches.
+
+| Route | Policy | Active waits | Spare waits | Rewrite wait ms | FPS | p95 ms | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | Previous | 153 | 0 | 415.2 | 22.313 | 63.840 | 29.378 |
+| Room | Previous | 342 | 0 | 1,460.2 | 23.518 | 48.547 | 20.782 |
+| Forest | Two sets, older first | 126 | 25 | 388.7 | 22.467 | 62.522 | 29.668 |
+| Room | Two sets, older first | 315 | 48 | 1,525.4 | 23.761 | 49.166 | 20.354 |
+| Forest | Three sets | 3 | 2 | 11.6 | 22.862 | 61.675 | 28.415 |
+| Room | Three sets | 2 | 0 | 5.2 | 23.919 | 45.915 | 19.516 |
+| Room | Three sets, repeat | 0 | 0 | 0 | 24.155 | 45.386 | 19.086 |
+| Forest | Three sets, repeat | 1 | 2 | 6.8 | 22.878 | 62.530 | 27.956 |
+
+Wait times cover 800 forest or 1,600 room intervals. The third set
+roughly doubled descriptor synchronization work, from 11,368 entries
+to 22,678–23,478 in the forest and from 22,640 to 45,164–47,053 in
+the room. Time waiting for rewrites fell by over 97% on both routes.
+The first 100 forest intervals averaged 16.406 and 15.854 FPS.
+The remaining 700 averaged 24.223 and 24.424 FPS.
+
+The two-set forest experiment compiled two programs from SPIR-V in
+224 ms. All four three-set runs used cached binaries throughout their
+timing windows. Guest thread 85 executed 34.27–34.62 billion forest
+instructions and 57.94–58.69 billion room instructions, down from
+36.08 and 62.24 billion on the previous build. The change in guest
+work limits how much of the FPS gain we can attribute to the reduced
+waits. Every interval exceeded the 16.67 ms budget.
+
+All six experimental runs completed without device loss, skipped GPU
+operations, stale submissions or sync timeouts. Both original checkpoint
+checksums matched. The intermittent Radeon crash remains unresolved.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

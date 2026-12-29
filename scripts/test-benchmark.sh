@@ -80,6 +80,9 @@ with open("synthetic report.json", "w") as f:
             "stat: replay thread us waiting for the lock": 911_000,
             "stat: flush ns waiting for the other slot": 1_803_452_056,
             "stat: replay finished us for nvnMemoryPoolFinalize": 0,
+            "stat: texture pool rewrite wait ns": 236_750_000,
+            "stat: texture pool waits for older spare": 123,
+            "stat: texture pool flushes for rewritten entries": 7,
             "stat: texture checks": 400_000,
             "stat: texture check microseconds": 1_123_456,
         })
@@ -89,6 +92,8 @@ with open("synthetic report.json", "w") as f:
                                "42": {"guest": 2_500_000}},
             "thread_window_instructions": {"1": 6_000_000_000, "42": 4_000_000_000},
         }}
+    if case == "rotated":
+        nvn["gpu_notes"]["stat: texture pool rotations"] = 12
     if case == "idle":
         nvn["gpu_notes"].update({"stat: submissions": 0,
                                  "stat: submit thread ns in vkQueueSubmit": 0,
@@ -139,6 +144,7 @@ grep -Fxq 'Renderer phase commands 0.500 ms/frame' output
 grep -Fxq 'Submission slot reuse 1.803 s over the measured window' output
 grep -Fxq 'Memory pool wait 0.000 s over the measured window' output
 grep -Fxq 'Texture addresses resolved 1,024, repeat resolutions avoided 3,072' output
+grep -Fxq 'Texture pool rewrite waits 0.237 s (7 active, 123 older spare)' output
 grep -Fxq 'Texture checks 400,000 at 2.809 µs/check' output
 grep -Fxq 'Texture checks 1.123 s over the measured window' output
 grep -Fxq 'Worker lock waits combined 20.000 s over the measured window' output
@@ -153,6 +159,8 @@ grep -Fxq 'Draw calls 1,000 at 12.345 µs/draw' output
 grep -q '^3800–4600 ' output
 grep -q '^3800–3900 ' output
 grep -q '^3900–4600 ' output
+"$benchmark" --room rotated "start save" > output
+grep -Fxq 'Texture pool rewrite waits 0.000 s (0 active, 0 older spare)' output
 "$benchmark" --room idle "start save" > output
 if grep -Eq 'ms/frame|instructions/µs|µs/draw|µs/check|µs/submit|per submission|^3800–3900 ' output; then exit 1; fi
 "$benchmark" --leave-room clean "start save" > output

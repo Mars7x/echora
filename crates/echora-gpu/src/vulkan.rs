@@ -121,8 +121,8 @@ pub struct Gpu {
     /// needs (with null descriptors, which entries start as): set 1 of
     /// every program that reads the pool.
     pub texture_pool_layout: Option<vk::DescriptorSetLayout>,
-    /// Descriptor indexing budget for two versions of the texture pool.
-    pub(crate) spare_texture_pool: bool,
+    /// Number of additional texture pool sets within the descriptor budget.
+    pub(crate) texture_pool_spares: usize,
     pub(crate) dynamic_uniform_limit: u32,
     /// minUniformBufferOffsetAlignment: a uniform buffer bound in place
     /// starts at a multiple of it.
@@ -744,10 +744,14 @@ impl Gpu {
             texture_pool_layout,
             dynamic_uniform_limit: properties.limits.max_descriptor_set_uniform_buffers_dynamic,
             uniform_offset_alignment: properties.limits.min_uniform_buffer_offset_alignment.max(1),
-            spare_texture_pool: properties12.max_update_after_bind_descriptors_in_all_pools
-                >= 2 * (TEXTURE_POOL_CAPACITY * (echora_shader_abi::texture_pool::COUNT - 2)
+            texture_pool_spares: {
+                const PER_SET: u32 = TEXTURE_POOL_CAPACITY
+                    * (echora_shader_abi::texture_pool::COUNT - 2)
                     + echora_shader_abi::texture_pool::SAMPLER_DESCRIPTORS
-                    + 1),
+                    + 1;
+                let sets = properties12.max_update_after_bind_descriptors_in_all_pools / PER_SET;
+                sets.saturating_sub(1).min(2) as usize
+            },
             cooperative_matrix,
             host_import,
             host_import_alignment: host_properties.min_imported_host_pointer_alignment,

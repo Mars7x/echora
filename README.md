@@ -75,10 +75,12 @@ reduced time per submission by 12% in a forest comparison with matching
 memory range counts. The two forest runs with this placement averaged
 22.37 FPS. The room reached 23.59 FPS. Overall frame rates changed little.
 
-The latest Radeon runs measured **22.31 FPS in the forest** and
-**23.52 FPS in the post-cutscene room**. Replay took 29.38 and
-20.78 ms per frame respectively. Both exceed the 16.67 ms budget
-for 60 FPS.
+Two Radeon runs per route averaged **22.87 FPS in the forest** and
+**24.04 FPS in the post-cutscene room**. [Rotating up to three texture pool sets](docs/research.md#rotating-three-texture-pool-sets)
+reduced time waiting to rewrite descriptors by over 97% on both routes.
+The busiest guest thread also ran fewer instructions. Replay still took
+27.96–28.42 ms per forest frame and 19.09–19.52 ms per room frame.
+The 60 FPS budget is 16.67 ms.
 
 [Keeping texture addresses across unrelated pool changes](docs/research.md#keeping-texture-addresses-across-unrelated-pool-changes)
 avoided over 70% of address resolutions on both routes in earlier tests.

@@ -321,17 +321,28 @@ impl Renderer {
     /// Copy current bindings into an idle spare and use it for the next
     /// draw, so current work keeps the descriptors it already bound.
     fn rotate_texture_pool(&mut self) -> bool {
-        if !self.tried_spare_texture_pool && self.gpu.spare_texture_pool {
-            self.tried_spare_texture_pool = true;
-            self.spare_texture_pool = self.create_texture_pool().ok();
-        }
-        let Some(spare) = self.spare_texture_pool.as_mut() else {
-            return false;
+        // Prefer the most recent idle copy to minimize synchronization.
+        // Allocate lazily only when every existing version is busy.
+        let idle = self
+            .spare_texture_pools
+            .iter_mut()
+            .filter(|pool| pool.last_use <= self.completed_serial)
+            .max_by_key(|pool| pool.last_use);
+        let spare = if let Some(pool) = idle {
+            pool
+        } else {
+            if self.spare_texture_pools.len() >= self.texture_pool_spare_limit {
+                return false;
+            }
+            let Ok(pool) = self.create_texture_pool() else {
+                self.texture_pool_spare_limit = self.spare_texture_pools.len();
+                return false;
+            };
+            self.spare_texture_pools.push(pool);
+            self.stat("stat: texture pool spares allocated", 1);
+            self.spare_texture_pools.last_mut().unwrap()
         };
-        if spare.last_use > self.completed_serial {
-            return false;
-        }
-        let active = self.texture_pool.as_ref().unwrap();
+        let active = self.texture_pool.as_mut().unwrap();
         let mut changes = Vec::new();
         for (&(array, index), &handle) in &active.written {
             if spare.written.get(&(array, index)) != Some(&handle) {
@@ -357,7 +368,7 @@ impl Renderer {
             }
         }
         spare.numeric.clone_from(&active.numeric);
-        std::mem::swap(&mut self.texture_pool, &mut self.spare_texture_pool);
+        std::mem::swap(active, spare);
         self.stat("stat: texture pool rotations", 1);
         self.stat(
             "stat: texture pool descriptors synchronized",
@@ -582,13 +593,31 @@ impl Renderer {
                 }
             }
             if !self.rotate_texture_pool() {
-                self.stat("stat: texture pool flushes for rewritten entries", 1);
+                // A busy spare may belong to an older submission. Waiting
+                // for that fence leaves newer work running, even when the
+                // active set is in the command buffer still being recorded.
+                let older = self
+                    .spare_texture_pools
+                    .iter()
+                    .map(|spare| spare.last_use)
+                    .min()
+                    .filter(|&serial| serial < last_use);
                 let waiting = std::time::Instant::now();
-                self.wait_for(last_use)?;
+                self.wait_for(older.unwrap_or(last_use))?;
                 self.stat(
                     "stat: texture pool rewrite wait ns",
                     waiting.elapsed().as_nanos() as u64,
                 );
+                if older.is_some() {
+                    // Synchronize from the active set after the wait, since
+                    // fence completion can also retire old image views.
+                    if !self.rotate_texture_pool() {
+                        return Err("texture pool spare still busy after its fence".into());
+                    }
+                    self.stat("stat: texture pool waits for older spare", 1);
+                } else {
+                    self.stat("stat: texture pool flushes for rewritten entries", 1);
+                }
             }
         }
         // Targets read through the pool were maybe rendered just before.
@@ -638,7 +667,7 @@ impl Renderer {
         for pool in self
             .texture_pool
             .iter_mut()
-            .chain(self.spare_texture_pool.iter_mut())
+            .chain(self.spare_texture_pools.iter_mut())
         {
             let mut stale: Vec<_> = views
                 .iter()
@@ -721,9 +750,11 @@ impl Renderer {
     }
 
     pub(crate) fn destroy_texture_pool(&mut self) {
-        for pool in [self.texture_pool.take(), self.spare_texture_pool.take()]
+        for pool in self
+            .texture_pool
+            .take()
             .into_iter()
-            .flatten()
+            .chain(self.spare_texture_pools.drain(..))
         {
             pool.flags.destroy(&self.gpu.device);
             // SAFETY: all work has completed.
