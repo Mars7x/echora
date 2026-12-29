@@ -427,6 +427,25 @@ cargo test --offline --locked -p echora-runtime --lib \
   worker_scheduling_cost -- --ignored --nocapture
 ```
 
+## Timing recorded graphics state
+
+Run with GPU execution, profiling, command logging, frame capture and
+timelines disabled. Use the same CPU for each build.
+
+```sh
+cargo test --offline --locked --config 'profile.test.package.echora-runtime.opt-level=3' \
+  -p echora-runtime --lib snapshot_binding_cost -- --ignored --nocapture
+```
+
+Each group of ten lines gives nanoseconds per 65,536-command batch
+after three warmups. In order, the groups change snapshot allocations
+every bind, every other bind and once per state for the whole batch.
+Properties are empty to isolate command routing and ownership costs.
+The benchmark checks the final snapshot and both argument arrays for
+every state. Run `equal_vertex_arrays_share_snapshots` to check changed
+guest bytes and captured arguments. Compare the [measurements](research.md#replaying-recorded-graphics-state)
+with the two mixed workloads below.
+
 ## Timing queued bindings
 
 Run this with command logging, frame capture, timelines and NVN

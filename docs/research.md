@@ -1736,6 +1736,36 @@ The experimental runner SHA-256 was
 After restoration all generated region sources, six translated libraries,
 the shared guest library and the runner matched their original hashes.
 
+### Replaying recorded graphics state
+
+A forest profile ending at present 4,600 recorded 3,089,890 bindings
+of vertex attribute, vertex stream and six raster states. Replay now
+handles those immutable snapshots and single scissor rectangles before
+the general command handler. Vertex binds reuse the recorded snapshot
+when its allocation is unchanged, while updating scalar arguments,
+vector arguments and captured data. Queue budgets, descriptor selection,
+frame capture and memory pool waits still apply.
+
+The [CPU test](development.md#timing-recorded-graphics-state) used
+512 lists of 128 commands and a budget of 96 commands per piece.
+We alternated builds for 12 pairs on CPU 4. Times are medians of the
+per-run medians in milliseconds per batch. The first three cases use
+empty property maps and vary how often each snapshot changes.
+
+| Workload | Previous ms | Revised ms | Faster pairs |
+| --- | ---: | ---: | ---: |
+| New snapshot every bind | 4.396 | 3.621 | 12/12 |
+| Same snapshot twice | 3.871 | 2.969 | 12/12 |
+| Same snapshot throughout | 3.166 | 2.241 | 12/12 |
+| Mixed bindings and scissors | 0.956 | 0.932 | 12/12 |
+| Mixed with program changes | 1.003 | 0.982 | 9/12 |
+
+Routing only the eight snapshot commands this way slowed both mixed
+tests by about 4%. Handling single scissors here as well removed that
+regression. The measurements exclude drawing and waiting for replay.
+They cannot establish how much time the saved routes spend waiting
+for memory pool finalization after this change.
+
 ### Reusing decoded raster settings
 
 On the first room control above, 1,523 of 1,604 memory pool

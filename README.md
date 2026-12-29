@@ -95,6 +95,10 @@ In a CPU test with nine textures, [rechecking a list after unrelated GPU
 writes](docs/research.md#rechecking-texture-bindings) took 8.8% less time.
 Rebuilding it with a different handle took 21.6% less time.
 
+[Replaying vertex and raster state](docs/research.md#replaying-recorded-graphics-state)
+took 18–29% less CPU time in batches of 65,536 state changes. Two
+mixed command tests improved by 1–3%. These tests exclude GPU waits.
+
 Echora also [remembers vertex layouts](docs/research.md#remembering-parsed-vertex-layouts)
 across draws. In a CPU test cycling through 48 layouts, preparing three
 attributes took 34 ns per draw, down from 352 ns.

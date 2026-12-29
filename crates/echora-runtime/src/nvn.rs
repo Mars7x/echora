@@ -1220,6 +1220,34 @@ impl StorageMemo {
 #[derive(Clone, Debug, Default)]
 pub struct StateSnapshots(Option<std::sync::Arc<Vec<BTreeMap<String, Args>>>>);
 
+/// Store the latest command and report whether its immutable state changed.
+/// Equal snapshots can keep their decoded fields, but diagnostic arguments
+/// must always follow the latest bind.
+fn replace_snapshot(
+    state: &mut FastMap<&'static str, Command>,
+    key: &'static str,
+    command: &Command,
+) -> bool {
+    use std::collections::hash_map::Entry;
+    match state.entry(key) {
+        Entry::Occupied(mut entry) if entry.get().states.ptr_eq(&command.states) => {
+            let previous = entry.get_mut();
+            previous.name = command.name;
+            previous.x = command.x;
+            previous.v = command.v;
+            previous.captured.clone_from(&command.captured);
+            return false;
+        }
+        Entry::Occupied(mut entry) => {
+            entry.insert(command.clone());
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(command.clone());
+        }
+    }
+    true
+}
+
 impl StateSnapshots {
     pub(super) fn ptr_eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
@@ -6378,7 +6406,7 @@ impl Nvn {
                         descriptor_epoch.max(self.render.descriptors_after_wait),
                     );
                     if direct {
-                        self.run_other(command, core)?;
+                        self.run_other(rest, command, core)?;
                     } else {
                         self.execute(command, core)?;
                     }
@@ -6547,13 +6575,18 @@ impl Nvn {
             );
             return Ok(());
         }
-        self.run_other(command, core)
+        self.run_other(rest, command, core)
     }
 
     #[inline]
-    fn run_other(&mut self, command: &Command, core: &mut Guest) -> Result<(), Trap> {
+    fn run_other(
+        &mut self,
+        rest: &'static str,
+        command: &Command,
+        core: &mut Guest,
+    ) -> Result<(), Trap> {
         // A guest memory fault names the command that made it.
-        self.execute_other(command, core)
+        self.execute_other(rest, command, core)
             .map_err(|trap| match trap {
                 Trap::MemoryFault { address, access } => Trap::UnsupportedService {
                     pc: core.cpu.pc,
@@ -6675,7 +6708,7 @@ impl Nvn {
             );
             Ok(())
         } else {
-            self.execute_other(command, core)
+            self.execute_other(rest, command, core)
         }
     }
 
@@ -6764,7 +6797,49 @@ impl Nvn {
         Ok(())
     }
 
-    fn execute_other(&mut self, command: &Command, core: &mut Guest) -> Result<(), Trap> {
+    // Apply recorded state before entering the general command handler.
+    // These commands never touch guest memory or depend on render enable.
+    #[inline]
+    fn execute_other(
+        &mut self,
+        rest: &'static str,
+        command: &Command,
+        core: &mut Guest,
+    ) -> Result<(), Trap> {
+        match rest {
+            // SetScissor(cmd, x, y, width, height).
+            "SetScissor" if command.name == "nvnCommandBufferSetScissor" => {
+                self.render.scissor = Some([
+                    command.x[1] as i32,
+                    command.x[2] as i32,
+                    command.x[3] as i32,
+                    command.x[4] as i32,
+                ]);
+            }
+            "BindVertexAttribState" | "BindVertexStreamState" => {
+                replace_snapshot(&mut self.render.state, rest, command);
+            }
+            "BindPolygonState"
+            | "BindDepthStencilState"
+            | "BindMultisampleState"
+            | "BindColorState"
+            | "BindChannelMaskState"
+            | "BindBlendState" => {
+                self.render
+                    .raster
+                    .bind(rest, command, &mut self.render.state);
+            }
+            _ => return self.execute_remaining(rest, command, core),
+        }
+        Ok(())
+    }
+
+    fn execute_remaining(
+        &mut self,
+        rest: &'static str,
+        command: &Command,
+        core: &mut Guest,
+    ) -> Result<(), Trap> {
         match command.name {
             "nvnCommandBufferSetRenderEnable" => {
                 self.render.render_enable = (command.x[1] & 0xff == 0).then_some((2, 0));
@@ -6994,16 +7069,6 @@ impl Nvn {
                 range.v[0] = command.captured[0];
                 range.v[1] = command.captured[1];
                 self.render.state.insert("SetDepthRange", range);
-                Ok(())
-            }
-            // SetScissor(cmd, x, y, width, height).
-            "nvnCommandBufferSetScissor" => {
-                self.render.scissor = Some([
-                    command.x[1] as i32,
-                    command.x[2] as i32,
-                    command.x[3] as i32,
-                    command.x[4] as i32,
-                ]);
                 Ok(())
             }
             // ClearTexture(cmd, view, region, color, mask): the view's level,
@@ -7420,8 +7485,7 @@ impl Nvn {
                 self.gpu_clear_buffer(to..to + size, value).map_err(stop)?;
                 Ok(())
             }
-            name => {
-                let rest = without_prefix(name, "nvnCommandBuffer");
+            _ => {
                 // Bind{Textures,Images,UniformBuffers,StorageBuffers}[Deferred]
                 // (cmd, stage, first, count, array): one binding per slot,
                 // as the singular command would make it.
@@ -7498,17 +7562,6 @@ impl Nvn {
                     let key = match rest {
                         "BindImage" | "BindSeparateTexture" | "BindSeparateSampler" => {
                             gpu::bind_key(rest, Some(command.x[1]), command.x[2])
-                        }
-                        "BindPolygonState"
-                        | "BindDepthStencilState"
-                        | "BindMultisampleState"
-                        | "BindColorState"
-                        | "BindChannelMaskState"
-                        | "BindBlendState" => {
-                            self.render
-                                .raster
-                                .bind(rest, command, &mut self.render.state);
-                            return Ok(());
                         }
                         // BindProgram(cmd, program, stage bits): a program
                         // replaces the stages its bits name (inferred).
@@ -12977,9 +13030,19 @@ mod tests {
         };
         snapshot_vertex_states(&guest, &mut bind, true).unwrap();
         let first = bind.states.clone();
+        let mut nvn = Nvn::default();
+        nvn.execute_command(&bind, &mut guest).unwrap();
         bind.x[2] = 0x1008;
+        bind.v[0] = 17;
+        bind.captured.push(22);
         snapshot_vertex_states(&guest, &mut bind, true).unwrap();
         assert!(first.ptr_eq(&bind.states));
+        nvn.execute_command(&bind, &mut guest).unwrap();
+        let saved = &nvn.render.state["BindVertexAttribState"];
+        assert_eq!(saved.x, bind.x);
+        assert_eq!(saved.v, bind.v);
+        assert_eq!(saved.captured, bind.captured);
+        assert!(saved.states.ptr_eq(&first));
         bind.x[1] = 1;
         snapshot_vertex_states(&guest, &mut bind, false).unwrap();
         assert_eq!(bind.states.len(), 1);
@@ -12988,6 +13051,10 @@ mod tests {
         bind.x[1] = 2;
         snapshot_vertex_states(&guest, &mut bind, true).unwrap();
         assert!(!bind.states[0].contains_key("Format"));
+        nvn.execute_command(&bind, &mut guest).unwrap();
+        let saved = &nvn.render.state["BindVertexAttribState"];
+        assert!(saved.states.ptr_eq(&bind.states));
+        assert!(!saved.states.ptr_eq(&first));
         assert_eq!(first[0]["Format"].x[0], 9);
     }
 
@@ -15440,15 +15507,59 @@ mod tests {
         measure_binding_replay(false, true);
     }
 
+    #[test]
+    #[ignore = "manual state snapshot replay benchmark"]
+    fn snapshot_binding_cost() {
+        let names = [
+            "nvnCommandBufferBindVertexAttribState",
+            "nvnCommandBufferBindVertexStreamState",
+            "nvnCommandBufferBindColorState",
+            "nvnCommandBufferBindChannelMaskState",
+            "nvnCommandBufferBindDepthStencilState",
+            "nvnCommandBufferBindBlendState",
+            "nvnCommandBufferBindPolygonState",
+            "nvnCommandBufferBindMultisampleState",
+        ];
+        for repeats in [1, 2, 8192] {
+            let mut lists = Vec::new();
+            let mut snapshots: [StateSnapshots; 8] = Default::default();
+            for list in 0..512 {
+                let mut commands = Vec::new();
+                for group in 0..16 {
+                    let n = list * 16 + group;
+                    for (index, name) in names.iter().enumerate() {
+                        if n % repeats == 0 {
+                            snapshots[index] = vec![BTreeMap::new()].into();
+                        }
+                        commands.push(Command {
+                            name,
+                            x: [n; 8],
+                            v: [n; 8],
+                            captured: Vec::new(),
+                            states: snapshots[index].clone(),
+                        });
+                    }
+                }
+                lists.push(std::sync::Arc::new(commands));
+            }
+            measure_lists(lists, |nvn| {
+                for (name, snapshot) in names.iter().zip(&snapshots) {
+                    let rest = without_prefix(name, "nvnCommandBuffer");
+                    let key = if rest == "BindBlendState" {
+                        "BindBlendState/0"
+                    } else {
+                        rest
+                    };
+                    let latest = &nvn.render.state[key];
+                    assert!(latest.states.ptr_eq(snapshot));
+                    assert_eq!(latest.x, [8191; 8]);
+                    assert_eq!(latest.v, [8191; 8]);
+                }
+            });
+        }
+    }
+
     fn measure_binding_replay(vertices: bool, programs: bool) {
-        let mut cpu = Cpu::default();
-        let mut memory = Memory::new(1 << 39);
-        let mut guest = Guest {
-            cpu: &mut cpu,
-            memory: GuestMemory::Checked(&mut memory),
-            counter: None,
-        };
-        let mut nvn = Nvn::default();
         let lists: Vec<std::sync::Arc<Vec<Command>>> = (0..512)
             .map(|list| {
                 std::sync::Arc::new(
@@ -15484,25 +15595,7 @@ mod tests {
                 )
             })
             .collect();
-        for pass in 0..13 {
-            let work = nvn.pending.entry(1).or_default();
-            for (i, commands) in lists.iter().enumerate() {
-                work.push_back(QueueItem::List {
-                    commands: commands.clone(),
-                    next: 0,
-                    descriptor_epoch: i as u64 / 16,
-                    submission: i as u64 + 1,
-                });
-            }
-            let start = std::time::Instant::now();
-            loop {
-                nvn.replay_budget = Some(ReplayBudget::new(96, false));
-                nvn.pump_queues(&mut guest).unwrap();
-                if !nvn.replay_paused() {
-                    break;
-                }
-            }
-            let elapsed = start.elapsed();
+        measure_lists(lists, |nvn| {
             assert_eq!(nvn.render.scissor, Some([1, 15, 65535, 16]));
             let texture = if vertices { 65531 } else { 65533 };
             assert_eq!(
@@ -15524,6 +15617,38 @@ mod tests {
             }
             assert_eq!(nvn.render.bound_uniforms.get(1, 15).unwrap().x[3], 65534);
             assert_eq!(nvn.render.bound_storage.get(1, 15).unwrap().x[3], 65532);
+        });
+    }
+
+    fn measure_lists(lists: Vec<std::sync::Arc<Vec<Command>>>, check: impl Fn(&Nvn)) {
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut nvn = Nvn::default();
+        for pass in 0..13 {
+            let work = nvn.pending.entry(1).or_default();
+            for (i, commands) in lists.iter().enumerate() {
+                work.push_back(QueueItem::List {
+                    commands: commands.clone(),
+                    next: 0,
+                    descriptor_epoch: i as u64 / 16,
+                    submission: i as u64 + 1,
+                });
+            }
+            let start = std::time::Instant::now();
+            loop {
+                nvn.replay_budget = Some(ReplayBudget::new(96, false));
+                nvn.pump_queues(&mut guest).unwrap();
+                if !nvn.replay_paused() {
+                    break;
+                }
+            }
+            let elapsed = start.elapsed();
+            check(&nvn);
             if pass > 2 {
                 println!("replay ns {}", elapsed.as_nanos());
             }

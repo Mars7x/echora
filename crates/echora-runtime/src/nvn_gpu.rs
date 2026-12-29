@@ -2479,7 +2479,6 @@ impl RasterBindings {
         command: &Command,
         state: &mut super::FastMap<&'static str, Command>,
     ) {
-        use std::collections::hash_map::Entry;
         static EMPTY: BTreeMap<String, super::Args> = BTreeMap::new();
         let props = command.states.first().unwrap_or(&EMPTY);
         let value = |name: &str, default| props.get(name).map_or(default, |args| args.x[0]);
@@ -2499,24 +2498,9 @@ impl RasterBindings {
         } else {
             (kind, 0)
         };
-        // Each key owns disjoint raster fields, including blend factors,
-        // enables and channel masks. Rebinding the same immutable snapshot
-        // only changes the arguments visible in diagnostic command dumps.
-        match state.entry(key) {
-            Entry::Occupied(mut entry) if entry.get().states.ptr_eq(&command.states) => {
-                let previous = entry.get_mut();
-                previous.name = command.name;
-                previous.x = command.x;
-                previous.v = command.v;
-                previous.captured.clone_from(&command.captured);
-                return;
-            }
-            Entry::Occupied(mut entry) => {
-                entry.insert(command.clone());
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(command.clone());
-            }
+        // Each key owns disjoint raster fields, including per-target blends.
+        if !super::replace_snapshot(state, key, command) {
+            return;
         }
         match kind {
             "BindPolygonState" => {
