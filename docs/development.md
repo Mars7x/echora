@@ -543,8 +543,9 @@ To measure [counter recording](research.md#recording-repeated-visibility-reports
 and [copy-back](research.md#copying-completed-reports-back) on a Vulkan
 device, run the manual test below. It reports recording time per pair and
 copy time per 512-report batch. The GPU flush between the two and the
-timestamp checks after each batch are outside both timers. Use the same
-driver for comparisons.
+timestamp checks after each batch are outside both timers. Spacing 32
+leaves a 16-byte gap between reports. Spacing 16 exercises a single
+merged range. Use the same driver for comparisons.
 
 ```sh
 ECHORA_GPU=1 cargo test --offline --locked \
@@ -552,6 +553,11 @@ ECHORA_GPU=1 cargo test --offline --locked \
   --config 'profile.test.package.echora-gpu.opt-level=3' \
   -p echora-runtime --lib sample_report_cost -- --ignored --nocapture
 ```
+
+Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib adjacent_reports_use_history`
+to check a mixture of adjacent and isolated reports. The test removes
+the middle ID on its second pass and verifies that replay copies the
+whole batch from the mirror.
 
 To measure [pending report lookups](research.md#looking-up-pending-visibility-reports)
 on a device with buffer addresses, run the command below. Each row gives

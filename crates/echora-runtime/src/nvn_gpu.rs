@@ -9933,29 +9933,51 @@ impl Nvn {
             return Ok(());
         }
 
-        // If every requested range is an intact counter, the same fence
-        // we wait for below publishes its sum to host-visible memory.
-        // Otherwise queue the regular packed copies before waiting.
+        // The common layout has a gap between reports. Adjacent reports
+        // merge into a single dirty range but still have independent IDs.
+        let mut adjacent = false;
         let counters = batches.iter().all(|(base, ranges)| {
             let pool = &backend.resident[base];
             ranges.len() <= pool.reports.len()
                 && ranges.iter().all(|&(offset, length)| {
-                    length == 16 && pool.reports.contains_key(&(base + offset))
+                    let start = base + offset;
+                    if length == 16 {
+                        return pool.reports.contains_key(&start);
+                    }
+                    adjacent = true;
+                    length.is_multiple_of(16)
+                        && length / 16 <= pool.reports.len() as u64
+                        && (start..start + length)
+                            .step_by(16)
+                            .all(|at| pool.reports.contains_key(&at))
                 })
         });
         let reports = if counters {
             backend.flush_resident_reads()?;
-            // A late read can miss an expired result. Gather the whole
-            // set before touching guest memory so a miss falls back to
-            // the original transfers with no partial writes.
+            // A late read can miss an expired result. Gather every report
+            // before writing any guest bytes so the batch falls back as a unit.
             batches
                 .iter()
                 .map(|(base, ranges)| {
                     let pool = &backend.resident[base];
-                    ranges
-                        .iter()
-                        .map(|(off, _)| pool.finished_report(&backend.renderer, base + off))
-                        .collect::<Option<Vec<_>>>()
+                    let count = if adjacent {
+                        ranges.iter().map(|&(_, len)| len as usize / 16).sum()
+                    } else {
+                        ranges.len()
+                    };
+                    let mut data = Vec::with_capacity(count);
+                    if adjacent {
+                        for &(off, len) in ranges {
+                            for at in (base + off..base + off + len).step_by(16) {
+                                data.push(pool.finished_report(&backend.renderer, at)?);
+                            }
+                        }
+                    } else {
+                        for &(off, _) in ranges {
+                            data.push(pool.finished_report(&backend.renderer, base + off)?);
+                        }
+                    }
+                    Some(data)
                 })
                 .collect::<Option<Vec<_>>>()
         } else {
@@ -10011,8 +10033,17 @@ impl Nvn {
                     Ok(())
                 };
                 if let Some(reports) = &reports {
-                    for (&(offset, _), data) in ranges.iter().zip(&reports[index]) {
-                        store(offset, data)?;
+                    if adjacent {
+                        let mut bytes = reports[index].as_flattened();
+                        for &(offset, length) in ranges {
+                            let (data, rest) = bytes.split_at(length as usize);
+                            store(offset, data)?;
+                            bytes = rest;
+                        }
+                    } else {
+                        for (&(offset, _), data) in ranges.iter().zip(&reports[index]) {
+                            store(offset, data)?;
+                        }
                     }
                 } else {
                     for (token, indices) in &transfers[index] {
@@ -25241,14 +25272,14 @@ mod replay_input_wait_tests {
             memory: GuestMemory::View(&mut view),
             counter: None,
         };
-        for stride in [1u64, 47, 511] {
+        for (stride, spacing) in [(1u64, 32), (47, 32), (511, 32), (1, 16)] {
             let mut times = Vec::new();
             let mut copies = Vec::new();
             for pass in 0..41 {
                 let started = std::time::Instant::now();
                 for i in 0..512 {
                     nvn.gpu_samples_reset().unwrap();
-                    let offset = ((i * stride) % 512) * 32;
+                    let offset = ((i * stride) % 512) * spacing;
                     assert!(
                         nvn.gpu_samples_report(&mut core, address + offset, 1000 * pass + i)
                             .unwrap()
@@ -25266,7 +25297,7 @@ mod replay_input_wait_tests {
                 nvn.resolve_resident(&mut core, None).unwrap();
                 copies.push(started.elapsed().as_nanos());
                 for i in 0..512 {
-                    let offset = ((i * stride) % 512) * 32;
+                    let offset = ((i * stride) % 512) * spacing;
                     assert_eq!(
                         core.memory.read_u64(base + offset + 8).unwrap(),
                         1000 * pass + i
@@ -25274,9 +25305,15 @@ mod replay_input_wait_tests {
                 }
             }
             copies.sort_unstable();
-            eprintln!("stride {stride}: {} ns per completed batch", copies[20]);
+            eprintln!(
+                "stride {stride} spacing {spacing}: {} ns per completed batch",
+                copies[20]
+            );
             times.sort_unstable();
-            eprintln!("stride {stride}: {} ns per reset and report", times[20]);
+            eprintln!(
+                "stride {stride} spacing {spacing}: {} ns per reset and report",
+                times[20]
+            );
         }
     }
 
@@ -25385,6 +25422,53 @@ mod replay_input_wait_tests {
         assert_eq!(backend.dirty.len(), 1);
         assert_eq!(backend.dirty[&2].as_slice(), std::slice::from_ref(&(0..1)));
         assert_eq!(core.memory.read_u64(base + 40).unwrap(), 32);
+    }
+
+    #[test]
+    fn adjacent_reports_use_history_until_a_report_is_invalidated() {
+        let Some((mut nvn, mut memory, base, address)) = counter_fixture(0x22) else {
+            return;
+        };
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        for pass in 0..2 {
+            for offset in [32, 0, 16, 64] {
+                nvn.gpu_samples_reset().unwrap();
+                assert!(
+                    nvn.gpu_samples_report(&mut core, address + offset, 100 * pass + offset + 1)
+                        .unwrap()
+                );
+            }
+            if pass == 1 {
+                // A missing middle ID must send the entire request to the mirror.
+                nvn.gpu
+                    .as_mut()
+                    .unwrap()
+                    .resident
+                    .get_mut(&base)
+                    .unwrap()
+                    .reports
+                    .remove(&(base + 16));
+            }
+            nvn.resolve_resident(&mut core, None).unwrap();
+            for offset in [0, 16, 32, 64] {
+                assert_eq!(core.memory.read_u64(base + offset).unwrap(), 0);
+                assert_eq!(
+                    core.memory.read_u64(base + offset + 8).unwrap(),
+                    100 * pass + offset + 1
+                );
+            }
+            let backend = nvn.gpu.as_ref().unwrap();
+            assert_eq!(backend.stat_value("stat: resident readback batches"), pass);
+            assert_eq!(
+                backend.stat_value("stat: resident ranges from completed sample reports"),
+                2
+            );
+        }
     }
 
     #[test]

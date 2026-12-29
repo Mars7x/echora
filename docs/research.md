@@ -4622,6 +4622,38 @@ the median of 41 batches. Both builds checked every timestamp.
 
 GPU waits are unchanged. This test does not measure frame rate.
 
+### Adjacent visibility reports
+
+A visibility report occupies 16 bytes. Dirty range tracking merges
+adjacent reports, so two intact reports used to look like a single
+32-byte write and require a transfer from the GPU mirror. Replay now
+checks each 16-byte slot. It waits for the same fence and collects the
+counts and timestamps before writing any guest bytes. If any slot is
+partial, missing or expired, the whole request uses the mirror. Intact
+runs use one guest write per merged range. Statistics count ranges,
+so a single range can represent several reports.
+
+The [copy benchmark](development.md#testing-visibility-counter-order)
+ran on one CPU with Lavapipe against `946da52`. We alternated order for
+12 measured pairs after two warm-up pairs. Each run used the median
+of 41 batches and verified every timestamp. Times are microseconds per
+512 completed reports, starting after the initial GPU flush.
+
+| Spacing in bytes | Recording stride | Previous | Revised |
+| ---: | ---: | ---: | ---: |
+| 32 | 1 | 11.87 | 11.43 |
+| 32 | 47 | 11.86 | 11.41 |
+| 32 | 511 | 11.82 | 11.36 |
+| 16 | 1 | 24.66 | 7.20 |
+
+Gathering IDs in a separate array first made the spaced cases about 21%
+slower. Keeping a separate loop for spaced reports and reserving space
+for all the results reduced time by 3.7–4.0% in those cases. The median
+paired reduction for adjacent reports was 70.8%. An earlier forest run
+recovered all 815,046 ranges from history with no readback batches.
+There is no evidence that adjacent reports dominated that route or that
+these savings translate directly to higher FPS.
+
 ### Visibility reports used by shaders
 
 On Lavapipe a compute shader read the initial value 1 from a storage
