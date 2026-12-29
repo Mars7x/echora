@@ -2363,6 +2363,24 @@ was added afterward. Tests on software Vulkan checked retired buffers
 and the CPU tests covered holes, overlapping allocations, short ranges,
 adjacent ranges and address overflow. The failure remains unresolved.
 
+### Page table checks on Radeon
+
+On `86b6a18`, we enabled `ECHORA_CHECK_PAGE_TABLE=1` and top-of-pipe
+progress markers inside render passes on the RX 9070 XT. We compared
+the counters after the profiling reset on each route.
+
+| Route | Presents | Tables checked / built | Diagnostic FPS |
+| --- | --- | ---: | ---: |
+| Forest | 3,800–4,600 | 1,026 / 1,026 | 20.796 |
+| Room | 4,000–5,600 | 1,627 / 1,627 | 23.109 |
+
+Both runs completed without device loss, skipped operations, stale
+submissions or sync timeouts. No check found an uncovered page.
+The check cannot detect a later change to a submitted mapping or
+prove that a shader used a valid offset. The intermittent fault remains
+open. We exclude these runs from performance comparisons because both
+the table scans and the markers add work.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

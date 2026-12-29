@@ -102,6 +102,7 @@ cat "$trial/pacing.txt"
 if [ -n "$preset" ]; then
     python3 - "$trial/report.json" "$preset" "$3" "$4" <<'PY'
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -163,6 +164,12 @@ if slot_ns is not None:
 reads = notes.get("stat: replay deferred mapped uniform reads")
 if reads is not None:
     print(f"Deferred uniform reads {reads}")
+if os.environ.get("ECHORA_CHECK_PAGE_TABLE") == "1":
+    checked = notes.get("stat: page tables checked", 0)
+    built = notes.get("stat: page table builds", 0)
+    print(f"GPU page tables checked {checked:,} of {built:,}")
+    if not built or checked != built:
+        sys.exit("Incomplete GPU page table diagnostics")
 skips = sum(count for note, count in notes.items() if "skipped:" in note)
 stale = nvn["stale_command_submissions"]
 timeouts = sum(nvn["sync_timeouts"].values())

@@ -89,6 +89,8 @@ at forest present 3,893. A [third failure during load](docs/research.md#forest-d
 occurred at present 3,314. The cause remains open. The
 [page table check](docs/development.md#checking-gpu-page-mappings)
 can stop a diagnostic run if a new table points outside known allocations.
+[Both saved routes](docs/research.md#page-table-checks-on-radeon) completed
+with all 2,653 table builds in the measured windows checked.
 A separate
 [windowed submission fix](docs/research.md#submission-failures-before-presentation)
 stops recording after a failed submission and saves

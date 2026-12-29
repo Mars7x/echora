@@ -185,6 +185,12 @@ resident buffers, individual imports, retained imports and packed
 ranges. A page must fit within one range. On failure the runtime
 rejects the binding and reports the first uncovered GPU page and device
 address. The `stat: page tables checked` counter tracks successful checks.
+With this option enabled, benchmark presets print the number checked
+and the number built in the measured window. They exit with an error
+if no builds were recorded or the counts differ. A successful check
+covers the CPU table at build time. It cannot establish which addresses
+a shader later accessed.
+
 Scanning the table can affect frame times. Leave the option unset for
 performance comparisons.
 

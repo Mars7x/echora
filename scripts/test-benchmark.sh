@@ -1,6 +1,7 @@
 #!/bin/sh
 # Exercise the benchmark with synthetic timestamps and a disposable save.
 set -eu
+unset ECHORA_CHECK_PAGE_TABLE
 root=$PWD
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
@@ -52,6 +53,10 @@ nvn = dict(presented_frames=stop, present_timestamps_us=list(range(stop)),
            gpu_notes={"draw skipped: mip": 21} if case == "skip" else {"draw": 50},
            stale_command_submissions=int(case == "stale"),
            sync_timeouts={"0x1": 1} if case == "timeout" else {})
+if case in ("covered", "partial", "unchecked"):
+    nvn["gpu_notes"]["stat: page table builds"] = 1_026
+    if case != "unchecked":
+        nvn["gpu_notes"]["stat: page tables checked"] = 1_026 - int(case == "partial")
 with open("synthetic report.json", "w") as f:
     data = {"nvn": nvn}
     if case == "clean":
@@ -143,6 +148,12 @@ if grep -Eq 'instructions/µs|µs/draw|µs/check|µs/submit|per submission|^3800
 grep -q 'Updated progress' output
 if "$benchmark" --leave-room unchanged "start save" > output 2>&1; then exit 1; fi
 grep -q 'No changed progress save' output
+ECHORA_CHECK_PAGE_TABLE=1 "$benchmark" --forest covered "start save" > output
+grep -Fxq 'GPU page tables checked 1,026 of 1,026' output
+for case in partial unchecked idle; do
+    if ECHORA_CHECK_PAGE_TABLE=1 "$benchmark" --room "$case" "start save" > output 2>&1; then exit 1; fi
+    grep -Fxq 'Incomplete GPU page table diagnostics' output
+done
 for case in skip stale timeout; do
     if "$benchmark" --room "$case" "start save" > output 2>&1; then exit 1; fi
     grep -q 'Room replay failed validation' output
