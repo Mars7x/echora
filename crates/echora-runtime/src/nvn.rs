@@ -1441,6 +1441,7 @@ pub struct RenderState {
     bound_storage: StageBindings<BindingArgs>,
     /// Vertex streams have one slot namespace shared by all stages.
     bound_vertices: StageBindings<BindingArgs, 1>,
+    programs: [Option<ProgramBinding>; 8],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1622,7 +1623,38 @@ impl TextureBindings {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ProgramBinding {
+    buffer: u64,
+    program: u64,
+    bits: u64,
+}
+
 impl RenderState {
+    fn bind_program(&mut self, buffer: u64, program: u64, bits: u64) {
+        let binding = ProgramBinding {
+            buffer,
+            program,
+            bits,
+        };
+        for (bit, slot) in self.programs.iter_mut().enumerate() {
+            if bits & (1 << bit) != 0 {
+                *slot = Some(binding);
+            }
+        }
+    }
+
+    fn program(&self, bit: usize) -> Option<u64> {
+        self.programs[bit].map(|binding| binding.program)
+    }
+
+    fn bound_programs(&self) -> impl Iterator<Item = (usize, ProgramBinding)> + '_ {
+        self.programs
+            .iter()
+            .enumerate()
+            .filter_map(|(bit, slot)| Some((bit, (*slot)?)))
+    }
+
     fn viewport(&self) -> Option<[f32; 4]> {
         let command = self.state.get("SetViewport")?;
         if command.name == "nvnCommandBufferSetViewports" {
@@ -7350,8 +7382,9 @@ impl Nvn {
                         line.push_str(&format!(" guest words {words:?}"));
                     }
                     if rest.starts_with("Draw") || rest.starts_with("Dispatch") {
-                        let program = self.render.state.get("BindProgram").map(|bind| bind.x[1]);
-                        line.push_str(&format!(" program {program:x?}"));
+                        for (bit, bind) in self.render.bound_programs() {
+                            line.push_str(&format!(" program[{bit}]={:#x}", bind.program));
+                        }
                     }
                     eprintln!("{line}");
                 }
@@ -7411,11 +7444,8 @@ impl Nvn {
                         // BindProgram(cmd, program, stage bits): a program
                         // replaces the stages its bits name (inferred).
                         "BindProgram" => {
-                            for bit in 0..8 {
-                                if command.x[2] >> bit & 1 != 0 {
-                                    self.render.state.insert(program_key(bit), command.clone());
-                                }
-                            }
+                            self.render
+                                .bind_program(command.x[0], command.x[1], command.x[2]);
                             return Ok(());
                         }
                         // Another pool: every handle may name other entries.
@@ -8211,13 +8241,11 @@ impl Nvn {
         // Stage keys by stage bit, from each bound program's stages.
         let stages: Vec<serde_json::Value> = self
             .render
-            .state
-            .iter()
-            .filter_map(|(key, bind)| Some((key.strip_prefix("BindProgram@")?, bind)))
+            .bound_programs()
             .map(|(bit, bind)| {
                 let keys: Vec<String> = self
                     .objects
-                    .get(&bind.x[1])
+                    .get(&bind.program)
                     .map(|program| {
                         (0..6)
                             .filter_map(|index| program.state.get(&format!("Stage{index}")))
@@ -8226,7 +8254,7 @@ impl Nvn {
                             .collect()
                     })
                     .unwrap_or_default();
-                serde_json::json!([bit, format!("{:#x}", bind.x[1]), keys])
+                serde_json::json!([bit.to_string(), format!("{:#x}", bind.program), keys])
             })
             .collect();
         let binds: Vec<serde_json::Value> = self
@@ -8315,12 +8343,9 @@ impl Nvn {
                 });
             text += &format!("indirect record words {words:x?}\n");
         }
-        for (key, bind) in &self.render.state {
-            let Some(bit) = key.strip_prefix("BindProgram@") else {
-                continue;
-            };
-            text += &format!("program bit {bit} object {:#x}\n", bind.x[1]);
-            let Some(object) = self.objects.get(&bind.x[1]) else {
+        for (bit, bind) in self.render.bound_programs() {
+            text += &format!("program bit {bit} object {:#x}\n", bind.program);
+            let Some(object) = self.objects.get(&bind.program) else {
                 continue;
             };
             for index in 0..6 {
@@ -8544,11 +8569,8 @@ impl Nvn {
     /// them).
     fn bound_stage_keys(&self, core: &Guest) -> Vec<u64> {
         let mut keys = Vec::new();
-        for (key, bind) in &self.render.state {
-            if !key.starts_with("BindProgram@") {
-                continue;
-            }
-            let Some(object) = self.objects.get(&bind.x[1]) else {
+        for (_, bind) in self.render.bound_programs() {
+            let Some(object) = self.objects.get(&bind.program) else {
                 continue;
             };
             for index in 0..6 {
@@ -10429,25 +10451,10 @@ fn release_list(list: std::sync::Arc<Vec<Command>>) {
         .send(list);
 }
 
-/// The singular command a plural bind stands for, and the words of each
-/// array entry (a handle, or a buffer range's address and size).
-/// `render.state`'s key for the program bound for stage bit `bit` (0..8).
-pub(crate) fn program_key(bit: u32) -> &'static str {
-    const KEYS: [&str; 8] = [
-        "BindProgram@0",
-        "BindProgram@1",
-        "BindProgram@2",
-        "BindProgram@3",
-        "BindProgram@4",
-        "BindProgram@5",
-        "BindProgram@6",
-        "BindProgram@7",
-    ];
-    KEYS[bit as usize]
-}
-
 const MAX_ARRAY_BINDINGS: usize = 32;
 
+/// The singular command a plural bind stands for, and the words of each
+/// array entry (a handle, or a buffer range's address and size).
 fn plural_bind(rest: &str) -> Option<(&'static str, usize)> {
     // strip_suffix, not trim_end_matches: this runs for every replayed
     // command, and a &str pattern search sets up a searcher per call.
@@ -14958,7 +14965,7 @@ mod tests {
 
     /// A shader pool at guest `base` (GPU `GPU_ADDRESS_BASE`) holding a
     /// program that ends at +0x308, with a version word at +0x100.
-    fn shader_pool_fixture(memory: &mut Memory, base: u64) -> Nvn {
+    pub(super) fn shader_pool_fixture(memory: &mut Memory, base: u64) -> Nvn {
         let size = 0x2000;
         memory
             .map(base, size, READ | WRITE, STATE_NORMAL, "shader pool")
@@ -15314,16 +15321,22 @@ mod tests {
     #[test]
     #[ignore = "manual queue replay benchmark"]
     fn replay_binding_cost() {
-        measure_binding_replay(false);
+        measure_binding_replay(false, false);
     }
 
     #[test]
     #[ignore = "manual queue replay benchmark with vertex buffers"]
     fn replay_vertex_binding_cost() {
-        measure_binding_replay(true);
+        measure_binding_replay(true, false);
     }
 
-    fn measure_binding_replay(vertices: bool) {
+    #[test]
+    #[ignore = "manual queue replay benchmark with program changes"]
+    fn replay_program_binding_cost() {
+        measure_binding_replay(false, true);
+    }
+
+    fn measure_binding_replay(vertices: bool, programs: bool) {
         let mut cpu = Cpu::default();
         let mut memory = Memory::new(1 << 39);
         let mut guest = Guest {
@@ -15338,13 +15351,27 @@ mod tests {
                     (0..128)
                         .map(|i| Command {
                             name: match i % 8 {
+                                0 if programs && i % 32 == 0 => "nvnCommandBufferBindProgram",
                                 5 if vertices => "nvnCommandBufferBindVertexBuffer",
                                 0 | 3 | 5 => "nvnCommandBufferBindTexture",
                                 1 | 2 | 6 => "nvnCommandBufferBindUniformBuffer",
                                 4 => "nvnCommandBufferBindStorageBuffer",
                                 _ => "nvnCommandBufferSetScissor",
                             },
-                            x: [0, list % 6, i / 8, list * 128 + i, 16, 0, 0, 0],
+                            x: if programs && i % 32 == 0 {
+                                [
+                                    1,
+                                    list * 128 + i + 1,
+                                    [0xff, 0xdf, 3, 2][i as usize / 32],
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                ]
+                            } else {
+                                [0, list % 6, i / 8, list * 128 + i, 16, 0, 0, 0]
+                            },
                             v: [0; 8],
                             captured: Vec::new(),
                             states: Default::default(),
@@ -15378,6 +15405,11 @@ mod tests {
                 nvn.render.bound_textures.get(1, 15),
                 Some(&[texture, 16, 0])
             );
+            if programs {
+                for (bit, program) in [(0, 65473), (1, 65505), (5, 65409), (7, 65441)] {
+                    assert_eq!(nvn.render.program(bit), Some(program));
+                }
+            }
             if vertices {
                 let (_, bind) = nvn
                     .render

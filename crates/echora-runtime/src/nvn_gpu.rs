@@ -2264,6 +2264,35 @@ fn nvn_stage(stage: Stage) -> u32 {
     }
 }
 
+struct MeshStages {
+    task: Option<super::Args>,
+    mesh: Option<super::Args>,
+    fragment: Option<super::Args>,
+    geometry: Option<[u8; 0x50]>,
+}
+
+impl super::RenderState {
+    /// A combined program can remain in another graphics slot after a
+    /// fragment-only rebind. Visit the explicit fragment program first,
+    /// then the remaining graphics programs once each in slot order.
+    fn mesh_programs(&self) -> impl Iterator<Item = u64> + '_ {
+        let fragment = nvn_stage(Stage::Fragment) as usize;
+        let compute = nvn_stage(Stage::Compute) as usize;
+        let order = std::iter::once(fragment).chain(
+            (0..self.programs.len()).filter(move |&slot| slot != fragment && slot != compute),
+        );
+        let mut seen = [None; 8];
+        order.filter_map(move |slot| {
+            let program = self.program(slot)?;
+            if seen.contains(&Some(program)) {
+                return None;
+            }
+            seen[slot] = Some(program);
+            Some(program)
+        })
+    }
+}
+
 /// Where NVN stage `nvn`'s storage buffer table starts in the driver
 /// constants c0 (16 bytes a slot): 0x110 + 0x100 * the hardware's stage
 /// order (vertex, tessellation control, tessellation evaluation,
@@ -4264,12 +4293,6 @@ impl Nvn {
         // The same programs as the last draw, within a present and with no
         // flush of guest memory since (program code is revalidated once a
         // present, as textures are): its stages again.
-        let bind = |bit: u32| {
-            self.render
-                .state
-                .get(super::program_key(bit))
-                .map(|command| command.x[1])
-        };
         let attributes = self
             .render
             .state
@@ -4280,8 +4303,10 @@ impl Nvn {
         if self.program_memo.0 != stamp {
             self.program_memo = (stamp, HashMap::default());
         }
-        let key = bind(0)
-            .zip(bind(1))
+        let key = self
+            .render
+            .program(0)
+            .zip(self.render.program(1))
             .map(|(vertex, fragment)| (vertex, fragment, self.fragment_output_types()));
         if let Some(key) = key
             && let Some((memo_attributes, bound)) = self.program_memo.1.get(&key)
@@ -4298,12 +4323,11 @@ impl Nvn {
 
     fn resolve_bound_program(&mut self, core: &Guest) -> Result<BoundProgram, String> {
         let entry = |bit| {
-            let bind = self
+            let program = self
                 .render
-                .state
-                .get(super::program_key(bit))
+                .program(bit as usize)
                 .ok_or_else(|| format!("no program bound for stage {bit}"))?;
-            self.program_stage(core, bind.x[1], bit)
+            self.program_stage(core, program, bit)
         };
         let entries = [entry(0)?, entry(1)?];
         let addresses = entries.map(|stage| stage.x[0]);
@@ -4391,10 +4415,7 @@ impl Nvn {
             if slot == nvn_stage(Stage::Compute) as usize {
                 return None;
             }
-            self.render
-                .state
-                .get(super::program_key(slot as u32))
-                .map(|bind| bind.x[1])
+            self.render.program(slot)
         });
         let stamp = (self.presented_frames, self.flush_epoch);
         if self.mesh_program_memo.0 != stamp {
@@ -4409,43 +4430,13 @@ impl Nvn {
         Ok(found)
     }
 
-    fn resolve_bound_mesh_program(&mut self, core: &Guest) -> Result<BoundProgram, String> {
+    fn mesh_stages(&self, core: &Guest) -> MeshStages {
         // The graphics stages' programs: the COMPUTE bit's (5, NVN's
         // 0x20) is not one. A program bound for every bit (0xff, as the
         // game binds its tile classifier) stays in the compute slot while
         // later graphics binds (0xdf) replace the rest; its fragment stage
         // then drew every following mesh draw.
-        let programs = self
-            .render
-            .state
-            .iter()
-            .filter(|(key, _)| key.starts_with("BindProgram@") && **key != "BindProgram@5")
-            .map(|(_, bind)| bind.x[1]);
-        // For the skip reasons: each bound bit's program and its stages'
-        // header types and +0x60 words.
-        let bound = || {
-            self.render
-                .state
-                .iter()
-                .filter_map(|(key, bind)| Some((key.strip_prefix("BindProgram@")?, bind)))
-                .map(|(bit, bind)| {
-                    let stages: Vec<String> = super::PROGRAM_STAGE_KEYS
-                        .into_iter()
-                        .filter_map(|key| {
-                            let stage = self.objects.get(&bind.x[1])?.state.get(key)?;
-                            let (code, _) = self.stage_code(core, stage.x[0])?;
-                            let kind = code.get(..4).map_or(0, |word| {
-                                (u32::from_le_bytes(word.try_into().unwrap()) >> 10) & 0xf
-                            });
-                            let sizes = core.memory.read_u32(stage.x[1] + 0x60).unwrap_or(0);
-                            Some(format!("t{kind}/{sizes:x}"))
-                        })
-                        .collect();
-                    format!("{bit}:{}", stages.join("+"))
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
+        let programs = self.render.mesh_programs();
         let mut stages: Vec<super::Args> = Vec::new();
         for program in programs {
             let Some(object) = self.objects.get(&program) else {
@@ -4472,13 +4463,14 @@ impl Nvn {
             }
             let kind = (u32::from_le_bytes([code[0], code[1], code[2], code[3]]) >> 10) & 0xf;
             match kind {
-                5 => fragment = Some(*stage),
+                // The explicit fragment binding is visited first.
+                5 if fragment.is_none() => fragment = Some(*stage),
                 4 => {
                     let mut header = [0u8; 0x50];
                     header.copy_from_slice(&code[..0x50]);
                     geometry = Some(header);
                 }
-                1 | 3 if control(stage, 0x60) != 0 => mesh = Some((*stage, kind)),
+                1 | 3 if control(stage, 0x60) != 0 => mesh = Some(*stage),
                 // A task program's threads (+0x58 bits 5:0) are never 0; a
                 // vertex program has 0 there. One is still bound from the
                 // draws before when a mesh program replaces only other
@@ -4488,7 +4480,48 @@ impl Nvn {
                 _ => {}
             }
         }
-        let (mesh, _) = mesh.ok_or_else(|| format!("no mesh program is bound ({})", bound()))?;
+        MeshStages {
+            task,
+            mesh,
+            fragment,
+            geometry,
+        }
+    }
+
+    fn resolve_bound_mesh_program(&mut self, core: &Guest) -> Result<BoundProgram, String> {
+        // For the skip reasons: each bound bit's program and its stages'
+        // header types and +0x60 words.
+        let bound = || {
+            self.render
+                .bound_programs()
+                .map(|(bit, bind)| {
+                    let stages: Vec<String> = super::PROGRAM_STAGE_KEYS
+                        .into_iter()
+                        .filter_map(|key| {
+                            let stage = self.objects.get(&bind.program)?.state.get(key)?;
+                            let (code, _) = self.stage_code(core, stage.x[0])?;
+                            let kind = code.get(..4).map_or(0, |word| {
+                                (u32::from_le_bytes(word.try_into().unwrap()) >> 10) & 0xf
+                            });
+                            let sizes = core.memory.read_u32(stage.x[1] + 0x60).unwrap_or(0);
+                            Some(format!("t{kind}/{sizes:x}"))
+                        })
+                        .collect();
+                    format!("{bit}:{}", stages.join("+"))
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let control = |stage: &super::Args, offset: u64| {
+            core.memory.read_u32(stage.x[1] + offset).unwrap_or(0)
+        };
+        let MeshStages {
+            task,
+            mesh,
+            fragment,
+            geometry,
+        } = self.mesh_stages(core);
+        let mesh = mesh.ok_or_else(|| format!("no mesh program is bound ({})", bound()))?;
         let fragment = fragment.ok_or_else(|| {
             format!(
                 "no fragment program is bound with the mesh program ({})",
@@ -7782,14 +7815,13 @@ impl Nvn {
         // results it stores back into a texture's memory invalidate it
         // (`gpu_invalidate`, which evicts the bindings over those bytes);
         // guest textures are checked again each present.
-        let bind = self
+        let handle = self
             .render
-            .state
-            .get("BindProgram@5")
+            .program(nvn_stage(Stage::Compute) as usize)
             .ok_or("no compute program bound")?;
         let program = self
             .objects
-            .get(&bind.x[1])
+            .get(&handle)
             .ok_or("bound compute program is not initialized")?;
         let stage_args = program
             .state
@@ -14448,13 +14480,11 @@ impl Nvn {
         };
         let bound: Vec<String> = if traced_program {
             self.render
-                .state
-                .iter()
-                .filter(|(key, _)| key.starts_with("BindProgram@"))
-                .map(|(key, bind)| {
+                .bound_programs()
+                .map(|(bit, bind)| {
                     format!(
-                        "{key}:program {:#x} bits {:#x} from buffer {:#x}",
-                        bind.x[1], bind.x[2], bind.x[0]
+                        "BindProgram@{bit}:program {:#x} bits {:#x} from buffer {:#x}",
+                        bind.program, bind.bits, bind.buffer
                     )
                 })
                 .chain(
@@ -19938,6 +19968,76 @@ mod pool_tests {
     use std::sync::Arc;
 
     #[test]
+    fn mesh_fragment_rebind_wins_over_combined_and_compute_programs() {
+        use crate::nvn::{GPU_ADDRESS_BASE, tests::shader_pool_fixture};
+        let base = 0x10000;
+        let mut memory = echora_guest::memory::Memory::new(1 << 39);
+        let mut nvn = shader_pool_fixture(&mut memory, base);
+        for (handle, offset) in [(2, 0), (3, 0x400), (4, 0x800)] {
+            memory
+                .write(base + offset, &(5u32 << 10).to_le_bytes())
+                .unwrap();
+            nvn.initialize(handle, "Program", BTreeMap::new()).unwrap();
+            nvn.objects.get_mut(&handle).unwrap().state.insert(
+                "Stage0".into(),
+                Args {
+                    x: [GPU_ADDRESS_BASE + offset, 0, 0, 0],
+                    ..Args::default()
+                },
+            );
+        }
+        // Program 3 includes both a mesh stage and the old fragment stage.
+        memory
+            .write(base + 0xc00, &(3u32 << 10).to_le_bytes())
+            .unwrap();
+        memory
+            .write(base + 0x1060, &0x10001u32.to_le_bytes())
+            .unwrap();
+        nvn.objects.get_mut(&3).unwrap().state.insert(
+            "Stage1".into(),
+            Args {
+                x: [GPU_ADDRESS_BASE + 0xc00, base + 0x1000, 0, 0],
+                ..Args::default()
+            },
+        );
+        let mut cpu = echora_guest::cpu::Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let bind = |nvn: &mut Nvn, guest: &mut Guest, handle, bits| {
+            nvn.execute_command(
+                &Command {
+                    name: "nvnCommandBufferBindProgram",
+                    x: [7, handle, bits, 0, 0, 0, 0, 0],
+                    v: [0; 8],
+                    captured: Vec::new(),
+                    states: Default::default(),
+                },
+                guest,
+            )
+            .unwrap();
+        };
+        bind(&mut nvn, &mut guest, 2, 0xff);
+        bind(&mut nvn, &mut guest, 3, 0xdf);
+        assert_eq!(nvn.render.mesh_programs().collect::<Vec<_>>(), [3]);
+        let old = nvn.render.clone();
+        bind(&mut nvn, &mut guest, 4, 2);
+        bind(&mut nvn, &mut guest, 2, 0x100);
+        assert_eq!(nvn.render.program(5), Some(2));
+        assert_eq!(nvn.render.mesh_programs().collect::<Vec<_>>(), [4, 3]);
+        let selected = nvn.mesh_stages(&guest);
+        assert_eq!(selected.fragment.unwrap().x[0], GPU_ADDRESS_BASE + 0x800);
+        assert_eq!(selected.mesh.unwrap().x[0], GPU_ADDRESS_BASE + 0xc00);
+        nvn.render = old;
+        assert_eq!(
+            nvn.mesh_stages(&guest).fragment.unwrap().x[0],
+            GPU_ADDRESS_BASE + 0x400
+        );
+    }
+
+    #[test]
     fn vertex_layouts_reuse_only_matching_snapshots_and_refresh_bindings() {
         use crate::nvn::decode_vertex_states;
         let mut nvn = Nvn::default();
@@ -24057,7 +24157,7 @@ mod pool_tests {
 #[cfg(test)]
 mod replay_input_wait_tests {
     use super::{Backend, BoundProgram, Guest, Nvn, SharedRange, vk};
-    use crate::nvn::{Args, Command, GuestMemory, QueueItem, program_key};
+    use crate::nvn::{Args, Command, GuestMemory, QueueItem};
     use echora_guest::{cpu::Cpu, memory::Memory};
     use echora_shader_abi::{ABI_VERSION, Descriptor, DescriptorKind, Stage, Translated};
     use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -24474,13 +24574,7 @@ mod replay_input_wait_tests {
             ),
         );
         for (bit, binding) in [(0, 2), (1, 3)] {
-            nvn.render.state.insert(
-                program_key(bit).into(),
-                command(
-                    "nvnCommandBufferBindProgram",
-                    [0, binding, 0, 0, 0, 0, 0, 0],
-                ),
-            );
+            nvn.render.bind_program(0, binding, 1 << bit);
         }
         let draw = command("nvnCommandBufferDrawArrays", [0, 0, 0, 3, 0, 0, 0, 0]);
         assert_replay_input_wait(nvn, draw, serial, "replay-uniform-wait-bounded");

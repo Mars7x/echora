@@ -2108,6 +2108,46 @@ per-run medians fell from 1.194 to 0.996 ms per batch, with the revised
 path faster in every pair. The benchmark excludes draws and GPU waits.
 Gameplay FPS remains unmeasured on this build.
 
+### Program bindings by stage
+
+Each queue now keeps eight program slots. A bind updates only the
+bits it names and stores the handle, original mask and command buffer
+for diagnostics. Previously each selected bit copied the full command
+into a string-keyed map. Draws and dispatches now index slots directly.
+The program cache still checks the present, flush epoch and graphics
+layout as before.
+
+When a combined program stays bound to other graphics slots after a
+fragment-only change, two programs may contain a fragment stage. The
+old mesh resolver chose the last matching header in map iteration order.
+It now visits the explicit fragment binding first, checks each remaining
+graphics program once in slot order and keeps the first fragment stage.
+A compute-only binding stays out of the search.
+
+The [regression test](development.md#timing-queued-bindings) binds
+all slots, replaces the graphics slots, then replaces the fragment
+slot alone. It checks the actual selected mesh and fragment addresses
+and restores the earlier queue state. A mask with only bit 8 set
+leaves all eight slots unchanged. This verifies stage selection with
+synthetic headers. We have no evidence tying it to a particular visual
+defect or the Radeon fault.
+
+Saved replay profiles recorded 515,067 program binds among 20,719,129
+forest commands and 895,538 among 32,121,178 room commands. The CPU
+benchmark uses 2,048 binds among 65,536 commands, cycling through masks
+`0xff`, `0xdf`, `0x03` and `0x02`. The mask distribution is synthetic.
+For each build we took the median of ten timed batches after three
+warmups, then the median across 20 pairs in alternating order on one CPU.
+
+| Replay mix | `ec854f0` ms | Revised ms | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Program change every 32 commands | 1.318 | 1.000 | 20 of 20 |
+| Original mix without program changes | 0.947 | 0.956 | 5 of 20 |
+
+The control slowed by about 1%. These timings exclude shader
+translation, draw execution and GPU waits. The net effect on gameplay
+remains unmeasured.
+
 ### Vertex buffer bindings by stream
 
 Two saved replay profiles counted 824,708 vertex buffer binds in

@@ -272,6 +272,15 @@ The benchmark discards three warmups and prints ten timings in ns for
 a complete batch. It checks the last texture, buffer and scissor values.
 For a paired comparison, pin both binaries to the same CPU, alternate
 the order of builds and compare the medians of the ten timings.
+For [program binding replay](research.md#program-bindings-by-stage),
+replace `replay_binding_cost` with `replay_program_binding_cost`. This
+changes one texture bind per 32 commands to a program bind and checks
+the resulting handles in four slots. Run
+`cargo test -p echora-runtime --lib mesh_fragment_rebind` to check
+fragment selection with synthetic stage headers. With
+`ECHORA_WORK_LOG=FROM-TO`, draw and dispatch lines now list the bound
+program handle for each occupied stage bit.
+
 Replace `replay_binding_cost` with `replay_vertex_binding_cost` to
 include [one vertex buffer bind per eight commands](research.md#vertex-buffer-bindings-by-stream).
 Run `cargo test -p echora-runtime --lib vertex_bindings_survive` with
