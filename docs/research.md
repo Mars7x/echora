@@ -1826,6 +1826,33 @@ GPU execution and waits. Given the earlier room slowdown, both saved
 routes still need a hardware comparison before attributing an FPS
 change to this work.
 
+### Encoding vertex formats once per layout
+
+Replay now stores the shader's 13-bit format alongside the original NVN
+format in each parsed attribute. An unsupported format still reports an
+error only if a shader uses that attribute. Stream addresses and sizes
+still come from the current binding.
+
+The [vertex layout benchmark](development.md#timing-vertex-layout-setup)
+ran against `c24e42d` on one CPU in 12 alternating pairs. Each result
+is the median of the per-run medians, in nanoseconds per draw. The test
+includes the layout lookup and three fetch entries.
+
+| Layouts | Consecutive draws per layout | Previous ns | Cached encoding ns |
+| ---: | ---: | ---: | ---: |
+| 1 | 1 | 32.50 | 24.08 |
+| 8 | 3 | 32.19 | 23.49 |
+| 8 | 1 | 32.17 | 23.59 |
+| 48 | 1 | 32.88 | 24.20 |
+| 256 | 1 | 320.82 | 337.46 |
+
+A captured forest frame used fewer than 50 layouts over more than a
+thousand draws. The 48-layout case took about 26% less time. Cycling
+through 256 layouts repeatedly clears the 128-entry cache and took
+5.4% longer. A cache miss encodes all seven attributes even though
+this shader only reads three. The test excludes rendering and cannot
+measure the overall FPS change.
+
 ### Reusing vertex uploads
 
 When two draws use identical vertex fetch entries, the renderer now

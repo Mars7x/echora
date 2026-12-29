@@ -134,8 +134,9 @@ cargo test --offline --locked --config 'profile.test.package.echora-runtime.opt-
 
 Run `cargo test -p echora-runtime --lib vertex_layouts_reuse` to check
 snapshot changes, eviction, rebinding and unbinding. The test
-`all_vertex_format_codes_match_the_decoder` checks the entire ten-bit
-format field and two out-of-range codes.
+`all_vertex_format_codes_match_the_decoder` checks the decoded format and
+cached shader encoding for all 1,024 codes. It also checks that the
+decoder rejects two out-of-range codes.
 
 ### Timing vertex table uploads
 

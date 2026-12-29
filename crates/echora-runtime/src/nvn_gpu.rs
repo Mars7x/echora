@@ -10108,16 +10108,16 @@ impl Nvn {
         attribute: &ParsedAttribute,
         streams: &[ParsedStream],
     ) -> Result<echora_shader_abi::VertexAttribute, String> {
-        let format = attribute.format;
-        let encoded =
-            vertex_format(format).ok_or_else(|| format!("vertex attribute format {format}"))?;
+        let encoded = attribute
+            .encoded
+            .ok_or_else(|| format!("vertex attribute format {}", attribute.format))?;
         let stream = attribute.stream as usize;
         let offset = attribute.offset;
         let (Some(props), Some(bind)) = (streams.get(stream), self.render.vertex_buffer(stream))
         else {
             return Ok(Default::default());
         };
-        if encoded.components == 0 || bind.x[2] == 0 {
+        if encoded == 0 || bind.x[2] == 0 {
             return Ok(Default::default());
         }
         let Some(address) = bind.x[2].checked_add(offset) else {
@@ -10127,7 +10127,7 @@ impl Nvn {
             address,
             stride: props.stride as u32,
             divisor: props.divisor as u32,
-            format: encoded.encode(),
+            format: u32::from(encoded),
             size: bind.x[3].saturating_sub(offset).min(u64::from(u32::MAX)) as u32,
             reserved: [0; 2],
         })
@@ -15959,7 +15959,10 @@ mod vertex_format_tests {
     #[test]
     fn all_vertex_format_codes_match_the_decoder() {
         for code in 0..1024 {
-            assert_eq!(vertex_format(code), super::decode_vertex_format(code));
+            let expected = super::decode_vertex_format(code);
+            assert_eq!(vertex_format(code), expected);
+            let parsed = super::ParsedAttribute::new(code, 0, 0);
+            assert_eq!(parsed.encoded.map(u32::from), expected.map(|f| f.encode()));
         }
         assert_eq!(vertex_format(1024), None);
         assert_eq!(vertex_format(u32::MAX), None);
@@ -16168,8 +16171,22 @@ pub(super) fn bind_key(kind: &'static str, stage: Option<u64>, slot: u64) -> &'s
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ParsedAttribute {
     format: u32,
+    // As in GraphicsProgramKey, the shader format uses 13 bits.
+    // None delays an unsupported-format error until a shader uses it.
+    encoded: Option<u16>,
     stream: u64,
     offset: u64,
+}
+
+impl ParsedAttribute {
+    fn new(format: u32, stream: u64, offset: u64) -> Self {
+        Self {
+            format,
+            encoded: vertex_format(format).map(|value| value.encode() as u16),
+            stream,
+            offset,
+        }
+    }
 }
 
 /// A vertex stream's props (`VertexLayouts`).
@@ -16306,11 +16323,11 @@ impl VertexLayouts {
                 .iter()
                 .map(|props| {
                     let format = props.get("Format");
-                    ParsedAttribute {
-                        format: format.map_or(0, |args| args.x[0] as u32),
-                        stream: value(props, "StreamIndex"),
-                        offset: format.map_or(0, |args| args.x[1]),
-                    }
+                    ParsedAttribute::new(
+                        format.map_or(0, |args| args.x[0] as u32),
+                        value(props, "StreamIndex"),
+                        format.map_or(0, |args| args.x[1]),
+                    )
                 })
                 .collect(),
             streams: streams
@@ -20180,11 +20197,7 @@ mod pool_tests {
             captured: Vec::new(),
             states: Default::default(),
         };
-        let attribute = super::ParsedAttribute {
-            stream: 2,
-            offset: 12,
-            format: 10,
-        };
+        let attribute = super::ParsedAttribute::new(10, 2, 12);
         let streams = [super::ParsedStream {
             stride: 16,
             divisor: 3,
