@@ -550,6 +550,14 @@ with a fresh build after adding an [overlapping pool](research.md#overlapping-po
 Both possible addresses can be live, so a backing range check alone
 would miss a change of owner. The test skips without a suitable device.
 
+Run `cargo test -p echora-gpu --lib page_table` with Vulkan buffer
+device addresses available to check table reuse. Draws and dispatches
+must use the current table address, first page and page count, or a
+null address with zero pages. Refresh a saved binding after replacing
+or resizing the table. The renderer checks these fields even when the
+diagnostic scan is disabled. The local reduction path checks the guest
+binding before substituting its own one-page table.
+
 Set `ECHORA_CHECK_PAGE_TABLE=1` for a diagnostic run. After each NVN
 page table build, Echora checks every nonzero entry against the active
 resident buffers, individual imports, retained imports and packed

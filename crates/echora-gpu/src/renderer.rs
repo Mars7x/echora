@@ -2306,6 +2306,11 @@ impl Renderer {
                 buffer: retired,
                 dirty: storage.dirty,
             };
+            // An empty table still owns one word. It was never written
+            // and may next serve as a one-page table without a patch.
+            if previous_count == 0 {
+                storage.mark_dirty(0..1);
+            }
             for range in changed {
                 storage.mark_dirty(range);
             }
@@ -2348,6 +2353,23 @@ impl Renderer {
             first_page: table.first_page,
             page_count: table.entries.len() as u32,
         }
+    }
+
+    /// Retired tables are kept for commands already recorded. A new
+    /// command must use the current allocation and its exact shader bounds.
+    pub(crate) fn validate_page_table_binding(
+        &self,
+        binding: echora_shader_abi::PageTable,
+    ) -> Result<(), String> {
+        if (binding.address == 0 && binding.page_count == 0)
+            || (self.page_table.is_some() && binding == self.page_table_binding())
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "stale GPU page table binding {binding:#x?}, current {:?}",
+            self.page_table.as_ref().map(|_| self.page_table_binding())
+        ))
     }
 
     /// Remember a command recorded with the current page-table buffer.
@@ -2572,7 +2594,9 @@ impl Renderer {
         // The normal compute barriers order each transfer with the shader,
         // including when the dispatch starts a new submission.
         let original = std::mem::replace(&mut dispatch.page_table, table);
-        let submitted = self.dispatch_deferred(dispatch);
+        // The guest table was checked above. Only this dispatch uses
+        // the renderer's private, permanent one-page reduction table.
+        let submitted = self.with_bindings(|renderer| renderer.record_dispatch(dispatch, None));
         dispatch.page_table = original;
         let reads = submitted?;
         debug_assert!(reads.is_empty());
@@ -12046,6 +12070,8 @@ mod tests {
             .unwrap();
         assert_ne!(replacement.address, original.address);
         assert!(!extended);
+        assert!(renderer.validate_page_table_binding(original).is_err());
+        renderer.validate_page_table_binding(replacement).unwrap();
         assert_eq!(renderer.page_table_entries(), [address, address + 4096]);
         assert_eq!(
             renderer.slot.retired_page_tables[0].buffer.read_bytes(16),
@@ -12233,6 +12259,33 @@ mod tests {
         assert_eq!(
             renderer.page_table.as_ref().unwrap().buffer.read_bytes(64),
             as_bytes(&[1, 0, 0, 0, 0, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn recycled_empty_page_table_clears_its_unused_word_on_growth() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        if !renderer.gpu.buffer_device_address {
+            return;
+        }
+        let (empty, _) = renderer.set_page_table(5, &[]).unwrap();
+        // Model nonzero allocator contents. No command reads this buffer.
+        renderer
+            .page_table
+            .as_ref()
+            .unwrap()
+            .buffer
+            .write_page_addresses(0, &[0xdead0000]);
+        renderer.patch_page_table(5, 2, &[]).unwrap();
+        renderer.flush().unwrap();
+        let (single, _) = renderer.patch_page_table(5, 1, &[]).unwrap();
+        assert_eq!(single.address, empty.address);
+        assert_eq!(renderer.page_table_entries(), [0]);
+        assert_eq!(
+            renderer.page_table.as_ref().unwrap().buffer.read_bytes(8),
+            [0; 8]
         );
     }
 

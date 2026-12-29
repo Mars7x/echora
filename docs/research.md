@@ -3967,6 +3967,28 @@ had failed at 2,704 without the lookup experiment. We removed the
 experiment, kept the failed report locally and excluded that run from
 FPS comparisons.
 
+### Reusing an empty page table
+
+Vulkan buffers have a minimum allocation of one word in Echora's page
+table code. Empty tables and one-page tables therefore share a recycling
+bucket. On Lavapipe we seeded the unused word of an empty table with
+`0xdead0000`, switched to two pages, flushed, then requested one page
+without supplying a patch. The CPU entry was zero but the recycled
+Vulkan buffer still held the seeded address. No shader accessed it.
+
+Retiring an empty table now marks the unused word for rewriting.
+The same test reads zero after reuse. NVN rounds nonempty tables to
+multiples of 262,144 pages, so this one-page case does not explain
+the observed room failures.
+
+A separate check rejects a replaced table address or mismatched page
+bounds before recording a new draw or dispatch. Tests change the first
+page for a vertex fetch and the page count for a compute shader, then
+restore the binding and check the rendered pixels or output word.
+Previously recorded commands retain their original allocation. The
+check cannot distinguish a recycled address with identical bounds
+or verify the lifetime of each allocation referenced by the table.
+
 ### Overlapping pools in incremental page tables
 
 On Lavapipe an incremental update gave one of four GPU pages a different

@@ -1395,6 +1395,7 @@ impl Renderer {
         if empty {
             return Ok(Vec::new());
         }
+        self.validate_page_table_binding(draw.page_table)?;
         let index_plan =
             draw.indices
                 .plan(draw.first, draw.count, self.supports_uint8_indices())?;
@@ -3217,6 +3218,14 @@ pub(crate) mod tests {
             }],
             ..draw
         };
+        draw.page_table.first_page += 1;
+        assert!(
+            renderer
+                .draw(&draw)
+                .unwrap_err()
+                .contains("stale GPU page table")
+        );
+        draw.page_table = page_table;
         let render = |renderer: &mut Renderer, draw: &Draw| {
             renderer
                 .clear_color(7, None, vk::ClearColorValue { float32: [0.0; 4] })

@@ -120,10 +120,12 @@ impl Renderer {
         dispatch: &Dispatch,
         grid_uniform: Option<u32>,
     ) -> Result<Vec<(u32, u64)>, String> {
+        self.validate_page_table_binding(dispatch.page_table)?;
         self.with_bindings(|renderer| renderer.record_dispatch(dispatch, grid_uniform))
     }
 
-    fn record_dispatch(
+    /// Caller has validated the table or supplied the private reduction table.
+    pub(crate) fn record_dispatch(
         &mut self,
         dispatch: &Dispatch,
         grid_uniform: Option<u32>,
@@ -1313,7 +1315,7 @@ mod tests {
             ));
         }
         for (sampler, expected) in cases {
-            let dispatch = Dispatch {
+            let mut dispatch = Dispatch {
                 program: &program,
                 groups: [1, 1, 1],
                 uniforms: HashMap::default(),
@@ -1326,6 +1328,14 @@ mod tests {
                 page_table: table,
                 pool: Default::default(),
             };
+            dispatch.page_table.page_count += 1;
+            assert!(
+                renderer
+                    .dispatch_deferred(&dispatch)
+                    .unwrap_err()
+                    .contains("stale GPU page table")
+            );
+            dispatch.page_table = table;
             renderer.dispatch(&dispatch).unwrap();
             let token = renderer.read_resident(output, 0, 4).unwrap();
             renderer.flush().unwrap();
