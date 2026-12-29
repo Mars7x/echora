@@ -368,6 +368,15 @@ Texture checks can run during replay, and several workers can wait at
 once. Compare each counter across runs of the same length. Adding them
 would count some time more than once.
 
+The retained image count records images whose original fence completed
+while a later batch still held their views in a bindless texture set.
+The wait count records explicit waits before binding the pool again.
+Several images can share a wait. The loading line covers work before
+the profiling reset. The next line covers the measured window. Run
+`cargo test -p echora-gpu --lib a_later_pool_user -- --nocapture` and
+look for `checking pool lifetime` to confirm that the Vulkan device
+supports the test.
+
 For shared uniform changes, run
 `ECHORA_GPU=1 cargo test -p echora-runtime --lib shared_uniform_covers -- --nocapture`.
 Check for `checking shared uniform vector coverage` in the output.

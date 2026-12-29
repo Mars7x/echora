@@ -87,6 +87,10 @@ with open("synthetic report.json", "w") as f:
             "stat: draw input write lookups reused": 6_400_000,
             "stat: submissions": 2_000,
             "stat: submit thread ns in vkQueueSubmit": 629_520_000,
+            "before profile: stat: images retained by later texture pool users": 345,
+            "before profile: stat: texture pool waits for retired views": 3,
+            "stat: images retained by later texture pool users": 1_200,
+            "stat: texture pool waits for retired views": 8,
             "stat: shared spans held at submissions": 195_600,
             "stat: replay thread us waiting for the lock": 911_000,
             "stat: flush ns waiting for the other slot": 1_803_452_056,
@@ -154,6 +158,8 @@ grep -Fxq 'Queued read waits before uniform update 1,000' output
 grep -Fxq 'Queued read waits before counter report 24' output
 grep -Fxq 'GPU submissions 2,000' output
 grep -Fxq 'Submission thread 0.630 s at 314.76 µs/submit' output
+grep -Fxq 'Loading images retained by later texture pool users 345, waits 3' output
+grep -Fxq 'Images retained by later texture pool users 1,200, waits 8' output
 grep -Fxq 'Shared memory ranges 97.8 per submission' output
 grep -Fxq 'Replay lock wait 0.911 s over the measured window' output
 grep -Fxq 'GPU replay 34.500 s over the measured window' output

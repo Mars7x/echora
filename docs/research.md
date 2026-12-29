@@ -3315,6 +3315,64 @@ No frame met the 60 Hz budget. All four runs finished without a device
 loss, skipped operations, stale submissions or sync timeouts. The
 checkpoint hashes matched after the runs.
 
+### Room device loss during loading
+
+A lookup experiment remembered positions of imported buffers by file
+and page interval. It reused 2,881,696 of 3,543,271 lookups in the forest
+and 4,694,324 of 5,671,033 in the room. Normal runs reached 21.974 and
+23.812 FPS, compared with 21.925 and 23.586 on `05a7705`. Both p95 times
+increased. The forest diagnostic passed 1,009 page checks and the scan
+of 800 thumbnails, then the room diagnostic stopped at present 2,715
+before the measured window. RADV reported a TCP GPU virtual memory
+read fault and device loss. The error surfaced at queue submission
+during an instanced indexed draw. It does not identify the offending
+command.
+
+All 435 table builds passed CPU address checks, including 417 patches.
+This check covers the current table at build time. It cannot establish
+the lifetime of every descriptor or identify the table used by a
+faulting command. An [earlier forest trial](#buffer-lifetime-during-draw-preparation)
+had failed at 2,704 without the lookup experiment. We removed the
+experiment, kept the failed report locally and excluded that run from
+FPS comparisons.
+
+### Images referenced by later texture pool users
+
+An image could outlive its last explicit binding. A later batch using
+the same bindless texture set can still see descriptors outside the
+subset it supplied. On software Vulkan we bound two images, retired
+the first in one batch, then bound only the second image in a later
+batch. Completing the first fence cleared the first descriptor while
+the later set was still in use. The test examined the set's bookkeeping
+without asking a shader to sample released memory.
+
+The renderer checks the active and spare sets for references to any
+view of a retiring image. It keeps that image until those uses finish.
+After each fence it rechecks held images. If the next pool bind would
+keep them alive, it waits for their users before reusing the set.
+The test now covers both a later recording and a submitted batch.
+Both software Vulkan and Radeon passed. This establishes a lifetime
+bug independently of the driver fault. The failed report cannot tell
+us whether its shaders used a retired view.
+
+The first room diagnostic after the lifetime fix, without the lookup
+experiment, also lost the device while loading. The script stopped
+before running the forest. Both failures occurred after two logged
+920 MiB device-local allocations and before the room window starts
+at present 4,000. RADV reported a TCP read fault in both cases.
+
+| Room failure | Present | Draws | Dispatches | Tables checked | Patches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Lookup experiment | 2,715 | 41,961 | 9,914 | 435 / 435 | 417 |
+| View lifetime fix alone | 2,777 | 42,738 | 9,690 | 430 / 430 | 411 |
+
+Neither run produced a gameplay frame rate. The second report had no
+counter for a view retained by a later pool user. Both saves kept their
+checksums. The lookup experiment was absent from the second failure
+and the new guard did not prevent it. We stopped hardware runs after
+the recurrence. The benchmark now separates retention counts before
+and after the profiling reset, so loading events survive a complete run.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

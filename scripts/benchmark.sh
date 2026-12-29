@@ -200,6 +200,13 @@ if slot_ns is not None:
         other = slot_ns - handoff - fence
         print(f"Slot reuse breakdown {handoff / 1e9:.3f} s submitter, "
               f"{fence / 1e9:.3f} s fence, {other / 1e9:.3f} s other")
+loading = notes.get("before profile: stat: images retained by later texture pool users")
+if loading is not None:
+    waits = notes.get("before profile: stat: texture pool waits for retired views", 0)
+    print(f"Loading images retained by later texture pool users {loading:,}, waits {waits:,}")
+retained = notes.get("stat: images retained by later texture pool users", 0)
+retirement_waits = notes.get("stat: texture pool waits for retired views", 0)
+print(f"Images retained by later texture pool users {retained:,}, waits {retirement_waits:,}")
 if "stat: texture pool rewrite wait ns" in notes or "stat: texture pool rotations" in notes:
     rewrite_ns = notes.get("stat: texture pool rewrite wait ns", 0)
     active = notes.get("stat: texture pool flushes for rewritten entries", 0)

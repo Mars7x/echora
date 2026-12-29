@@ -386,6 +386,7 @@ impl Renderer {
         if self.texture_pool.is_none() {
             self.texture_pool = Some(self.create_texture_pool()?);
         }
+        self.finish_pool_retirements()?;
         // The same entries as the last call, with no target made again
         // since (a view of one would change): the set already holds them.
         if let Some(last) = &self.pool_cache
@@ -657,6 +658,25 @@ impl Renderer {
     pub(crate) fn record_texture_pool_use(&mut self) {
         let serial = self.recorded_serial();
         self.texture_pool.as_mut().unwrap().last_use = serial;
+    }
+
+    /// A later bind can access an earlier descriptor even if it only
+    /// supplied other entries. Check every copy, including rotated sets.
+    pub(crate) fn pending_view_use(
+        &self,
+        views: impl Iterator<Item = vk::ImageView> + Clone,
+    ) -> Option<u64> {
+        self.texture_pool
+            .iter()
+            .chain(&self.spare_texture_pools)
+            .filter(|pool| pool.last_use > self.completed_serial)
+            .filter(|pool| {
+                views
+                    .clone()
+                    .any(|view| pool.view_slots.contains_key(&view.as_raw()))
+            })
+            .map(|pool| pool.last_use)
+            .max()
     }
 
     /// Entries holding any of `views` (an image about to be destroyed,
@@ -1150,6 +1170,81 @@ mod tests {
         assert!(!written.contains_key(&(binding::SAMPLED_2D, 0)));
         assert!(!written.contains_key(&(binding::SAMPLED_2D_ARRAY, 0)));
         assert!(written.contains_key(&(binding::SAMPLED_2D, 1)));
+    }
+
+    #[test]
+    fn a_later_pool_user_keeps_retired_views_until_its_own_fence() {
+        let Ok(gpu) = crate::vulkan::Gpu::new() else {
+            return;
+        };
+        if gpu.texture_pool_layout.is_none() {
+            return;
+        }
+        eprintln!("checking pool lifetime");
+        let mut renderer = Renderer::new(gpu).unwrap();
+        for submitted in [false, true] {
+            check_later_pool_user(&mut renderer, submitted);
+        }
+    }
+
+    fn check_later_pool_user(renderer: &mut Renderer, submitted: bool) {
+        for key in [7, 8] {
+            renderer
+                .target(key, 4, 4, vk::Format::R8G8B8A8_UNORM)
+                .unwrap();
+        }
+        let entry = |texture, key| PoolEntry {
+            texture,
+            sampler: 1,
+            source: TextureSource::Target(key),
+            sampler_state: Sampler::default(),
+        };
+        renderer
+            .bind_pool(&vec![entry(1, 7), entry(2, 8)].into())
+            .unwrap();
+        let view = renderer.existing_target(7).unwrap().sampled_view.as_raw();
+        let slot = (binding::SAMPLED_2D, 1);
+        renderer.commands().unwrap();
+        renderer.record_texture_pool_use();
+        renderer.discard_target(7);
+        let first = renderer.recorded_serial();
+        renderer.submit_frame().unwrap();
+        // Selecting a subset leaves the other descriptors accessible.
+        // Mark use without issuing a shader access to a retired image.
+        renderer.bind_pool(&vec![entry(2, 8)].into()).unwrap();
+        renderer.commands().unwrap();
+        renderer.record_texture_pool_use();
+        let second = renderer.recorded_serial();
+        assert!(second > first);
+        if submitted {
+            renderer.submit_frame().unwrap();
+            if renderer.completed_serial() >= second {
+                return;
+            }
+        }
+        renderer.wait_for(first).unwrap();
+        assert_eq!(
+            renderer.texture_pool.as_ref().unwrap().written.get(&slot),
+            Some(&view)
+        );
+        if submitted {
+            renderer.wait_for(second).unwrap();
+        } else {
+            renderer.bind_pool(&vec![entry(2, 8)].into()).unwrap();
+        }
+        assert!(renderer.completed_serial() >= second);
+        assert_eq!(
+            renderer.take_stats()["stat: images retained by later texture pool users"],
+            1
+        );
+        assert!(
+            !renderer
+                .texture_pool
+                .as_ref()
+                .unwrap()
+                .written
+                .contains_key(&slot)
+        );
     }
 
     #[test]

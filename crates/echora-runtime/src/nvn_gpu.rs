@@ -2516,6 +2516,8 @@ impl Nvn {
                 "stat: flushes with held binding buffers",
                 "stat: textures retired while preparing bindings",
                 "stat: submissions with held binding textures",
+                "stat: images retained by later texture pool users",
+                "stat: texture pool waits for retired views",
             ] {
                 let value = backend.stat_value(name);
                 backend
@@ -21998,6 +22000,8 @@ mod pool_tests {
         };
         let name = "stat: buffers retired while preparing bindings";
         backend.stat(name, 2);
+        let images = "stat: images retained by later texture pool users";
+        backend.stat(images, 4);
         backend.renderer.resident_buffer(7, 4096).unwrap();
         backend.renderer.begin_buffer_bindings();
         backend.renderer.retire_resident_buffer(7);
@@ -22010,6 +22014,12 @@ mod pool_tests {
         let backend = nvn.gpu.as_mut().unwrap();
         backend.stat(name, 1);
         let notes = backend.notes_with_stats();
+        assert_eq!(notes[&format!("before profile: {images}")], 4);
+        assert_eq!(
+            notes["before profile: stat: texture pool waits for retired views"],
+            0
+        );
+        assert!(!notes.contains_key(images));
         assert_eq!(notes[&format!("before profile: {name}")], 3);
         assert_eq!(notes[name], 1);
         assert_eq!(

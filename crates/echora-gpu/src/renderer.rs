@@ -694,6 +694,8 @@ pub struct Renderer {
     pub(crate) texture_pool: Option<crate::pool::TexturePool>,
     pub(crate) spare_texture_pools: Vec<crate::pool::TexturePool>,
     pub(crate) texture_pool_spare_limit: usize,
+    /// Past their original fence, but still named by a later pool user.
+    pool_retirements: Vec<Target>,
     /// The texture pool entries last bound, the target changes then, and
     /// the targets they read (`bind_pool`).
     pub(crate) pool_cache: Option<crate::pool::BoundPool>,
@@ -1447,6 +1449,7 @@ impl Renderer {
             texture_pool: None,
             spare_texture_pools: Vec::new(),
             texture_pool_spare_limit: gpu.texture_pool_spares,
+            pool_retirements: Vec::new(),
             pool_cache: None,
             pool_entry_memo: FastMap::default(),
             texture_epoch: {
@@ -4919,11 +4922,50 @@ impl Renderer {
         Ok(wait)
     }
 
-    /// Release this slot's retired resources after every batch that could
-    /// reference them has finished.
+    fn pending_pool_use(&self, target: &Target) -> Option<u64> {
+        let extra = self
+            .extra_views
+            .get(&target.image)
+            .into_iter()
+            .flat_map(|views| views.values().copied());
+        self.pending_view_use([target.view, target.sampled_view].into_iter().chain(extra))
+    }
+
+    /// A busy descriptor set may still contain a view whose original
+    /// slot has finished. Before binding the set again, give that view
+    /// a chance to retire instead of extending its lifetime indefinitely.
+    pub(crate) fn finish_pool_retirements(&mut self) -> Result<(), String> {
+        while let Some(serial) = self
+            .pool_retirements
+            .iter()
+            .filter_map(|target| self.pending_pool_use(target))
+            .max()
+        {
+            self.stat("stat: texture pool waits for retired views", 1);
+            self.wait_for(serial)?;
+            if self.completed_serial < serial {
+                return Err(format!("texture pool submission {serial} did not complete"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Release the slot's resources after its fence. Bindless descriptors
+    /// can have users in newer slots, including the current recording.
     fn release_retired_resources(&mut self) {
+        for i in (0..self.pool_retirements.len()).rev() {
+            if self.pending_pool_use(&self.pool_retirements[i]).is_none() {
+                let target = self.pool_retirements.swap_remove(i);
+                self.destroy_target(target);
+            }
+        }
         for target in std::mem::take(&mut self.slot.retired_uploads) {
-            self.destroy_target(target);
+            if self.pending_pool_use(&target).is_some() {
+                self.stat("stat: images retained by later texture pool users", 1);
+                self.pool_retirements.push(target);
+            } else {
+                self.destroy_target(target);
+            }
         }
         for (buffer, view) in std::mem::take(&mut self.slot.retired_texel_buffers) {
             self.destroy_texel_buffer(buffer, view);
@@ -6688,7 +6730,10 @@ impl Renderer {
                 std::iter::once(&self.slot)
                     .chain(&self.spares)
                     .map(|slot| slot.retired_uploads.len())
-                    .chain([self.binding_retirements.images.len()])
+                    .chain([
+                        self.binding_retirements.images.len(),
+                        self.pool_retirements.len(),
+                    ])
                     .sum(),
             ),
             ("samplers", self.samplers.len()),
@@ -6730,6 +6775,7 @@ impl Renderer {
                     .chain(&self.spares)
                     .flat_map(|slot| &slot.retired_uploads)
                     .chain(&self.binding_retirements.images)
+                    .chain(&self.pool_retirements)
                     .map(|image| image.allocation_bytes)
                     .sum(),
             ),
@@ -10472,6 +10518,7 @@ impl Drop for Renderer {
         let mut retired_uploads = std::mem::take(&mut self.slot.retired_uploads);
         let mut retired_texel_buffers = std::mem::take(&mut self.slot.retired_texel_buffers);
         retired_uploads.append(&mut self.binding_retirements.images);
+        retired_uploads.append(&mut self.pool_retirements);
         retired_texel_buffers.append(&mut self.binding_retirements.texels);
         for spare in &mut self.spares {
             retired_uploads.append(&mut spare.retired_uploads);
