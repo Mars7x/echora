@@ -1313,9 +1313,78 @@ impl SpanBuckets {
     }
 }
 
+/// GPU pool starts usually occupy distinct 64 KiB pages. Each word
+/// counts earlier starts and marks the next 32 pages in address order.
+#[derive(Debug, Default)]
+struct PoolStarts {
+    first: u64,
+    words: Vec<(u32, u32)>,
+    fallback: SpanBuckets,
+}
+
+impl PoolStarts {
+    const PAGE_SHIFT: u32 = 16;
+    const WORD_SHIFT: u32 = Self::PAGE_SHIFT + 5;
+
+    fn rebuild(&mut self, ranges: &[PoolRange]) {
+        self.words.clear();
+        if ranges.len() >= 64 {
+            self.first = ranges[0].gpu;
+            let last = (ranges.last().unwrap().gpu - self.first) >> Self::WORD_SHIFT;
+            // Limit storage to 32 KiB. With unique page starts the
+            // number of earlier entries then fits comfortably in u32.
+            if last < 4096 {
+                self.words.reserve(last as usize + 1);
+                for (i, range) in ranges.iter().enumerate() {
+                    let delta = range.gpu - self.first;
+                    let word = (delta >> Self::WORD_SHIFT) as usize;
+                    if word >= self.words.len() {
+                        self.words.resize(word + 1, (i as u32, 0));
+                    }
+                    let mask = 1 << ((delta >> Self::PAGE_SHIFT) & 31);
+                    if !delta.is_multiple_of(1 << Self::PAGE_SHIFT)
+                        || self.words[word].1 & mask != 0
+                    {
+                        self.words.clear();
+                        break;
+                    }
+                    self.words[word].1 |= mask;
+                }
+                if !self.words.is_empty() {
+                    return;
+                }
+            }
+        }
+        self.fallback.rebuild(ranges, |range| range.gpu);
+    }
+
+    #[inline(never)]
+    fn search(&self, ranges: &[PoolRange], address: u64) -> usize {
+        self.fallback.after(ranges, address, |range| range.gpu)
+    }
+
+    #[inline]
+    fn after(&self, ranges: &[PoolRange], address: u64) -> usize {
+        if self.words.is_empty() {
+            return self.search(ranges, address);
+        }
+        let Some(delta) = address.checked_sub(self.first) else {
+            return 0;
+        };
+        let word = delta >> Self::WORD_SHIFT;
+        if word >= self.words.len() as u64 {
+            return ranges.len();
+        }
+        let (before, mask) = self.words[word as usize];
+        // Shift later starts out of the word, retaining the current page.
+        let through = mask << (31 - ((delta >> Self::PAGE_SHIFT) & 31));
+        (before + through.count_ones()) as usize
+    }
+}
+
 #[derive(Debug, Default)]
 struct PoolRanges {
-    buckets: SpanBuckets,
+    buckets: PoolStarts,
     epoch: Option<u64>,
     entries: Vec<PoolRange>,
     scratch: Vec<PoolRange>,
@@ -1349,7 +1418,7 @@ impl PoolRanges {
             end = end.max(range.gpu.saturating_add(range.size));
             range.furthest_end = end;
         }
-        self.buckets.rebuild(&self.entries, |range| range.gpu);
+        self.buckets.rebuild(&self.entries);
     }
 }
 
@@ -8673,7 +8742,7 @@ impl Nvn {
     fn pool_for(&self, address: u64) -> Option<(u64, u64)> {
         let index = self.indexed_pool_ranges();
         let ranges = &index.entries;
-        let after = index.buckets.after(ranges, address, |range| range.gpu);
+        let after = index.buckets.after(ranges, address);
         ranges[..after]
             .iter()
             .rev()
@@ -10918,6 +10987,41 @@ mod tests {
         nvn.memory_pools.clear();
         nvn.pool_epoch += 1;
         assert_eq!(nvn.pool_for(0x1081), None);
+    }
+
+    #[test]
+    fn pool_starts_match_sorted_search_across_layout_changes() {
+        let mut starts = super::PoolStarts::default();
+        let mut ranges: Vec<_> = (0..96)
+            .map(|i| PoolRange {
+                gpu: 3 + ((i + 96 * (i / 32)) << 16),
+                size: 1 << 20,
+                guest: i,
+                furthest_end: 0,
+            })
+            .collect();
+        let mut check = |ranges: &[PoolRange], packed: bool| {
+            starts.rebuild(ranges);
+            assert_eq!(!starts.words.is_empty(), packed);
+            for base in ranges.iter().map(|r| r.gpu).chain([0, u64::MAX]) {
+                for address in [base.saturating_sub(1), base, base.saturating_add(65536)] {
+                    let expected = ranges.partition_point(|r| r.gpu <= address);
+                    assert_eq!(starts.after(ranges, address), expected);
+                }
+            }
+        };
+        check(&ranges, true);
+        let last = ranges.pop().unwrap();
+        check(&ranges[..63], false);
+        ranges.push(*ranges.last().unwrap());
+        check(&ranges, false);
+        ranges.last_mut().unwrap().gpu = last.gpu + 1;
+        check(&ranges, false);
+        ranges.last_mut().unwrap().gpu = 3 + (1 << 33);
+        check(&ranges, false);
+        check(&[], false);
+        ranges.last_mut().unwrap().gpu = 3 + (1 << 33) - (1 << 16);
+        check(&ranges, true);
     }
 
     #[test]

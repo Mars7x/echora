@@ -3611,6 +3611,35 @@ All five runs completed without device loss, skipped GPU operations,
 stale submissions or sync timeouts. Every interval missed 16.67 ms.
 The earlier Radeon faults remain unexplained.
 
+### Counting aligned GPU pool starts
+
+All 15 layouts in the [forest trace](#caching-gpu-address-translations)
+had distinct starts spaced in multiples of 64 KiB. Echora groups these
+positions into 2 MiB intervals relative to the first start. Each interval
+stores a count of earlier starts and a 32-bit mask of occupied positions.
+Counting set bits through the queried position gives the upper bound
+for the existing overlap search. The index stores no translated addresses.
+
+The masks take at most 32 KiB. Layouts with fewer than 64 entries,
+duplicate positions, inconsistent alignment or starts spanning 8 GiB
+or more use the previous search. The [layout test](development.md#checking-gpu-page-mappings)
+switches back and forth between the two paths on the same index.
+
+All 400,000 translations matched the previous implementation, including
+the number of bytes remaining. Each pass rebuilt the search index for
+each sorted layout. The table gives median nanoseconds per query across
+three runs of 31 alternating pairs pinned to one CPU.
+
+| Rust compiler options | Previous | With masks |
+| --- | ---: | ---: |
+| `-O` | 5.033 | 3.662 |
+| `-O -Ctarget-cpu=native` | 4.799 | 2.699 |
+
+Keeping the fallback search out of line mattered. The first version
+took 6.45 ns per query with `-O`. The harness excludes pool sorting,
+acquiring the index, rendering and synchronization. The earlier cache
+experiment shows why gameplay still needs a separate comparison.
+
 ### Sorting updated GPU pool ranges
 
 In the [forest lookup trace](#caching-gpu-address-translations), 4,518

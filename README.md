@@ -147,6 +147,8 @@ cut the time to replay 400,000 recorded forest lookups from 4.38 to
 2.47 ms, including index updates. [Pool release](docs/research.md#releasing-imported-buffer-ranges)
 now keeps the surviving imports in place. The [GPU address index](docs/research.md#sorting-updated-gpu-pool-ranges)
 reuses the previous sort order when rebuilding from changed pools.
+[Counting aligned pool starts](docs/research.md#counting-aligned-gpu-pool-starts)
+cut lookup time from 5.03 to 3.66 ns in a recorded forest trace.
 
 The opening movie reaches 60 pictures per second. A recent
 [opening forest test](docs/research.md#opening-forest-cross-check)

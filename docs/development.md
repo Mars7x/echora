@@ -628,7 +628,11 @@ files. The two DMA tests above exercise actual imports separately.
 Run `cargo test -p echora-runtime --lib pool_range_updates` to check
 [GPU address ordering](research.md#sorting-updated-gpu-pool-ranges)
 against a stable sort. Run `cargo test -p echora-runtime --lib pool_lookup_preserves`
-to verify address translation after a remap. Neither needs a GPU.
+to verify address translation after a remap. Run
+`cargo test -p echora-runtime --lib pool_starts_match` to compare the
+[pool start index](research.md#counting-aligned-gpu-pool-starts) with
+a full binary search across gaps, duplicate starts, unaligned offsets,
+empty layouts and the 8 GiB cutoff. These tests run on the CPU.
 
 Run `cargo test -p echora-runtime --lib shared_span` to check the
 [guest memory index](research.md#reusing-the-guest-memory-index).
