@@ -2150,6 +2150,30 @@ The counts describe the emitted shaders. They do not account for how
 often the game runs each instruction or what the driver optimizes.
 We have no gameplay timing for this change.
 
+### Keeping unchanged offsets across conditional instructions
+
+A conditional instruction used to make the translator forget all known
+register values, including texture offsets it left alone. Echora now
+keeps the values that the instruction cannot change. A conditional
+write still forces a reload after the two paths meet. The translator
+tags cached values with the scope in which they were computed, so it
+can resume an earlier scope without walking the whole table.
+
+On the same 28 stages, 150 of 208 per-tap gathers now use a single
+gather. The other 58 still issue four each. This reduced the emitted
+gather count from 547 to 382. A version that walked the table after
+each conditional produced byte-identical modules for these stages.
+Median translation times over 12 runs in rotating order were 145.6 ms
+on `1e4d74b`, 212.7 ms with the table walk and 113.0 ms with scopes.
+
+All 7,679 captured stages translated and passed SPIR-V validation for
+Vulkan 1.3. Across six [paired runs](development.md#testing-texture-gathers)
+in alternating order on one CPU, median translation time for this set
+fell from 4.872 to 4.119 seconds (15.4%). The revised build was faster
+in all six pairs. Total output fell from 320,180,341 to 315,729,297
+SPIR-V words. This excludes file I/O and driver compilation. It does
+not measure shader execution time, gameplay FPS or device stability.
+
 ### Packing texture scaling flags directly
 
 Graphics and compute shaders read up to 128 texture scaling flags

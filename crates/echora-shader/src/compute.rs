@@ -774,8 +774,8 @@ struct Emitter {
     atomic_images: BTreeMap<(u8, u16, u8), u32>,
     /// Task and mesh programs' variables.
     mesh: Option<mesh::MeshState>,
-    /// Keys use translator-assigned IDs. Iteration only updates block
-    /// ownership in place, so table order never affects emitted SPIR-V.
+    /// Entries are tagged by function and value scope. Resuming a scope
+    /// at a merge never requires scanning this table.
     known: rustc_hash::FxHashMap<Known, ((u32, u32), u32)>,
     /// The blocks that dominate the current one through the selections
     /// `choose` is emitting.
@@ -1093,23 +1093,12 @@ impl Emitter {
     /// one that dominates it.
     fn known(&self, key: Known) -> Option<u32> {
         let &(block, value) = self.known.get(&key)?;
-        (block == self.function.block() || self.dominators.contains(&block)).then_some(value)
-    }
-
-    /// Carries the values known in block `from` on into the current block,
-    /// which `from` dominates.
-    fn carry_known(&mut self, from: (u32, u32)) {
-        let to = self.function.block();
-        for (block, _) in self.known.values_mut() {
-            if *block == from {
-                *block = to;
-            }
-        }
+        (block == self.function.value_scope() || self.dominators.contains(&block)).then_some(value)
     }
 
     /// Records `value` for `key`, made in the current block.
     fn remember(&mut self, key: Known, value: u32) {
-        self.known.insert(key, (self.function.block(), value));
+        self.known.insert(key, (self.function.value_scope(), value));
     }
 
     fn load_variable(&mut self, variable: u32, ty: u32) -> u32 {
@@ -1795,17 +1784,7 @@ impl Emitter {
             return body(self);
         }
         let condition = self.read_predicate(guard);
-        let then = self.module.id();
-        let merge = self.module.id();
-        self.function
-            .emit(op::SELECTION_MERGE, &[merge, spirv::NONE]);
-        self.function
-            .emit(op::BRANCH_CONDITIONAL, &[condition, then, merge]);
-        self.function.label(then);
-        body(self)?;
-        self.function.emit(op::BRANCH, &[merge]);
-        self.function.label(merge);
-        Ok(())
+        self.when(condition, body)
     }
 
     fn instruction(&mut self, index: usize, instruction: &Instruction) -> Result<(), Unsupported> {
@@ -3894,19 +3873,19 @@ mod tests {
     #[test]
     fn known_values_keep_their_defining_blocks_across_table_growth() {
         let mut emitter = Emitter::new(&Layout::workgroup([1, 1, 1]));
-        let entry = emitter.function.block();
+        let entry = emitter.function.value_scope();
         emitter.remember(Known::Variable(1), 10);
         emitter.remember(Known::Bitcast(1, 1), 20);
         emitter.dominators.push(entry);
         emitter.function.label(emitter.module.id());
-        let arm = emitter.function.block();
+        let arm = emitter.function.value_scope();
         assert_eq!(emitter.known(Known::Variable(1)), Some(10));
         emitter.remember(Known::Variable(1), 30);
         for id in 2..1024 {
             emitter.remember(Known::Bitcast(1, id), id + 100);
         }
         emitter.function.label(emitter.module.id());
-        emitter.carry_known(arm);
+        emitter.function.resume_value_scope(arm);
         assert_eq!(emitter.known(Known::Variable(1)), Some(30));
         assert_eq!(emitter.known(Known::Bitcast(1, 1)), Some(20));
         assert_eq!(emitter.known(Known::Bitcast(1, 1023)), Some(1123));

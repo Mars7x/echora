@@ -140,7 +140,7 @@ impl Emitter {
             .emit(op::BRANCH_CONDITIONAL, &[condition, then, merge]);
         // Values known before stay known in the body, and after it unless
         // the body replaced them.
-        let before = self.function.block();
+        let before = self.function.value_scope();
         self.dominators.push(before);
         self.function.label(then);
         let done = body(self);
@@ -148,7 +148,7 @@ impl Emitter {
         done?;
         self.function.emit(op::BRANCH, &[merge]);
         self.function.label(merge);
-        self.carry_known(before);
+        self.function.resume_value_scope(before);
         Ok(())
     }
 

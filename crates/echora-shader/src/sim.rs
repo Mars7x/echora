@@ -11041,6 +11041,73 @@ mod tests {
     }
 
     #[test]
+    fn guarded_writes_invalidate_only_the_touched_gather_offsets() {
+        // LEA sets P0 from the carry of R6 + 1. Under P0, replace
+        // either the first pair of offsets or an unrelated register.
+        for (target, carry) in [(8, true), (2, false), (2, true)] {
+            let program = [
+                mov(0, 0.5f32.to_bits()),
+                mov(1, 0.5f32.to_bits()),
+                mov(2, 0x0001_0000),
+                mov(3, 0x0101_0100),
+                mov(6, if carry { u32::MAX } else { 0 }),
+                mov(7, 1),
+                word(&[
+                    (0, 12, 0x211),
+                    (16, 8, 9),
+                    (24, 8, 6),
+                    (32, 8, 7),
+                    (64, 8, 255),
+                    (81, 3, 0),
+                ]),
+                mov(target, 0) & !(7 << 12),
+                word(&[
+                    (0, 12, 0xb63),
+                    (16, 8, 12),
+                    (24, 8, 0),
+                    (32, 8, 2),
+                    (40, 14, 0x10),
+                    (60, 1, 1),
+                    (61, 3, 1),
+                    (64, 8, 14),
+                    (72, 4, 15),
+                    (76, 2, 2),
+                    (81, 3, 7),
+                ]),
+                EXIT,
+            ];
+            let code: Vec<_> = program.into_iter().map(decode).collect();
+            let (translated, registers, _) =
+                translate_with_registers(&code, &Layout::workgroup([1; 3])).unwrap();
+            assert_eq!(crate::spirv::tests::validate(&translated.spirv), None);
+            let machine = Machine::new(&translated.spirv);
+            let gathers = machine
+                .body
+                .iter()
+                .filter(|i| i.opcode == op::IMAGE_GATHER)
+                .count();
+            assert_eq!(gathers, if target == 2 { 4 } else { 1 });
+            let image = Image {
+                width: 2,
+                height: 2,
+                depth: 1,
+                layers: 1,
+                texels: (1..=4).map(|i| [(i as f32).to_bits(), 0, 0, 0]).collect(),
+            };
+            let report = machine.simulate(&Inputs {
+                workgroup_count: [1; 3],
+                images: [((0, translated.descriptors[0].binding), image)].into(),
+                ..Inputs::default()
+            });
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            let actual = [12, 13, 14, 15]
+                .map(|r| f32::from_bits(report.invocations[0][&registers[&r]][0] as u32));
+            let second = if target == 2 && carry { 1.0 } else { 2.0 };
+            assert_eq!(actual, [1.0, second, 3.0, 4.0]);
+        }
+    }
+
+    #[test]
     fn compute_fetch_and_per_tap_gather_follow_the_bound_texture_format() {
         use crate::compute::{SampleType, SampledTexture};
         let fetch = word(&[

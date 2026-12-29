@@ -929,7 +929,7 @@ impl Emitter {
         let counter = self.function.variable(&mut self.module, self.u32_ptr, None);
         // One guest instruction can enter this loop again on a back edge.
         self.function.emit(op::STORE, &[counter, zero]);
-        let before = self.function.block();
+        let before = self.function.value_scope();
         let (header, check, body, continuing, merge) = (
             self.module.id(),
             self.module.id(),
@@ -1022,7 +1022,7 @@ impl Emitter {
         self.function.emit(op::STORE, &[counter, next]);
         self.function.emit(op::BRANCH, &[header]);
         self.function.label(merge);
-        self.carry_known(before);
+        self.function.resume_value_scope(before);
         for (n, values) in accumulators.iter_mut().enumerate() {
             for (output, value) in values.iter_mut().enumerate() {
                 let at = c(self, (4 * n + output) as u32);

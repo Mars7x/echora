@@ -367,7 +367,7 @@ impl Emitter {
             .emit(op::SELECTION_MERGE, &[merge, crate::spirv::NONE]);
         self.function
             .emit(op::BRANCH_CONDITIONAL, &[condition, yes, no]);
-        let before = self.function.block();
+        let before = self.function.value_scope();
         self.dominators.push(before);
         self.function.label(yes);
         body(self, true);
@@ -377,6 +377,6 @@ impl Emitter {
         self.function.emit(op::BRANCH, &[merge]);
         self.dominators.pop();
         self.function.label(merge);
-        self.carry_known(before);
+        self.function.resume_value_scope(before);
     }
 }

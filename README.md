@@ -51,7 +51,10 @@ above predate these CPU tests.
 
 [Combining adjacent texture reads](docs/research.md#combining-adjacent-texture-reads)
 reduced the number of gather instructions in 28 captured shaders from
-832 to 547. The effect on gameplay FPS is still unknown.
+832 to 547. [Keeping unchanged offsets across conditional instructions](docs/research.md#keeping-unchanged-offsets-across-conditional-instructions)
+brought that down to 382. Translating all 7,679 captured stages took
+4.12 seconds, down from 4.87 seconds. The effect on gameplay FPS is
+still unknown.
 
 <details>
 <summary>Earlier benchmarks, rendering fixes and Radeon diagnostics</summary>

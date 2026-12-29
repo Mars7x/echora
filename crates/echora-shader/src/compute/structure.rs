@@ -536,11 +536,11 @@ impl Emitter {
                 let (stop, go) = (self.module.id(), self.module.id());
                 self.function.emit(op::SELECTION_MERGE, &[go, spirv::NONE]);
                 self.function.emit(op::BRANCH_CONDITIONAL, &[all, stop, go]);
-                let before = self.function.block();
+                let before = self.function.value_scope();
                 self.function.label(stop);
                 self.leave();
                 self.function.label(go);
-                self.carry_known(before);
+                self.function.resume_value_scope(before);
                 self.statement(code, blocks, rest, state)?;
             }
             Statement::Sequence(statements) => {
@@ -561,7 +561,7 @@ impl Emitter {
                     .emit(op::BRANCH_CONDITIONAL, &[value, taken, other]);
                 // The arms start where the branch is: values known there
                 // stay known in each until it replaces them.
-                self.dominators.push(self.function.block());
+                self.dominators.push(self.function.value_scope());
                 self.function.label(taken);
                 let done = self.statement(code, blocks, then, state);
                 if done.is_ok() {
@@ -589,7 +589,7 @@ impl Emitter {
                 self.function
                     .emit(op::SELECTION_MERGE, &[merge, spirv::NONE]);
                 self.function.emit(op::SWITCH, &operands);
-                self.dominators.push(self.function.block());
+                self.dominators.push(self.function.value_scope());
                 for (&label, (_, arm)) in labels.iter().zip(arms) {
                     self.function.label(label);
                     self.statement(code, blocks, arm, state)?;

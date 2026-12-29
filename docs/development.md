@@ -283,6 +283,12 @@ indices are 5, 6, 9 and 10. Run
 that the simulator sees one gather and returns those four corners
 in row order on a 2×2 image.
 
+Run `cargo test -p echora-shader --lib guarded_writes_invalidate` for
+[conditional register writes](research.md#keeping-unchanged-offsets-across-conditional-instructions).
+A write to another register must still allow one gather. A conditional
+change to an offset must keep four gathers and return the right texels
+whether the condition holds or fails.
+
 To inspect a local set of captured stages, supply its directory as
 `$stages` and an existing private output directory as `$out`.
 
@@ -292,6 +298,17 @@ for module in "$out"/*.spv; do
   spirv-val --target-env vulkan1.3 "$module" || exit 1
   spirv-dis "$module" | grep -c ' OpImageGather '
 done
+```
+
+To time translation alone, leave `SURVEY_SPV_DIR` unset. Pin both
+builds to the same CPU and alternate their order. The survey prints
+the total time spent in the translator, excluding file reads.
+
+```sh
+SURVEY_TIME=1 SURVEY_KEYS='*' cargo run --offline --locked \
+  --config 'profile.dev.package.echora-shader.opt-level=3' \
+  --config 'profile.dev.package.echora-shader.debug-assertions=false' \
+  -p echora-shader --example survey -- "$stages"
 ```
 
 See the [readback comparison](research.md#per-tap-gathers-from-the-texture-pool).

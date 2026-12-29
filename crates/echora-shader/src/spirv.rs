@@ -771,6 +771,8 @@ pub struct Function {
     code: Vec<u32>,
     /// Blocks begun so far (each label begins one).
     blocks: u32,
+    /// The block whose unchanged values remain available here.
+    value_scope: u32,
 }
 
 impl Function {
@@ -812,6 +814,7 @@ impl Function {
                 variables: Vec::new(),
                 code: Vec::new(),
                 blocks: 0,
+                value_scope: 0,
             },
             parameters,
         )
@@ -850,6 +853,20 @@ impl Function {
     pub fn label(&mut self, label: u32) {
         instruction(&mut self.code, op::LABEL, &[label]);
         self.blocks += 1;
+        self.value_scope = self.blocks;
+    }
+
+    /// Unlike the physical block, this can span a conditional and its merge.
+    pub fn value_scope(&self) -> (u32, u32) {
+        (self.id, self.value_scope)
+    }
+
+    /// At a merge, reuse values from the dominating scope. Writes in
+    /// either arm have already replaced their entries with a different
+    /// scope, so those values still need to be reloaded.
+    pub fn resume_value_scope(&mut self, scope: (u32, u32)) {
+        debug_assert_eq!(scope.0, self.id);
+        self.value_scope = scope.1;
     }
 
     /// The current block, as (function, block number): a value defined in
