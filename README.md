@@ -38,9 +38,10 @@ verified fixes for [texture bindings](docs/research.md#first-writes-to-bindless-
 and [stale visibility reports](docs/research.md#visibility-reports-used-by-shaders)
 in shader buffers and GPU page table reads.
 [Incremental page table updates](docs/research.md#overlapping-pools-in-incremental-page-tables)
-also preserve the mapping order of a full rebuild when pools overlap.
+preserve the mapping order of a full rebuild when pools overlap.
 [Recording counter reports](docs/research.md#recording-repeated-visibility-reports)
-also got faster in isolation. Gameplay measurements for these changes
+and [copying completed reports back](docs/research.md#copying-completed-reports-back)
+got faster in isolated tests. Gameplay measurements for these changes
 are pending.
 
 <details>

@@ -9836,13 +9836,21 @@ impl Nvn {
         let result = (|| {
             for (index, (base, ranges)) in batches.iter().enumerate() {
                 let base = *base;
+                // Dirty ranges are sorted and disjoint. A single miss
+                // covers the entire batch, including the gaps between
+                // visibility counters. On a hit check each actual write.
+                let check_textures = ranges.len() == 1 || {
+                    let (offset, length) = *ranges.last().unwrap();
+                    let span = base + ranges[0].0..base + offset + length;
+                    backend.cached_textures_overlap(&span)
+                };
                 let mut store = |offset: u64, data: &[u8]| -> Result<(), String> {
                     let start = base + offset;
                     core.memory
                         .write(start, data)
                         .map_err(|trap| format!("resident write-back: {trap:?}"))?;
                     let written = start..start + data.len() as u64;
-                    if backend.mark_texture_bytes_changed(&written) {
+                    if check_textures && backend.mark_texture_bytes_changed(&written) {
                         changed.push(written);
                     }
                     Ok(())
@@ -24143,6 +24151,7 @@ mod replay_input_wait_tests {
         };
         for stride in [1u64, 47, 511] {
             let mut times = Vec::new();
+            let mut copies = Vec::new();
             for pass in 0..41 {
                 let started = std::time::Instant::now();
                 for i in 0..512 {
@@ -24160,7 +24169,10 @@ mod replay_input_wait_tests {
                         .unwrap()
                         .resident_writes_pending(&(base..base + 16))
                 );
+                nvn.gpu.as_mut().unwrap().renderer.flush().unwrap();
+                let started = std::time::Instant::now();
                 nvn.resolve_resident(&mut core, None).unwrap();
+                copies.push(started.elapsed().as_nanos());
                 for i in 0..512 {
                     let offset = ((i * stride) % 512) * 32;
                     assert_eq!(
@@ -24169,6 +24181,8 @@ mod replay_input_wait_tests {
                     );
                 }
             }
+            copies.sort_unstable();
+            eprintln!("stride {stride}: {} ns per completed batch", copies[20]);
             times.sort_unstable();
             eprintln!("stride {stride}: {} ns per reset and report", times[20]);
         }
@@ -24201,6 +24215,47 @@ mod replay_input_wait_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn counter_copy_back_invalidates_only_textures_over_written_bytes() {
+        use super::{TextureBacking, TextureSource};
+        let Some((mut nvn, mut memory, base, address)) = counter_fixture(0x22) else {
+            return;
+        };
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let backend = nvn.gpu.as_mut().unwrap();
+        for (key, offset) in [(1, 16), (2, 47), (3, 48)] {
+            backend.textures.insert(
+                key,
+                (
+                    0,
+                    TextureSource::Target(key),
+                    TextureBacking::linear(base + offset, 16),
+                ),
+            );
+        }
+        nvn.gpu_samples_reset().unwrap();
+        for offset in [128, 96, 32, 0] {
+            assert!(
+                nvn.gpu_samples_report(&mut core, address + offset, offset)
+                    .unwrap()
+            );
+        }
+        nvn.resolve_resident(&mut core, Some(base + 96..base + 144))
+            .unwrap();
+        assert!(nvn.gpu.as_ref().unwrap().dirty.is_empty());
+        assert_eq!(core.memory.read_u64(base + 136).unwrap(), 128);
+        nvn.resolve_resident(&mut core, None).unwrap();
+        let backend = nvn.gpu.as_ref().unwrap();
+        assert_eq!(backend.dirty.len(), 1);
+        assert_eq!(backend.dirty[&2].as_slice(), std::slice::from_ref(&(0..1)));
+        assert_eq!(core.memory.read_u64(base + 40).unwrap(), 32);
     }
 
     #[test]

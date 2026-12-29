@@ -3550,6 +3550,30 @@ checks updates before and after index invalidation, adjacent writes,
 replacement at the same address and a partial overwrite of two reports.
 The effect on gameplay remains unmeasured.
 
+### Copying completed reports back
+
+A saved room profile recorded 989,753 resident ranges copied from
+completed visibility reports and zero texture invalidations. The forest
+profile recorded 816,218 such ranges. Echora now checks the span from
+the first write to the end of the last against cached texture storage.
+When the span misses, it skips individual texture checks. On a possible
+hit it still checks the exact writes. A regression covers a texture in
+a gap, a one-byte overlap and a texture starting just after a write.
+
+The [manual benchmark](development.md#testing-visibility-counter-order)
+uses a pool with no cached textures. Copying a batch of 512 reports
+after the GPU flush took about 21% less CPU time on Lavapipe. The table
+shows the median of 12 paired runs in alternating order, each using
+the median of 41 batches. Both builds checked every timestamp.
+
+| Recording stride | Earlier µs per batch | Revised µs per batch |
+| ---: | ---: | ---: |
+| 1 | 16.75 | 13.27 |
+| 47 | 17.07 | 13.42 |
+| 511 | 16.62 | 13.02 |
+
+GPU waits are unchanged. This test does not measure frame rate.
+
 ### Visibility reports used by shaders
 
 On Lavapipe a compute shader read the initial value 1 from a storage

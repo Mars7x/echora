@@ -183,8 +183,11 @@ on a device with buffer addresses to check first mapping, cached reuse
 and readback of two private reports.
 
 To measure [counter recording](research.md#recording-repeated-visibility-reports)
-on a Vulkan device, run the manual test below. It checks the timestamps
-after each batch, outside the timer. Use the same driver for comparisons.
+and [copy-back](research.md#copying-completed-reports-back) on a Vulkan
+device, run the manual test below. It reports recording time per pair and
+copy time per 512-report batch. The GPU flush between the two and the
+timestamp checks after each batch are outside both timers. Use the same
+driver for comparisons.
 
 ```sh
 ECHORA_GPU=1 cargo test --offline --locked \
