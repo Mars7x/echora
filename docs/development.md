@@ -265,6 +265,20 @@ replace `replay_binding_cost` in the preceding benchmark command with
 mean elapsed nanoseconds per capture and replay over about 4 MiB.
 The test uses checked guest memory with the GPU backend disabled.
 
+## Testing vertex reads
+
+Run `cargo test -p echora-shader --lib vertex_pulling_decodes` with
+`spirv-val` installed. The simulator checks the decoded components and
+counts the six attribute table reads, up to two page table reads and
+up to five data reads for a [partial vertex element](research.md#reading-vertex-data-once).
+The test maps adjacent guest pages to separate allocations and also
+checks each page missing in turn.
+
+Run `cargo test -p echora-gpu --lib a_triangle_draws_with_a_uniform_color`
+on a Vulkan device with buffer device addresses and shader objects.
+The vertex test compares pixels from aligned positions with those from
+an unaligned stream crossing a page. Unsupported devices can skip it.
+
 ## Testing texture gathers
 
 Run `cargo test -p echora-shader --lib bindless_per_tap` with

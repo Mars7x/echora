@@ -1752,6 +1752,31 @@ skipped GPU operations, stale submissions and sync timeouts. Both
 checkpoint checksums matched. The experimental runner SHA-256 was
 `fd000e74ed2e4c05d04dda2c9bbfeebbbf3f671bd9017d2157d11f72c79923f6`.
 
+### Reading vertex data once
+
+The vertex shader used to fetch each component separately. Components
+can share an aligned word, especially when a position starts at an odd
+address or when several values are packed together. The shader now
+limits each fetch to complete components inside the stream, resolves
+only the pages they occupy and reads each aligned word once. It then
+shifts the words into place and decodes the components. Four 32-bit
+components starting at an odd address need five data reads instead of
+eight. Four aligned bytes packed into one word need one instead of four.
+
+The [simulator test](development.md#testing-vertex-reads) starts three
+bytes before a page boundary and varies the remaining stream length
+from zero through 16 bytes for 21 formats. All 357 combinations matched
+the CPU decoder and expected read counts. With no bytes left, the old
+shader still read both page entries for four 8-bit components. The new
+shader reads neither entry. Lavapipe produced identical pixels from
+aligned and unaligned position streams.
+
+All 7,679 saved stages translated. The 1,862 changed modules passed
+Vulkan 1.3 validation and shrank from 39,415,306 to 38,768,314 SPIR-V
+words in total. Shader read counts exclude driver optimizations and
+caching. These tests do not establish a frame rate gain or link the
+previous reads to the Radeon fault.
+
 ### Why the starting room instruction count varies
 
 Across ten runs of presents 4,000–5,600, thread 85 executed 63.77 to

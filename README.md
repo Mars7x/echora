@@ -121,7 +121,12 @@ Tracking [which memory pools back each render target](docs/research.md#updating-
 cut index update time by 93–96%. The room ran faster, while the forest
 average barely changed. All 4,800 measured intervals exceeded 16.67 ms.
 
-A later [vertex input experiment](docs/research.md#reusing-vertex-input-tables)
+[Vertex shaders now read each input word once](docs/research.md#reading-vertex-data-once).
+A four-component, 32-bit floating-point position at an odd address takes
+five data reads instead of eight in the shader simulator. Gameplay
+timings for this change are pending.
+
+An earlier [vertex input experiment](docs/research.md#reusing-vertex-input-tables)
 sped up setup in isolation. The forest held at 21.88 FPS and the room
 fell to 22.61 FPS, so we reverted the experiment.
 In [ten room runs](docs/research.md#why-the-starting-room-instruction-count-varies),

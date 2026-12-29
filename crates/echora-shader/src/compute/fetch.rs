@@ -205,14 +205,14 @@ impl Emitter {
     }
 
     /// The device address of the guest page, or zero if it cannot be read.
-    fn vertex_page(&mut self, address: u32, needed: Option<u32>) -> u32 {
+    fn vertex_page(&mut self, address: u32, needed: u32) -> u32 {
         let u64 = self.u64();
         let pointer = self.module.pointer(storage::FUNCTION, u64);
         let zero = self.constant64(0);
         let result = self
             .function
             .variable(&mut self.module, pointer, Some(zero));
-        let _ = self.mapped(address, needed, |e, device| {
+        let _ = self.mapped(address, Some(needed), |e, device| {
             e.function.emit(op::STORE, &[result, device]);
             Ok(())
         });
@@ -243,43 +243,47 @@ impl Emitter {
         self.value(op::LOAD, self.u32, &[result])
     }
 
-    /// Read up to four bytes starting at a vertex component's address.
-    /// A component can straddle two words in either resolved guest page.
-    fn component_word(
+    /// Read the aligned words covering the visible part of an element
+    /// once. A 16-byte element at an odd address can touch five words.
+    /// Shift the window back to the element's first byte for the decoder.
+    fn element_words(
         &mut self,
         pages: [u32; 2],
         offset: u32,
-        bytes: u32,
-        wanted: u32,
-        aligned_components: u32,
-    ) -> u32 {
+        length: u32,
+        aligned_word: u32,
+    ) -> [u32; 4] {
+        let zero = self.constant(0);
+        let three = self.constant(3);
+        let lane = self.value(op::BITWISE_AND, self.u32, &[offset, three]);
+        let lane = self.pick(aligned_word, zero, lane);
         let not_three = self.constant(!3);
         let aligned = self.value(op::BITWISE_AND, self.u32, &[offset, not_three]);
-        let three = self.constant(3);
-        let four = self.constant(4);
-        let full_word = self.value(op::I_EQUAL, self.bool, &[bytes, four]);
-        let aligned_word = self.value(op::LOGICAL_AND, self.bool, &[aligned_components, full_word]);
-        let lane = self.value(op::BITWISE_AND, self.u32, &[offset, three]);
-        let zero = self.constant(0);
-        let lane = self.pick(aligned_word, zero, lane);
-        let end = self.value(op::I_ADD, self.u32, &[lane, bytes]);
-        let crosses = self.value(op::U_GREATER_THAN, self.bool, &[end, four]);
-        let can_cross = self.value(op::LOGICAL_NOT, self.bool, &[aligned_components]);
-        let crosses = self.value(op::LOGICAL_AND, self.bool, &[can_cross, crosses]);
-        let read_next = self.value(op::LOGICAL_AND, self.bool, &[wanted, crosses]);
-        let next = self.value(op::I_ADD, self.u32, &[aligned, four]);
-        let head = self.vertex_word(pages, aligned, wanted);
-        let tail = self.vertex_word(pages, next, read_next);
+        let end = self.value(op::I_ADD, self.u32, &[lane, length]);
+        let mut words = [0; 5];
+        for (i, word) in words.iter_mut().enumerate() {
+            let displacement = self.constant(i as u32 * 4);
+            let at = self.value(op::I_ADD, self.u32, &[aligned, displacement]);
+            let wanted = self.value(op::U_GREATER_THAN, self.bool, &[end, displacement]);
+            *word = self.vertex_word(pages, at, wanted);
+        }
         let eight = self.constant(8);
         let shift = self.value(op::I_MUL, self.u32, &[lane, eight]);
-        let head = self.value(op::SHIFT_RIGHT_LOGICAL, self.u32, &[head, shift]);
-        // Mask the shift for lane 0. The second word is zero in that case.
         let thirty_two = self.constant(32);
         let complement = self.value(op::I_SUB, self.u32, &[thirty_two, shift]);
         let mask = self.constant(31);
         let complement = self.value(op::BITWISE_AND, self.u32, &[complement, mask]);
-        let tail = self.value(op::SHIFT_LEFT_LOGICAL, self.u32, &[tail, complement]);
-        self.value(op::BITWISE_OR, self.u32, &[head, tail])
+        let unaligned = self.value(op::I_NOT_EQUAL, self.bool, &[lane, zero]);
+        std::array::from_fn(|i| {
+            let head = self.value(op::SHIFT_RIGHT_LOGICAL, self.u32, &[words[i], shift]);
+            let tail = self.value(
+                op::SHIFT_LEFT_LOGICAL,
+                self.u32,
+                &[words[i + 1], complement],
+            );
+            let tail = self.pick(unaligned, tail, zero);
+            self.value(op::BITWISE_OR, self.u32, &[head, tail])
+        })
     }
 
     /// `a == b` for u32 values, `b` a constant.
@@ -348,20 +352,35 @@ impl Emitter {
         let in_page = self.value(op::U_CONVERT, self.u32, &[in_page]);
         let length = self.value(op::I_MUL, self.u32, &[components, bytes]);
         let length = self.pick(packed, c4, length);
+        // Discard incomplete components before deciding which pages to
+        // resolve. Compare the full product before narrowing the remainder.
+        let inside = self.value(op::U_LESS_THAN, self.bool, &[start, size]);
+        let remaining = self.value(op::I_SUB, u64, &[size, start]);
+        let remaining = self.value(op::U_CONVERT, self.u32, &[remaining]);
+        let remaining = self.pick(inside, remaining, zero);
+        let mask = self.value(op::I_SUB, self.u32, &[zero, bytes]);
+        let complete = self.value(op::BITWISE_AND, self.u32, &[remaining, mask]);
+        let length = self.glsl(self.u32, glsl::U_MIN, &[length, complete]);
+        let readable = self.value(op::I_NOT_EQUAL, self.bool, &[length, zero]);
         let limit = self.value(op::I_ADD, self.u32, &[in_page, length]);
         let page_size = self.constant(PAGE_SIZE as u32);
         let two_pages = self.value(op::U_GREATER_THAN, self.bool, &[limit, page_size]);
         let next = self.constant64(PAGE_SIZE);
         let next = self.value(op::I_ADD, u64, &[page, next]);
         let pages = [
-            self.vertex_page(page, None),
-            self.vertex_page(next, Some(two_pages)),
+            self.vertex_page(page, readable),
+            self.vertex_page(next, two_pages),
         ];
+        let full_word = self.equals(bytes, 4);
+        let aligned_word = self.value(op::LOGICAL_AND, self.bool, &[aligned_components, full_word]);
+        let data = self.element_words(pages, in_page, length, aligned_word);
         let integer = {
             let uint = self.equals(numeric, UINT);
             let sint = self.equals(numeric, SINT);
             self.value(op::LOGICAL_OR, self.bool, &[uint, sint])
         };
+        let plain_bits = self.value(op::I_MUL, self.u32, &[bytes, eight]);
+        let first_word = self.value(op::LOGICAL_OR, self.bool, &[packed, is8]);
         let mut words = Vec::new();
         for c in 0..4u32 {
             // Where component c's bits are.
@@ -375,25 +394,22 @@ impl Emitter {
             let index = self.constant(c);
             let offset = self.value(op::I_MUL, self.u32, &[index, bytes]);
             let offset = self.pick(packed, zero, offset);
-            let offset64 = self.widen(offset, false);
-            let position = self.value(op::I_ADD, self.u32, &[in_page, offset]);
-            // Inside the stream: the component's last byte below `size`.
-            let read = self.pick(packed, c4, bytes);
-            let read64 = self.widen(read, false);
-            let end = self.value(op::I_ADD, u64, &[start, offset64]);
-            let end = self.value(op::I_ADD, u64, &[end, read64]);
-            let inside = self.value(op::U_LESS_THAN_EQUAL, self.bool, &[end, size]);
+            let inside = self.value(op::U_LESS_THAN, self.bool, &[offset, length]);
             let present = self.value(op::U_LESS_THAN, self.bool, &[index, components]);
-            let wanted = self.value(op::LOGICAL_AND, self.bool, &[inside, present]);
-            let word = self.component_word(pages, position, read, wanted, aligned_components);
+            let word = self.pick(is16, data[c as usize / 2], data[c as usize]);
+            let word = self.pick(first_word, data[0], word);
+            let word = self.pick(inside, word, zero);
+            let byte_shift = self.constant(c * 8);
+            let half_shift = self.constant((c % 2) * 16);
+            let shift = self.pick(is16, half_shift, zero);
+            let shift = self.pick(is8, byte_shift, shift);
             let shift_a = self.constant(packed_shift);
             let shift_b = self.constant(packed_shift_b);
             let packed_shift = self.pick(is111110, shift_b, shift_a);
-            let shift = self.pick(packed, packed_shift, zero);
+            let shift = self.pick(packed, packed_shift, shift);
             let bits_a = self.constant(packed_bits_a);
             let bits_b = self.constant(packed_bits_b);
             let packed_bits = self.pick(is111110, bits_b, bits_a);
-            let plain_bits = self.value(op::I_MUL, self.u32, &[bytes, eight]);
             let bits = self.pick(packed, packed_bits, plain_bits);
             let value = self.decode_component(word, shift, bits, numeric, is111110);
             // Components the format lacks: (0, 0, 0, 1).

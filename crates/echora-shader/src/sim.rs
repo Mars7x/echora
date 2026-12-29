@@ -658,6 +658,8 @@ pub struct Report {
     pub memory: BTreeMap<u64, Vec<u8>>,
     /// The images after the run.
     pub images: HashMap<(u32, u32), Image>,
+    #[cfg(test)]
+    physical_reads: usize,
     /// The uniform buffer bytes the run read: (descriptor set, binding,
     /// byte offset), each a 4-byte word.
     pub uniform_reads: std::collections::BTreeSet<(u32, u32, u32)>,
@@ -797,6 +799,8 @@ struct Shared {
     problems: Vec<String>,
     notes: Vec<String>,
     loop_limit: u32,
+    #[cfg(test)]
+    physical_reads: usize,
     /// Uniform buffer words read: (set, binding, byte offset).
     uniform_reads: std::collections::BTreeSet<(u32, u32, u32)>,
     /// The uniform buffer variables, with their set and binding.
@@ -2112,6 +2116,8 @@ impl Machine {
             image_arrays: inputs.image_arrays.clone(),
             problems: Vec::new(),
             notes: Vec::new(),
+            #[cfg(test)]
+            physical_reads: 0,
             uniform_reads: std::collections::BTreeSet::new(),
             page_table: {
                 let at = echora_shader_abi::PUSH_PAGE_TABLE_OFFSET as usize;
@@ -2344,6 +2350,8 @@ impl Machine {
             notes: shared.notes,
             memory: shared.memory,
             images: shared.images,
+            #[cfg(test)]
+            physical_reads: shared.physical_reads,
             uniform_reads: shared.uniform_reads,
             unmapped_pages: shared.unmapped_pages,
             mesh_outputs: shared.mesh_outputs,
@@ -2803,6 +2811,10 @@ impl Machine {
                 }
             }
             Pointer::Physical { address, pointee } => {
+                #[cfg(test)]
+                {
+                    shared.physical_reads += 1;
+                }
                 let bytes = shared.read(address, self.byte_size(pointee));
                 let mut slots = Vec::new();
                 self.fill(pointee, &bytes, 0, &mut slots);
@@ -9551,6 +9563,42 @@ mod tests {
                         "{format:?} at {at} with pages {pages:x?}, specialization {preferred}"
                     );
                 }
+            }
+            // Only complete components are visible. A partial element
+            // starting three bytes before a page boundary may need neither,
+            // one or both page entries, and up to five aligned data words.
+            let at = 4093;
+            attribute.address = guest + (at - original) as u64;
+            inputs
+                .memory
+                .insert(page_table, both.map(u64::to_le_bytes).concat());
+            let (unit, count) = match layout {
+                L::Bits8 => (1, components as usize),
+                L::Bits16 => (2, components as usize),
+                L::Bits32 => (4, components as usize),
+                _ => (4, 1),
+            };
+            for available in 0..=16 {
+                attribute.size = (original + available) as u32;
+                inputs.memory.insert(table, attribute.to_bytes().to_vec());
+                let used = (available / unit).min(count) * unit;
+                let mut element = [0; 16];
+                element[..used].copy_from_slice(&data[at..at + used]);
+                let report = machine.simulate(&inputs);
+                assert!(report.problems.is_empty(), "{:?}", report.problems);
+                let got = [0, 1, 2, 3].map(|n| report.invocations[0][&registers[&n]][0] as u32);
+                assert_eq!(
+                    got,
+                    expected(format, &element),
+                    "{format:?}, {available} bytes"
+                );
+                let pages = usize::from(used > 0) + usize::from(used > 3);
+                let words = if used == 0 { 0 } else { (1 + used).div_ceil(4) };
+                assert_eq!(
+                    report.physical_reads,
+                    6 + pages + words,
+                    "{format:?}, {available} bytes"
+                );
             }
             inputs
                 .memory
