@@ -200,21 +200,6 @@ impl Emitter {
         self.value(op::LOAD, uvec4, &[result])
     }
 
-    /// The device address of the guest page, or zero if it cannot be read.
-    fn vertex_page(&mut self, address: u32, needed: u32) -> u32 {
-        let u64 = self.u64();
-        let pointer = self.module.pointer(storage::FUNCTION, u64);
-        let zero = self.constant64(0);
-        let result = self
-            .function
-            .variable(&mut self.module, pointer, Some(zero));
-        let _ = self.mapped(address, Some(needed), |e, device| {
-            e.function.emit(op::STORE, &[result, device]);
-            Ok(())
-        });
-        self.value(op::LOAD, u64, &[result])
-    }
-
     /// Read an aligned word within or just after an element's first page.
     fn vertex_word(&mut self, pages: [u32; 2], offset: u32, wanted: u32) -> u32 {
         let u64 = self.u64();
@@ -342,10 +327,9 @@ impl Emitter {
         let bytes = self.pick(is8, c1, bytes);
         // Every element fits in at most two guest pages. Keep both device
         // addresses for its components instead of re-reading the page table.
-        let mask = self.constant64(!(PAGE_SIZE - 1));
-        let page = self.value(op::BITWISE_AND, u64, &[base, mask]);
-        let in_page = self.value(op::I_SUB, u64, &[base, page]);
-        let in_page = self.value(op::U_CONVERT, self.u32, &[in_page]);
+        let mask = self.constant(PAGE_SIZE as u32 - 1);
+        let low = self.value(op::U_CONVERT, self.u32, &[base]);
+        let in_page = self.value(op::BITWISE_AND, self.u32, &[low, mask]);
         let length = self.value(op::I_MUL, self.u32, &[components, bytes]);
         let length = self.pick(packed, c4, length);
         // Discard incomplete components before deciding which pages to
@@ -361,12 +345,7 @@ impl Emitter {
         let limit = self.value(op::I_ADD, self.u32, &[in_page, length]);
         let page_size = self.constant(PAGE_SIZE as u32);
         let two_pages = self.value(op::U_GREATER_THAN, self.bool, &[limit, page_size]);
-        let next = self.constant64(PAGE_SIZE);
-        let next = self.value(op::I_ADD, u64, &[page, next]);
-        let pages = [
-            self.vertex_page(page, readable),
-            self.vertex_page(next, two_pages),
-        ];
+        let pages = self.vertex_pages(base, address, [readable, two_pages]);
         let full_word = self.equals(bytes, 4);
         let aligned_word = self.value(op::LOGICAL_AND, self.bool, &[aligned_components, full_word]);
         let data = self.element_words(pages, in_page, length, aligned_word);

@@ -387,6 +387,11 @@ up to five data reads for a [partial vertex element](research.md#reading-vertex-
 The test maps adjacent guest pages to separate allocations and also
 checks each page missing in turn.
 
+The simulator also checks [both ends of a one-page table](research.md#sharing-page-checks-for-vertex-inputs)
+and verifies that address overflow causes no page or data reads.
+Run `cargo test -p echora-runtime --lib vertex_layouts_reuse` to check
+attribute offsets at and beyond the last representable byte.
+
 Run `cargo test -p echora-gpu --lib a_triangle_draws_with_a_uniform_color`
 on a Vulkan device with buffer device addresses and shader objects.
 The vertex test compares pixels from aligned positions with those from

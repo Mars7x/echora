@@ -175,6 +175,10 @@ instead of six scalar reads.
 cut CPU recording time by 4.9% for repeated draws on software Vulkan.
 Changing the table every draw gave similar timings to the previous build.
 
+[Vertex inputs spanning two pages](docs/research.md#sharing-page-checks-for-vertex-inputs)
+now share one page table setup. Inputs crossing the end of the address
+space no longer read unrelated data from page zero.
+
 An earlier [vertex input experiment](docs/research.md#reusing-vertex-input-tables)
 sped up setup in isolation. The forest held at 21.88 FPS and the room
 fell to 22.61 FPS, so we reverted the experiment.

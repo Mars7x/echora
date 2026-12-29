@@ -1905,6 +1905,30 @@ All 7,679 saved stages translated. The 1,862 changed modules passed
 during compilation. Radeon instruction counts, frame times and stability
 remain unverified.
 
+### Sharing page checks for vertex inputs
+
+A vertex element can span two guest pages. The fetch helper now reads
+the table address, first page and page count once. It checks each page
+independently and uses the page base directly. This preserves the visible
+half of a word at either edge of the table. It also avoids two branches
+that checked for unmapped pages before the individual word reads made
+the same checks.
+
+A simulator test placed a four-byte unsigned component at the last two
+bytes of the 64-bit address space. Only guest page zero was mapped, with
+every byte set to `0xab`. The previous helper wrapped its second lookup
+to page zero and returned `0xabab0000`. Advancing the page number keeps
+the second page out of range and the result is zero. The shader also
+checks for overflow when applying the stride. Replay leaves the input
+unbound if adding the attribute offset to the stream address overflows.
+
+All 7,679 saved stages translated. Compared with `505eb59`, each of the
+1,862 changed modules had four fewer SPIR-V loads and two fewer conditional
+branches. Total SPIR-V size for those modules fell from 38,691,515 to
+38,446,539 words. All changed modules passed Vulkan 1.3 validation.
+These counts precede driver optimization. Neither the frequency of the
+overflow case in gameplay nor its relevance to Radeon faults is known.
+
 ### Why the starting room instruction count varies
 
 Across ten runs of presents 4,000–5,600, thread 85 executed 63.77 to

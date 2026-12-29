@@ -10120,8 +10120,11 @@ impl Nvn {
         if encoded.components == 0 || bind.x[2] == 0 {
             return Ok(Default::default());
         }
+        let Some(address) = bind.x[2].checked_add(offset) else {
+            return Ok(Default::default());
+        };
         Ok(echora_shader_abi::VertexAttribute {
-            address: bind.x[2] + offset,
+            address,
             stride: props.stride as u32,
             divisor: props.divisor as u32,
             format: encoded.encode(),
@@ -20060,7 +20063,13 @@ mod pool_tests {
             &first,
             &nvn.vertex_state_memo.lookup(&a.clone(), &b)
         ));
-        for (address, size) in [(0x2000, 256), (0x3000, 12), (0, 0)] {
+        for (address, size) in [
+            (0x2000, 256),
+            (0x3000, 12),
+            (u64::MAX - 4, 16),
+            (u64::MAX - 3, 16),
+            (0, 0),
+        ] {
             nvn.render.bound_vertices.insert(
                 (0, 0),
                 crate::nvn::BindingArgs {
@@ -20071,8 +20080,8 @@ mod pool_tests {
             let entry = nvn
                 .fetch_entry(&layout.attributes[0], &layout.streams)
                 .unwrap();
-            if address == 0 {
-                assert_eq!((entry.address, entry.size), (0, 0));
+            if address == 0 || address == u64::MAX - 3 {
+                assert_eq!(entry, Default::default());
             } else {
                 assert_eq!((entry.address, entry.size), (address + 4, size as u32 - 4));
                 assert_eq!((entry.stride, entry.divisor), (24, 3));

@@ -714,6 +714,9 @@ impl Emitter {
     /// The push constants' page-table fields: the table's device address,
     /// its first page and its page count (as 64-bit values).
     fn page_table(&mut self) -> (u32, u32, u32) {
+        self.memory.physical = true;
+        self.module
+            .capability(capability::PHYSICAL_STORAGE_BUFFER_ADDRESSES);
         let variable = self.push_block();
         self.push_fields |= PUSH_PAGE_TABLE;
         let pointer = self.module.pointer(storage::PUSH_CONSTANT, self.u32);
@@ -727,6 +730,53 @@ impl Emitter {
         let first = self.widen(words[2], false);
         let count = self.widen(words[3], false);
         (address, first, count)
+    }
+
+    /// Load a page base after the caller has checked the table and index.
+    fn page_entry(&mut self, table: u32, relative: u32) -> u32 {
+        let u64 = self.u64();
+        let eight = self.constant64(8);
+        let step = self.value(op::I_MUL, u64, &[relative, eight]);
+        let entry = self.value(op::I_ADD, u64, &[table, step]);
+        let pointer = self.module.pointer(storage::PHYSICAL_STORAGE_BUFFER, u64);
+        let entry = self.value(op::CONVERT_U_TO_PTR, pointer, &[entry]);
+        self.value(op::LOAD, u64, &[entry, ALIGNED, 8])
+    }
+
+    /// Resolve the two possible pages of one vertex element. Increment the
+    /// page number, not the byte address, so crossing the last address
+    /// cannot wrap to page zero. Each half has its own bounds check.
+    pub(super) fn vertex_pages(&mut self, base: u32, address: u32, needed: [u32; 2]) -> [u32; 2] {
+        let u64 = self.u64();
+        let (table, first, count) = self.page_table();
+        let zero = self.constant64(0);
+        let bound = self.value(op::I_NOT_EQUAL, self.bool, &[table, zero]);
+        let valid = self.value(op::U_GREATER_THAN_EQUAL, self.bool, &[base, address]);
+        let valid = self.value(op::LOGICAL_AND, self.bool, &[bound, valid]);
+        let shift = self.constant(PAGE_SHIFT);
+        let page = self.value(op::SHIFT_RIGHT_LOGICAL, u64, &[base, shift]);
+        let pointer = self.module.pointer(storage::FUNCTION, u64);
+        std::array::from_fn(|i| {
+            let current = if i == 0 {
+                page
+            } else {
+                let one = self.constant64(1);
+                self.value(op::I_ADD, u64, &[page, one])
+            };
+            let relative = self.value(op::I_SUB, u64, &[current, first]);
+            let inside = self.value(op::U_GREATER_THAN, self.bool, &[count, relative]);
+            let lookup = self.value(op::LOGICAL_AND, self.bool, &[valid, inside]);
+            let lookup = self.value(op::LOGICAL_AND, self.bool, &[lookup, needed[i]]);
+            let result = self
+                .function
+                .variable(&mut self.module, pointer, Some(zero));
+            let _ = self.when(lookup, |e| {
+                let entry = e.page_entry(table, relative);
+                e.function.emit(op::STORE, &[result, entry]);
+                Ok(())
+            });
+            self.value(op::LOAD, u64, &[result])
+        })
     }
 
     /// A global address as a 64-bit value.
@@ -814,9 +864,6 @@ impl Emitter {
         extra: Option<u32>,
         access: impl FnOnce(&mut Self, u32) -> Result<(), Unsupported>,
     ) -> Result<(), Unsupported> {
-        self.memory.physical = true;
-        self.module
-            .capability(capability::PHYSICAL_STORAGE_BUFFER_ADDRESSES);
         let key = self.memory.page_key.take();
         let u64 = self.u64();
         let (table, first, count) = self.page_table();
@@ -836,12 +883,7 @@ impl Emitter {
             inside = self.value(op::LOGICAL_AND, self.bool, &[inside, extra]);
         }
         self.when(inside, |e| {
-            let eight = e.constant64(8);
-            let step = e.value(op::I_MUL, u64, &[relative, eight]);
-            let entry = e.value(op::I_ADD, u64, &[table, step]);
-            let pointer = e.module.pointer(storage::PHYSICAL_STORAGE_BUFFER, u64);
-            let entry = e.value(op::CONVERT_U_TO_PTR, pointer, &[entry]);
-            let base = e.value(op::LOAD, u64, &[entry, ALIGNED, 8]);
+            let base = e.page_entry(table, relative);
             let mapped = e.value(op::I_NOT_EQUAL, e.bool, &[base, zero]);
             e.when(mapped, |e| {
                 let mask = e.constant64(PAGE_SIZE - 1);
@@ -883,12 +925,7 @@ impl Emitter {
         let miss = self.value(op::LOGICAL_NOT, self.bool, &[hit]);
         let lookup = self.value(op::LOGICAL_AND, self.bool, &[miss, inside]);
         self.when(lookup, |e| {
-            let eight = e.constant64(8);
-            let step = e.value(op::I_MUL, u64, &[relative, eight]);
-            let entry = e.value(op::I_ADD, u64, &[table, step]);
-            let pointer = e.module.pointer(storage::PHYSICAL_STORAGE_BUFFER, u64);
-            let entry = e.value(op::CONVERT_U_TO_PTR, pointer, &[entry]);
-            let base = e.value(op::LOAD, u64, &[entry, ALIGNED, 8]);
+            let base = e.page_entry(table, relative);
             e.function.emit(op::STORE, &[found, base]);
             let mapped = e.value(op::I_NOT_EQUAL, e.bool, &[base, zero]);
             e.when(mapped, |e| {

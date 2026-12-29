@@ -9635,7 +9635,7 @@ mod tests {
         push[at..at + 8].copy_from_slice(&page_table.to_le_bytes());
         push[at + 8..at + 12].copy_from_slice(&0x10u32.to_le_bytes());
         push[at + 12..at + 16].copy_from_slice(&1u32.to_le_bytes());
-        let report = machine.simulate(&Inputs {
+        let mut inputs = Inputs {
             workgroup_count: [1, 1, 1],
             push,
             builtins: HashMap::from([(42, vec![9]), (43, vec![7])]),
@@ -9645,10 +9645,34 @@ mod tests {
                 (table, attribute.to_bytes().to_vec()),
             ]),
             ..Inputs::default()
-        });
+        };
+        let report = machine.simulate(&inputs);
         let at = (3 * stride) as usize;
         let expected = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
         assert_eq!(report.invocations[0][&registers[&0]][0] as u32, expected);
+
+        // Only one page is in the table. The low or high half of a
+        // straddling word can still be visible. Never wrap to page zero.
+        let first = PUSH_PAGE_TABLE_OFFSET as usize + 8;
+        inputs.memory.insert(page, vec![0xab; 4096]);
+        for (first_page, address, stride, expected, reads) in [
+            (1u32, 4094, 0, 0xabab0000u32, 4),
+            (0, 4094, 0, 0x0000abab, 4),
+            (0, u64::MAX - 1, 0, 0, 2),
+            (0, u64::MAX - 2, 1, 0, 2),
+        ] {
+            inputs.push[first..first + 4].copy_from_slice(&first_page.to_le_bytes());
+            let entry = VertexAttribute {
+                address,
+                stride,
+                ..attribute
+            };
+            inputs.memory.insert(table, entry.to_bytes().to_vec());
+            let report = machine.simulate(&inputs);
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            assert_eq!(report.invocations[0][&registers[&0]][0] as u32, expected);
+            assert_eq!(report.physical_reads, reads);
+        }
     }
 
     #[test]
