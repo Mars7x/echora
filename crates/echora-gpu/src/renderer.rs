@@ -763,7 +763,7 @@ pub struct Renderer {
     /// The GPU page table (`set_page_table`): its buffer and the entries
     /// written there.
     page_table: Option<PageTableBuffer>,
-    /// Buffers selected by a draw or dispatch can outlive an intervening
+    /// Resources selected by a draw or dispatch can outlive an intervening
     /// submission while its other inputs are still being resolved.
     binding_retirements: BindingRetirements,
     /// A private page table and its one page for small reductions. Cache
@@ -1012,9 +1012,15 @@ struct OpenPass {
 struct BindingRetirements {
     active: bool,
     held: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    images: Vec<Target>,
+    texels: Vec<(HostBuffer, vk::BufferView)>,
 }
 
 impl BindingRetirements {
+    fn has_views(&self) -> bool {
+        !self.images.is_empty() || !self.texels.is_empty()
+    }
+
     fn retire(&mut self, slot: &mut Slot, storage: (vk::Buffer, vk::DeviceMemory)) {
         if self.active {
             self.held.push(storage);
@@ -1847,7 +1853,35 @@ impl Renderer {
         Ok((buffer, true))
     }
 
-    /// Pin buffers retired during the preparation of one draw or dispatch.
+    fn retire_image(&mut self, image: Target) {
+        if self.binding_retirements.active {
+            self.binding_retirements.images.push(image);
+        } else {
+            self.slot.retired_uploads.push(image);
+        }
+    }
+
+    fn retire_texel_buffer(&mut self, buffer: HostBuffer, view: vk::BufferView) {
+        if self.binding_retirements.active {
+            self.binding_retirements.texels.push((buffer, view));
+        } else {
+            self.slot.retired_texel_buffers.push((buffer, view));
+        }
+    }
+
+    /// Direct renderer callers start here. NVN starts the scope earlier,
+    /// before resolving guest storage, and ends it after the renderer returns.
+    pub(crate) fn with_bindings<T>(&mut self, record: impl FnOnce(&mut Self) -> T) -> T {
+        if self.binding_retirements.active {
+            return record(self);
+        }
+        self.begin_buffer_bindings();
+        let result = record(self);
+        self.end_buffer_bindings();
+        result
+    }
+
+    /// Pin buffers and views retired during preparation of one draw or dispatch.
     /// An upload or capacity check can submit a batch before the command
     /// using an earlier binding has even been recorded.
     pub fn begin_buffer_bindings(&mut self) {
@@ -1860,6 +1894,20 @@ impl Renderer {
     pub fn end_buffer_bindings(&mut self) {
         debug_assert!(self.binding_retirements.active);
         self.binding_retirements.active = false;
+        if self.binding_retirements.has_views() {
+            let count =
+                self.binding_retirements.images.len() + self.binding_retirements.texels.len();
+            self.slot
+                .retired_uploads
+                .append(&mut self.binding_retirements.images);
+            self.slot
+                .retired_texel_buffers
+                .append(&mut self.binding_retirements.texels);
+            self.stat(
+                "stat: textures retired while preparing bindings",
+                count as u64,
+            );
+        }
         let count = self.binding_retirements.held.len();
         if count != 0 {
             self.slot
@@ -3825,7 +3873,7 @@ impl Renderer {
             Ok(())
         })();
         if let Err(error) = result {
-            self.slot.retired_uploads.push(target);
+            self.retire_image(target);
             return Err(error);
         }
         target.layout = vk::ImageLayout::GENERAL;
@@ -3835,7 +3883,7 @@ impl Renderer {
         if let Some((_, previous)) = self.uploads.insert(*key, (*generation, target)) {
             self.texture_epoch += 1;
             self.alias_sources.remove(key);
-            self.slot.retired_uploads.push(previous);
+            self.retire_image(previous);
         }
         self.upload_layouts
             .insert(*key, (size as u64, levels.clone()));
@@ -4446,6 +4494,9 @@ impl Renderer {
     }
 
     fn end_and_submit_current(&mut self, signal: Option<vk::Semaphore>) -> Result<(), String> {
+        if self.binding_retirements.has_views() {
+            self.stat("stat: submissions with held binding textures", 1);
+        }
         if !self.binding_retirements.held.is_empty() {
             self.stat("stat: submissions with held binding buffers", 1);
         }
@@ -4912,7 +4963,7 @@ impl Renderer {
             .texel_buffers
             .insert(*key, (source.revision().retained(), buffer, view))
         {
-            self.slot.retired_texel_buffers.push((old, old_view));
+            self.retire_texel_buffer(old, old_view);
         }
         Ok(view)
     }
@@ -5862,11 +5913,11 @@ impl Renderer {
             let flat = |shape: ImageShape| matches!(shape, ImageShape::D2 { layers: 1 });
             if (old.width, old.format) == (width, format) && flat(old.shape) && flat(shape) {
                 let result = self.create_target_keeping(key, &old, height, levels);
-                self.slot.retired_uploads.push(old);
+                self.retire_image(old);
                 result?;
                 return Ok(&self.targets[&key]);
             }
-            self.slot.retired_uploads.push(old);
+            self.retire_image(old);
         }
         if !self.targets.contains_key(&key) {
             let description = TargetDescription {
@@ -6093,7 +6144,7 @@ impl Renderer {
     /// still own the live allocation until their submission completes.
     pub fn discard_target(&mut self, key: u64) {
         if let Some(target) = self.remove_target(key) {
-            self.slot.retired_uploads.push(target);
+            self.retire_image(target);
         } else if self.remove_archive(key) {
             let index = self.guest_target_keys.binary_search(&key).unwrap();
             self.guest_target_keys.remove(index);
@@ -6266,7 +6317,7 @@ impl Renderer {
             }
         };
         let target = self.targets.remove(&key).unwrap();
-        self.slot.retired_uploads.push(target);
+        self.retire_image(target);
         self.stat("stat: inactive target image bytes archived", archive.bytes);
         self.stat(
             "stat: inactive target compressed bytes",
@@ -6335,9 +6386,8 @@ impl Renderer {
         self.register_views(&target);
         self.targets.insert(key, target);
         if let Err(error) = self.restore_target_archive(key, &bytes) {
-            self.slot
-                .retired_uploads
-                .push(self.targets.remove(&key).unwrap());
+            let failed = self.targets.remove(&key).unwrap();
+            self.retire_image(failed);
             return Err(error);
         }
         self.remove_archive(key);
@@ -6562,6 +6612,7 @@ impl Renderer {
                 std::iter::once(&self.slot)
                     .chain(&self.spares)
                     .map(|slot| slot.retired_uploads.len())
+                    .chain([self.binding_retirements.images.len()])
                     .sum(),
             ),
             ("samplers", self.samplers.len()),
@@ -6602,6 +6653,7 @@ impl Renderer {
                 std::iter::once(&self.slot)
                     .chain(&self.spares)
                     .flat_map(|slot| &slot.retired_uploads)
+                    .chain(&self.binding_retirements.images)
                     .map(|image| image.allocation_bytes)
                     .sum(),
             ),
@@ -6886,7 +6938,7 @@ impl Renderer {
             .collect();
         let source = old.image;
         let destination = new.image;
-        self.slot.retired_uploads.push(old);
+        self.retire_image(old);
         self.mark_unscaled(key, description);
         self.descaled += 1;
         self.target_changes += 1;
@@ -6976,7 +7028,7 @@ impl Renderer {
         // What `to` held goes once the work recorded so far has run
         // (retired with this batch), not after a wait for it all.
         if let Some(replaced) = self.remove_target(to) {
-            self.slot.retired_uploads.push(replaced);
+            self.retire_image(replaced);
         } else if self.remove_archive(to) {
             let index = self.guest_target_keys.binary_search(&to).unwrap();
             self.guest_target_keys.remove(index);
@@ -8946,7 +8998,7 @@ impl Renderer {
     /// Retire a finalized texture’s images and texel buffer after pending GPU use.
     pub fn forget_upload(&mut self, key: u64) {
         if let Some((_, buffer, view)) = self.texel_buffers.remove(&key) {
-            self.slot.retired_texel_buffers.push((buffer, view));
+            self.retire_texel_buffer(buffer, view);
         }
         for key in [
             key,
@@ -8956,7 +9008,7 @@ impl Renderer {
         ] {
             if let Some((_, target)) = self.uploads.remove(&key) {
                 self.texture_epoch += 1;
-                self.slot.retired_uploads.push(target);
+                self.retire_image(target);
             }
             self.upload_layouts.remove(&key);
             self.alias_sources.remove(&key);
@@ -10343,6 +10395,8 @@ impl Drop for Renderer {
         }
         let mut retired_uploads = std::mem::take(&mut self.slot.retired_uploads);
         let mut retired_texel_buffers = std::mem::take(&mut self.slot.retired_texel_buffers);
+        retired_uploads.append(&mut self.binding_retirements.images);
+        retired_texel_buffers.append(&mut self.binding_retirements.texels);
         for spare in &mut self.spares {
             retired_uploads.append(&mut spare.retired_uploads);
             retired_texel_buffers.append(&mut spare.retired_texel_buffers);
@@ -11892,6 +11946,56 @@ mod tests {
         assert!(renderer.retired_condition.is_none());
         renderer.flush().unwrap();
         assert!(renderer.slot.retired_buffers.is_empty());
+    }
+
+    #[test]
+    fn prepared_texture_views_survive_a_flush_before_recording() {
+        use crate::draw::{TextureSource, UploadRegion};
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        let source = |width| TextureSource::Upload {
+            key: 31,
+            generation: u64::from(width),
+            width,
+            height: 1,
+            shape: ImageShape::D2 { layers: 1 },
+            format: vk::Format::R8G8B8A8_UNORM,
+            texels: std::sync::Arc::new(vec![0x71; 4 * width as usize]),
+            levels: [UploadRegion {
+                level: 0,
+                layer: 0,
+                width,
+                height: 1,
+                depth: 1,
+                offset: 0,
+            }]
+            .into(),
+        };
+        renderer.begin_buffer_bindings();
+        let image = renderer.texture_view(&source(4), 2).unwrap();
+        let texel = renderer.texel_buffer_view(&source(4)).unwrap();
+        // A different layout under the same key replaces both views.
+        assert_ne!(renderer.texture_view(&source(8), 2).unwrap(), image);
+        assert_ne!(renderer.texel_buffer_view(&source(8)).unwrap(), texel);
+        renderer.flush_async().unwrap();
+        renderer.flush().unwrap();
+        // Only inspect ownership. Never submit commands using a stale view.
+        renderer.recording_commands().unwrap();
+        renderer.end_buffer_bindings();
+        let held_image = renderer.view_infos.contains_key(&image);
+        let held_texel = renderer
+            .slot
+            .retired_texel_buffers
+            .iter()
+            .any(|(_, view)| *view == texel);
+        assert_eq!((held_image, held_texel), (true, true));
+        let stats = renderer.take_stats();
+        assert_eq!(stats["stat: textures retired while preparing bindings"], 2);
+        assert_eq!(stats["stat: submissions with held binding textures"], 1);
+        renderer.flush().unwrap();
+        assert!(!renderer.view_infos.contains_key(&image));
+        assert!(renderer.slot.retired_texel_buffers.is_empty());
     }
 
     #[test]

@@ -120,6 +120,14 @@ impl Renderer {
         dispatch: &Dispatch,
         grid_uniform: Option<u32>,
     ) -> Result<Vec<(u32, u64)>, String> {
+        self.with_bindings(|renderer| renderer.record_dispatch(dispatch, grid_uniform))
+    }
+
+    fn record_dispatch(
+        &mut self,
+        dispatch: &Dispatch,
+        grid_uniform: Option<u32>,
+    ) -> Result<Vec<(u32, u64)>, String> {
         // NVN's render enable gates 3D work. Vulkan also predicates dispatches,
         // so leave its active scope and keep the wanted predicate for the next draw.
         self.end_condition();

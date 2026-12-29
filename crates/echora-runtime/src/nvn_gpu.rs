@@ -2438,6 +2438,8 @@ impl Nvn {
                 "stat: buffers retired while preparing bindings",
                 "stat: submissions with held binding buffers",
                 "stat: flushes with held binding buffers",
+                "stat: textures retired while preparing bindings",
+                "stat: submissions with held binding textures",
             ] {
                 let value = backend.stat_value(name);
                 backend

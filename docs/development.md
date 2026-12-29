@@ -213,19 +213,28 @@ the buffer or a page table rebuild supersedes its import. If preparation
 submits a batch, the selected buffer must live through the command that
 uses it. NVN brackets both operations with `begin_buffer_bindings` and
 `end_buffer_bindings`, including the error path. The renderer transfers
-held buffers to the recording slot at the end of preparation.
+held resources to the recording slot at the end of preparation.
+This includes replaced texture images, their views and texel buffers.
+Direct renderer draws and dispatches open their own scope if NVN has
+not already opened one. Staging buffers used only by an upload stay
+with the batch that recorded the copy.
 
 The counter `stat: buffers retired while preparing bindings` includes
 all held buffers. The `stat: submissions with held binding buffers` and
 `stat: flushes with held binding buffers` counters count attempts that
 started with at least one such buffer. A flush may submit work too.
-The report preserves these three totals from before the timing window
+The counter `stat: textures retired while preparing bindings` counts
+images and texel buffers transferred to the recording slot.
+`stat: submissions with held binding textures` counts submission
+attempts while any of those resources were held.
+The report preserves all five totals from before the timing window
 in `nvn.gpu_notes` under the same keys prefixed with `before profile: `.
-They cannot tell which buffers the command selected. Run these tests on a Vulkan device
+They cannot tell which resources the command selected. Run these tests on a Vulkan device
 with buffer device addresses to exercise both paths.
 
 ```sh
 cargo test -p echora-gpu --lib prepared_buffer_survives_a_flush_before_recording
+cargo test -p echora-gpu --lib prepared_texture_views_survive_a_flush_before_recording
 cargo test -p echora-gpu --lib equal_offsets_in_separate_files_keep_their_own_imports
 ```
 

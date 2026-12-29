@@ -75,11 +75,13 @@ reduced time per submission by 12% in a forest comparison with matching
 memory range counts. The two forest runs with this placement averaged
 22.37 FPS. The room reached 23.59 FPS. Overall frame rates changed little.
 
-The latest Radeon runs measured **22.43 FPS in the forest** and
-**23.80 FPS in the post-cutscene room**. [Keeping texture addresses across unrelated pool changes](docs/research.md#keeping-texture-addresses-across-unrelated-pool-changes)
-avoided over 70% of address resolutions on both routes. Room replay
-fell to 19.90 ms per frame. Forest replay took 28.86 ms. Both exceed
-the 16.67 ms budget for 60 FPS.
+The latest Radeon runs measured **22.31 FPS in the forest** and
+**23.52 FPS in the post-cutscene room**. Replay took 29.38 and
+20.78 ms per frame respectively. Both exceed the 16.67 ms budget
+for 60 FPS.
+
+[Keeping texture addresses across unrelated pool changes](docs/research.md#keeping-texture-addresses-across-unrelated-pool-changes)
+avoided over 70% of address resolutions on both routes in earlier tests.
 
 [Removing command list cache scans](docs/research.md#command-list-eviction-without-cache-scans)
 cut the time for 4.2 million isolated lookups by about a third.
@@ -112,8 +114,10 @@ occurred at present 3,314. A [fourth fault](docs/research.md#buffer-lifetime-dur
 occurred at 2,704. Echora now holds replaced buffers while a draw or
 dispatch prepares its inputs. Both [guarded Radeon runs](docs/research.md#radeon-checks-after-the-buffer-lifetime-fix)
 completed. A [loading profile](docs/research.md#replay-costs-and-buffer-retirement-during-loading)
-recorded one forest submission while buffers were held. The cause of
-the Radeon faults remains open. The
+recorded one forest submission while buffers were held.
+[Texture views now survive intervening submissions](docs/research.md#texture-view-lifetime-during-command-preparation)
+as well. The room load recorded one submission while replaced textures
+were held. The cause of the Radeon faults remains open. The
 [page table check](docs/development.md#checking-gpu-page-mappings)
 can stop a diagnostic run if a new table points outside known allocations.
 [Both saved routes](docs/research.md#page-table-checks-on-radeon) completed

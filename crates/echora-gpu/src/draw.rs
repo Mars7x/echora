@@ -1298,7 +1298,7 @@ impl Renderer {
     /// writes, its (stage index, binding) and the token of its contents
     /// after the next flush (`take_reads`).
     pub fn draw(&mut self, draw: &Draw) -> Result<Vec<((usize, u32), u64)>, String> {
-        self.draw_with_raster_scale(draw, None)
+        self.with_bindings(|renderer| renderer.draw_with_raster_scale(draw, None))
     }
 
     fn draw_with_raster_scale(

@@ -2683,6 +2683,43 @@ drop below both immediate neighbors was 0.17 levels. This check cannot
 exclude local flicker or an intermittent fault. The capture run finished
 without device loss, and both original checkpoint checksums matched.
 
+### Texture view lifetime during command preparation
+
+A draw or dispatch can select an image view or texel buffer view before
+a subsequent binding replaces the resource under the same key. If an
+intervening batch completes, its slot could release the old view before
+the consumer was recorded. On software Vulkan, the regression test
+selected both views of a four-texel upload, replaced it with an eight-texel
+upload and completed a batch. Both views were gone. The test checked
+ownership without submitting a command against either released view.
+
+The renderer now holds replaced images and texel buffers until preparation
+ends, then transfers them to the slot that covers the consumer. Upload
+staging buffers still retire with their copies. The same regression passed
+on software Vulkan and Radeon and verified release after the next flush.
+See the [lifetime tests and counters](development.md#buffer-lifetime-during-command-preparation).
+
+| Route | Textures held during loading | Submissions while held | Textures held in gameplay | Submissions while held |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 131 | 0 | 37 | 0 |
+| Room | 61 | 1 | 17 | 0 |
+
+One submission during room loading overlapped texture retirement.
+The counters include all replaced resources during preparation. They
+cannot establish which views an earlier binding selected or whether
+an earlier Radeon fault involved one of them.
+
+| Route | FPS | p95 ms | Guest ms/frame | Draw ms/frame | Replay ms/frame | Pool wait s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 22.313 | 63.840 | 26.465 | 16.976 | 29.378 | 7.033 |
+| Room | 23.518 | 48.547 | 24.695 | 11.642 | 20.782 | 8.125 |
+
+The forest approach averaged 15.410 FPS and the remaining 700 intervals
+averaged 23.838 FPS. Both full runs were slightly slower than the
+previous pair. All 2,400 intervals exceeded the 60 Hz budget. Neither
+run reported device loss, skipped GPU operations, stale submissions or
+sync timeouts. Both checkpoint checksums matched.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten
