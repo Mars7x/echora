@@ -130,6 +130,11 @@ impl Renderer {
         dispatch: &Dispatch,
         grid_uniform: Option<u32>,
     ) -> Result<Vec<(u32, u64)>, String> {
+        if let Some((buffer, offset)) = dispatch.indirect {
+            crate::mesh_count::IndirectCounts::Dispatch.check_source(buffer, offset)?;
+        } else {
+            self.gpu.compute_groups.check(dispatch.groups)?;
+        }
         // NVN's render enable gates 3D work. Vulkan also predicates dispatches,
         // so leave its active scope and keep the wanted predicate for the next draw.
         self.end_condition();
@@ -365,7 +370,11 @@ impl Renderer {
                 } else {
                     self.stat("stat: dispatch counts read unbounded", 1);
                     if grid_target.is_some() {
-                        self.copy_indirect_counts(source, target, 12)?;
+                        self.copy_indirect_counts(
+                            source,
+                            target,
+                            crate::mesh_count::IndirectCounts::Dispatch,
+                        )?;
                         Some(target)
                     } else {
                         Some(source)
@@ -376,7 +385,8 @@ impl Renderer {
         };
         let commands = self.commands()?;
         // Compute can overwrite images and buffers that earlier work wrote.
-        // Publish those writes to shader writes as well as shader reads.
+        // This also orders the preceding grid shader or transfer before
+        // both the indirect argument read and the driver uniform read.
         let before = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_WRITE)
             .dst_access_mask(
@@ -578,6 +588,24 @@ mod tests {
                 page_table: Default::default(),
                 pool: Default::default(),
             };
+            let limit = renderer.gpu.compute_groups;
+            if limit.check([0, u32::MAX, 1]).is_err() {
+                dispatch.groups = [0, u32::MAX, 1];
+                assert!(
+                    renderer
+                        .dispatch_deferred(&dispatch)
+                        .unwrap_err()
+                        .contains("workgroup counts")
+                );
+                dispatch.groups = [1; 3];
+            }
+            dispatch.indirect = Some((args, 2));
+            assert!(
+                renderer
+                    .dispatch_deferred(&dispatch)
+                    .unwrap_err()
+                    .contains("invalid indirect count")
+            );
             let mut pending = Vec::new();
             for grid in [[2u32, 3, 1], [1, 2, 4]] {
                 let [x, y, z] = grid;
@@ -602,9 +630,14 @@ mod tests {
                         .as_flattened()
                         .to_vec(),
                 );
+                let key = "stat: barriers in draw";
+                let before = renderer.stats.get(key).copied().unwrap_or(0);
                 let result = renderer
                     .dispatch_deferred_with_grid_uniform(&dispatch, Some(0))
                     .unwrap();
+                // One dependency before the grid reader. The dispatch's
+                // own barrier covers both consumers of the result.
+                assert_eq!(renderer.stats[key] - before, 1);
                 pending.push((result[0].1, [208, x, y, z, x, y, z]));
             }
             renderer.flush().unwrap();

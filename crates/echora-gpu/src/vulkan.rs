@@ -35,7 +35,37 @@ fn heap_budgets(
         .collect()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct GroupLimits {
+    axes: [u32; 3],
+    total: Option<u32>,
+}
+
+impl GroupLimits {
+    pub fn check(self, groups: [u32; 3]) -> Result<(), String> {
+        let within_axes = groups.into_iter().zip(self.axes).all(|(n, max)| n <= max);
+        let within_total = self.total.is_none_or(|max| {
+            groups.contains(&0)
+                || groups
+                    .into_iter()
+                    .try_fold(1u32, u32::checked_mul)
+                    .is_some_and(|n| n <= max)
+        });
+        if within_axes && within_total {
+            Ok(())
+        } else {
+            Err(format!(
+                "workgroup counts {groups:?} exceed device limits {:?} (total {:?})",
+                self.axes, self.total
+            ))
+        }
+    }
+}
+
 pub struct Gpu {
+    pub(crate) compute_groups: GroupLimits,
+    pub(crate) task_groups: GroupLimits,
+    pub(crate) mesh_groups: GroupLimits,
     pub(crate) entry: ash::Entry,
     pub(crate) instance: ash::Instance,
     pub physical: vk::PhysicalDevice,
@@ -402,8 +432,12 @@ impl Gpu {
             && supported_mesh.task_shader != 0
             && supported_mesh.mesh_shader != 0
             && has(ash::ext::mesh_shader::NAME);
+        let mut mesh_limits = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
         if mesh_shader {
             enabled_extensions.push(ash::ext::mesh_shader::NAME.as_ptr());
+            let mut query = vk::PhysicalDeviceProperties2::default().push_next(&mut mesh_limits);
+            // SAFETY: this physical device supports EXT_mesh_shader.
+            unsafe { instance.get_physical_device_properties2(physical, &mut query) };
         }
         // ECHORA_HANG_MARKERS=<file> (debugging): a marker after each
         // labelled piece of work names the one a GPU stall stopped in.
@@ -761,6 +795,18 @@ impl Gpu {
             mesh_shader,
             conditional_rendering,
             index_type_uint8,
+            compute_groups: GroupLimits {
+                axes: properties.limits.max_compute_work_group_count,
+                total: None,
+            },
+            task_groups: GroupLimits {
+                axes: mesh_limits.max_task_work_group_count,
+                total: Some(mesh_limits.max_task_work_group_total_count),
+            },
+            mesh_groups: GroupLimits {
+                axes: mesh_limits.max_mesh_work_group_count,
+                total: Some(mesh_limits.max_mesh_work_group_total_count),
+            },
             max_index_value: properties.limits.max_draw_indexed_index_value,
             depth_bias_control,
             shader_binary_version,
@@ -1118,6 +1164,25 @@ fn radv_too_old(driver_info: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workgroup_limits_check_each_axis_and_the_mesh_product() {
+        let limits = GroupLimits {
+            axes: [u32::MAX, 32, 4],
+            total: Some(512),
+        };
+        assert!(limits.check([4, 32, 4]).is_ok());
+        assert!(limits.check([5, 32, 4]).is_err());
+        assert!(limits.check([1, 33, 1]).is_err());
+        assert!(limits.check([1, 1, 5]).is_err());
+        assert!(limits.check([1 << 31, 2, 1]).is_err());
+        assert!(limits.check([1 << 31, 2, 0]).is_ok());
+        let compute = GroupLimits {
+            total: None,
+            ..limits
+        };
+        assert!(compute.check([1 << 31, 2, 1]).is_ok());
+    }
+
     #[test]
     fn budget_entries_preserve_heap_order_and_overcommit() {
         let mut properties = vk::PhysicalDeviceMemoryProperties {

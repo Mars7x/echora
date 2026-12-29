@@ -430,6 +430,21 @@ See the [readback comparison](research.md#per-tap-gathers-from-the-texture-pool)
 
 ## Testing indirect counts
 
+Run the GPU tests with Vulkan synchronization validation enabled.
+
+```sh
+cargo test --offline --locked -p echora-gpu --lib workgroup_limits
+VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT cargo test --offline --locked -p echora-gpu --lib indirect
+```
+
+The grid test checks both buffer device addresses and the transfer
+fallback. It reads back the dispatch dimensions and the driver uniform
+for two different grids. The mesh test checks that the output barrier
+remains in place even when a preceding barrier orders the count source.
+The range tests cover alignment and arithmetic overflow. Callers still
+need to supply a live buffer with four bytes for a mesh count or
+twelve for a compute grid at the given offset.
+
 Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib indirect_arguments_follow`
 with Vulkan available. It checks the selected buffer and offset by reading
 the count bytes back for [overlapping allocations](research.md#indirect-counts-in-overlapping-buffers).

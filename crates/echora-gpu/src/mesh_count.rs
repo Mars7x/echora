@@ -30,6 +30,22 @@ pub(crate) enum IndirectCounts {
 }
 
 impl IndirectCounts {
+    pub(crate) fn bytes(self) -> u64 {
+        self.axes() as u64 * 4
+    }
+
+    pub(crate) fn check_source(self, buffer: vk::Buffer, offset: u64) -> Result<(), String> {
+        if buffer == vk::Buffer::null()
+            || !offset.is_multiple_of(4)
+            || offset.checked_add(self.bytes()).is_none()
+        {
+            return Err(format!(
+                "invalid indirect count source {buffer:?} at {offset:#x}"
+            ));
+        }
+        Ok(())
+    }
+
     fn axes(self) -> usize {
         match self {
             Self::Mesh => 1,
@@ -222,9 +238,14 @@ impl Renderer {
                 },
             ),
         };
+        let address = |base: u64, offset: u64| {
+            base.checked_add(offset)
+                .filter(|at| *at != 0 && at.checked_add(kind.bytes()).is_some())
+                .ok_or("indirect count device address overflows")
+        };
         self.record_bound_program(
-            source_address + source.1,
-            target_address + target.1,
+            address(source_address, source.1)?,
+            address(target_address, target.1)?,
             kind,
             bound,
             product,
@@ -288,19 +309,24 @@ impl Renderer {
         // the addresses inside them.
         unsafe {
             let device = &self.gpu.device;
-            *self.stats.entry("stat: barriers in draw").or_default() += 1;
             device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::COMPUTE, pipeline);
             device.cmd_push_constants(commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
             device.cmd_dispatch(commands, 1, 1, 1);
-            device.cmd_pipeline_barrier(
-                commands,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::DRAW_INDIRECT,
-                vk::DependencyFlags::empty(),
-                &[bounded],
-                &[],
-                &[],
-            );
+            // record_dispatch already makes these writes visible to both
+            // the indirect reader and the driver uniform. Mesh draws
+            // have no equivalent dependency before entering rendering.
+            if matches!(kind, IndirectCounts::Mesh) {
+                *self.stats.entry("stat: barriers in draw").or_default() += 1;
+                device.cmd_pipeline_barrier(
+                    commands,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::DRAW_INDIRECT,
+                    vk::DependencyFlags::empty(),
+                    &[bounded],
+                    &[],
+                    &[],
+                );
+            }
         }
         if logged {
             self.mesh_count_report();
@@ -450,6 +476,28 @@ fn bound_program(kind: IndirectCounts) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::IndirectCounts;
+
+    #[test]
+    fn indirect_count_ranges_fit_complete_aligned_records() {
+        use ash::vk::{Buffer, Handle};
+        let buffer = Buffer::from_raw(1);
+        for kind in [IndirectCounts::Mesh, IndirectCounts::Dispatch] {
+            assert!(kind.check_source(Buffer::null(), 0).is_err());
+            assert!(kind.check_source(buffer, 2).is_err());
+            assert!(kind.check_source(buffer, 4).is_ok());
+            assert!(kind.check_source(buffer, u64::MAX - 3).is_err());
+        }
+        assert!(
+            IndirectCounts::Mesh
+                .check_source(buffer, u64::MAX - 7)
+                .is_ok()
+        );
+        assert!(
+            IndirectCounts::Dispatch
+                .check_source(buffer, u64::MAX - 7)
+                .is_err()
+        );
+    }
 
     #[test]
     fn mesh_count_setup_can_fail_before_creating_pipelines() {

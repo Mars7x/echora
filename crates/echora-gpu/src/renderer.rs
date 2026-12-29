@@ -11414,7 +11414,11 @@ mod tests {
                     );
                 } else {
                     renderer
-                        .copy_indirect_counts((source, 0), target, 4)
+                        .copy_indirect_counts(
+                            (source, 0),
+                            target,
+                            crate::mesh_count::IndirectCounts::Mesh,
+                        )
                         .unwrap();
                 }
                 assert_eq!(

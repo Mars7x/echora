@@ -114,6 +114,9 @@ matches the current table.
 now use the buffer that supplied the counts. When separate buffers
 supply different words of a complete dispatch grid, Echora can combine
 them on the GPU without waiting for a CPU readback.
+[Indirect compute dispatches](docs/research.md#checking-workgroup-counts)
+now use one fewer barrier when preparing a grid. Direct mesh draws and
+dispatches check workgroup counts against the GPU's limits.
 [Recording reports](docs/research.md#recording-repeated-visibility-reports),
 [checking visibility](docs/research.md#binding-resident-visibility-counters)
 and [copying results back](docs/research.md#copying-completed-reports-back)

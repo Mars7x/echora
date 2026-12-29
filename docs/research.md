@@ -3743,6 +3743,32 @@ in replay and had lower frame rates. The waits for earlier GPU reads
 can occur during replay, so adding those times would double count them.
 We removed the experiment and kept the 96-command limit.
 
+### Checking workgroup counts
+
+An earlier forest report counted 40,573 indirect argument reads in
+place. This includes mesh draws and compute dispatches. It does not
+give the number of compute barriers saved.
+
+For an indirect dispatch, a shader bounds the grid or a transfer copies
+it into the driver uniform on devices without buffer addresses. Both
+paths issued a barrier for the indirect read immediately before the
+dispatch barrier. The latter already covers shader and transfer writes
+and both consumers of the grid. Echora now relies on that barrier.
+The [grid test](development.md#testing-indirect-counts) counts one
+barrier in argument preparation after the producer, down from two.
+Lavapipe returned (2, 3, 1) and (1, 2, 4) through both the uniform and
+the shader's workgroup count on each path. Mesh draws keep their own
+barrier before rendering.
+
+The renderer also rejects null, misaligned and overflowing indirect
+argument locations. Direct compute dispatches check each axis against
+the device limit. Direct mesh draws, including counts read back by
+the CPU, check both the individual axes and their product using the
+limits for the first stage, task or mesh. Synthetic tests include a
+product that would wrap to zero in 32 bits. These checks do not show
+that an invalid count caused either Radeon fault. Gameplay timing and
+hardware mesh execution remain unverified.
+
 ### Indirect counts in overlapping buffers
 
 Two GPU copies can cover the same guest address. The runtime checked

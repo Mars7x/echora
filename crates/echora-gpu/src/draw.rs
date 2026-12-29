@@ -751,8 +751,7 @@ pub struct Draw<'a> {
 pub enum MeshGroups {
     /// X, Y and Z group counts.
     Direct([u32; 3]),
-    /// A VkDrawMeshTasksIndirectCommandEXT (three u32 group counts) at this
-    /// offset of a device buffer (a resident pool), as the GPU last wrote it.
+    /// One NVN task count at this byte offset. The renderer supplies Y and Z.
     Indirect { buffer: vk::Buffer, offset: u64 },
 }
 
@@ -1395,6 +1394,29 @@ impl Renderer {
         if empty {
             return Ok(Vec::new());
         }
+        if let Some(mesh) = draw.mesh {
+            if self.gpu.mesh_shader.is_none() {
+                return Err("the device has no task and mesh stages".into());
+            }
+            match mesh {
+                MeshGroups::Direct(groups) => {
+                    let limits = if draw
+                        .program
+                        .stages
+                        .iter()
+                        .any(|stage| stage.stage == Stage::Task)
+                    {
+                        self.gpu.task_groups
+                    } else {
+                        self.gpu.mesh_groups
+                    };
+                    limits.check(groups)?;
+                }
+                MeshGroups::Indirect { buffer, offset } => {
+                    crate::mesh_count::IndirectCounts::Mesh.check_source(buffer, offset)?;
+                }
+            }
+        }
         self.validate_page_table_binding(draw.page_table)?;
         let index_plan =
             draw.indices
@@ -1785,7 +1807,11 @@ impl Renderer {
                     crate::mesh_count::IndirectCounts::Mesh,
                 )? {
                     self.stat("stat: mesh counts copied unbounded", 1);
-                    self.copy_indirect_counts((buffer, offset), (ring, at), 4)?;
+                    self.copy_indirect_counts(
+                        (buffer, offset),
+                        (ring, at),
+                        crate::mesh_count::IndirectCounts::Mesh,
+                    )?;
                 }
                 Some((ring, at))
             }
@@ -1815,9 +1841,6 @@ impl Renderer {
         let objects = gpu.shader_objects()?;
         let device = &gpu.device;
         let fixed = &draw.fixed;
-        if draw.mesh.is_some() && self.gpu.mesh_shader.is_none() {
-            return Err("the device has no task and mesh stages".into());
-        }
         let [x, y, width, height, near, far] = fixed.viewport;
         // A negative height (Vulkan 1.1) flips Y; the caller decides.
         // Guest draws scale their viewport and scissor to image texels.
@@ -2301,13 +2324,13 @@ impl Renderer {
         &mut self,
         (buffer, offset): (vk::Buffer, u64),
         (ring, at): (vk::Buffer, u64),
-        size: u64,
+        kind: crate::mesh_count::IndirectCounts,
     ) -> Result<(), String> {
         let commands = self.count_commands(crate::renderer::CountReader::Copy)?;
         let copy = vk::BufferCopy {
             src_offset: offset,
             dst_offset: at,
-            size,
+            size: kind.bytes(),
         };
         let barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -2317,16 +2340,19 @@ impl Renderer {
             self.gpu
                 .device
                 .cmd_copy_buffer(commands, buffer, ring, &[copy]);
-            *self.stats.entry("stat: barriers in draw").or_default() += 1;
-            self.gpu.device.cmd_pipeline_barrier(
-                commands,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::DRAW_INDIRECT,
-                vk::DependencyFlags::empty(),
-                &[barrier],
-                &[],
-                &[],
-            );
+            // Dispatches already publish transfer writes in record_dispatch.
+            if matches!(kind, crate::mesh_count::IndirectCounts::Mesh) {
+                *self.stats.entry("stat: barriers in draw").or_default() += 1;
+                self.gpu.device.cmd_pipeline_barrier(
+                    commands,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::DRAW_INDIRECT,
+                    vk::DependencyFlags::empty(),
+                    &[barrier],
+                    &[],
+                    &[],
+                );
+            }
         }
         Ok(())
     }
