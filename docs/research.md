@@ -4323,6 +4323,23 @@ their original hashes. All four runs finished without skipped operations,
 stale submissions or sync timeouts. These runs did not reproduce the
 intermittent Radeon crash.
 
+### Fixed shader constant loads
+
+An indexed LDC with RZ or indexed ULDC with URZ has a fixed address.
+Echora used to reserve the whole constant bank for these instructions.
+It now emits direct word loads and tracks the highest byte they need.
+Negative signed displacements return zero and keep the descriptor
+layout intact. Any genuinely variable access to the same bank still
+requires coverage of all 65,536 bytes, regardless of instruction order.
+
+In the [translator regression](development.md#checking-fixed-shader-constant-loads),
+a 64-bit load at offset 28 in bank 3 followed by EXIT changed from
+274 to 182 SPIR-V words. The recorded bank extent fell from 65,536
+to 36 bytes. A fully bound guest buffer therefore requires only a
+36-byte copy and 12 bytes of zero padding on the upload path. The
+frequency of this pattern on either saved route is unknown. These
+checks establish neither a gameplay speedup nor a Radeon fault fix.
+
 ### Shared uniform descriptor bounds
 
 The translator records the last word a shader uses. A shader that uses

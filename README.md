@@ -268,6 +268,11 @@ restores the current binding. A single change among 1,024 slots took
 took 14–35% less CPU time on software Vulkan after removing two sorts.
 The effect on gameplay FPS remains unmeasured.
 
+[Fixed shader constant loads](docs/research.md#fixed-shader-constant-loads)
+now request only the prefix through the last word they read. A two-word
+test at offset 28 reduced the requested range from 64 KiB to 36 bytes.
+Variable indices retain full bank coverage.
+
 [Texture handle evaluation](docs/research.md#texture-handle-evaluation)
 now skips calculations that cannot affect the sampled texture. Evaluating
 a short shader took 32% less CPU time in a synthetic test. The effect

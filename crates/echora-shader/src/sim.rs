@@ -11763,6 +11763,46 @@ mod tests {
     }
 
     #[test]
+    fn fixed_bank_loads_keep_signed_subwords_and_cross_vector_pairs() {
+        let load = |opcode, dest, base, offset, size| {
+            word(&[
+                (0, 12, opcode),
+                (16, 8, dest),
+                (24, 8, base),
+                (38, 16, offset),
+                (54, 5, 4),
+                (73, 3, size),
+            ])
+        };
+        let raw = [
+            load(0xb82, 2, 255, 12, 5),
+            load(0xb82, 4, 255, 15, 1),
+            load(0xabb, 6, 63, 18, 3),
+            word(&[(0, 12, 0xc02), (16, 8, 6), (32, 6, 6), (72, 4, 15)]),
+            load(0xb82, 8, 255, 0xfffc, 5),
+            EXIT,
+        ];
+        let code: Vec<_> = raw.into_iter().map(decode).collect();
+        let (translated, regs, _) =
+            translate_with_registers(&code, &Layout::workgroup([1, 1, 1])).unwrap();
+        assert_eq!(translated.cbuf_used_sizes[4], 20);
+        let binding = translated.descriptors[0].binding;
+        let mut bytes = vec![0u8; 32];
+        bytes[12..16].copy_from_slice(&0x8123_4567u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&0xabcd_0123u32.to_le_bytes());
+        let report = Machine::new(&translated.spirv).simulate(&Inputs {
+            uniforms: [((0, binding), bytes)].into(),
+            ..Inputs::default()
+        });
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        let read = |reg| report.invocations[0][&regs[&reg]][0] as u32;
+        assert_eq!(
+            [2, 3, 4, 6, 8, 9].map(read),
+            [0x8123_4567, 0xabcd_0123, 0xffff_ff81, 0xffff_abcd, 0, 0]
+        );
+    }
+
+    #[test]
     fn indexed_constant_loads_add_signed_byte_displacements() {
         let load = |opcode, dest, base, offset: i16, size| {
             word(&[

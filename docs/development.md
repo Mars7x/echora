@@ -127,6 +127,19 @@ The three rows give median nanoseconds per list with unchanged bindings,
 an unrelated pending write and a changing ninth handle. The regression
 test also checks missing handles, duplicates and overlapping writes.
 
+### Checking fixed shader constant loads
+
+```sh
+cargo test --offline --locked -p echora-shader --lib fixed_bank_loads
+cargo test --offline --locked -p echora-shader --lib indexed_constant_loads
+```
+
+The translator checks the end of the last accessed word, including
+a two-word load that crosses a vector boundary. The simulator checks
+signed extraction and negative displacements. Use `spirv-val` on the
+search path for SPIR-V validation. Compare [bank sizes](research.md#fixed-shader-constant-loads)
+separately from timings on the saved routes.
+
 ### Timing texture handle evaluation
 
 ```sh

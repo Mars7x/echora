@@ -1459,6 +1459,18 @@ impl Emitter {
         Ok(self.value(op::LOAD, self.u32, &[element]))
     }
 
+    /// One word of a fixed LDC or ULDC, including subword extraction.
+    fn fixed_bank_word(&mut self, bank: u8, offset: u16, n: u16, size: u8) -> Result<u32, String> {
+        let at = (offset & !3).wrapping_add(n * 4);
+        let value = self.constant_word(bank, at)?;
+        Ok(if size < 4 {
+            let low_bits = self.constant(u32::from(offset & 3));
+            self.sub_word(value, low_bits, size)
+        } else {
+            value
+        })
+    }
+
     /// A 32-bit source operand's value (before float modifiers).
     fn source(&mut self, index: usize, src: Src) -> Result<u32, Unsupported> {
         match src {
@@ -3089,6 +3101,23 @@ impl Emitter {
                 let variable = self
                     .bank(bank)
                     .map_err(|reason| unsupported(index, reason))?;
+                // RZ and URZ make the signed displacement the entire
+                // address. Keep the bank binding even for negative offsets
+                // but avoid a dynamic access and a full-bank upload.
+                if self.zero_register(base.0) {
+                    for n in 0..words {
+                        let value = if offset < 0 {
+                            self.constant(0)
+                        } else {
+                            self.fixed_bank_word(bank, offset as u16, n as u16, size)
+                                .map_err(|reason| unsupported(index, reason))?
+                        };
+                        if !self.zero_register(d.0) {
+                            self.write_register(d.0.saturating_add(n as u8), value);
+                        }
+                    }
+                    return Ok(());
+                }
                 if let Some(used) = self.cbuf_used_sizes.get_mut(usize::from(bank)) {
                     *used = BANK_SIZE;
                 }
@@ -3118,14 +3147,9 @@ impl Emitter {
                     return Err(unsupported(index, "bindless ULDC"));
                 };
                 for n in 0..words {
-                    let at = (offset & !3).wrapping_add(n * 4);
-                    let mut value = self
-                        .constant_word(bank, at)
+                    let value = self
+                        .fixed_bank_word(bank, offset, n, size)
                         .map_err(|reason| unsupported(index, reason))?;
-                    if size < 4 {
-                        let low_bits = self.constant(u32::from(offset & 3));
-                        value = self.sub_word(value, low_bits, size);
-                    }
                     if d.0 != 63 {
                         self.write_uniform(d.0.saturating_add(n as u8), value);
                     }
@@ -4394,6 +4418,37 @@ mod tests {
         valid(&words);
         let rcp64 = translated_err(&[word(&[(0, 12, 0x308), (16, 8, 2), (74, 6, 6)]), EXIT]);
         assert!(rcp64.reason.contains("MUFU"));
+    }
+
+    #[test]
+    fn fixed_bank_loads_use_only_the_words_they_access() {
+        let load = |opcode, base, offset, size| {
+            word(&[
+                (0, 12, opcode),
+                (16, 8, 2),
+                (24, 8, base),
+                (54, 5, 3),
+                (38, 16, offset),
+                (73, 3, size),
+            ])
+        };
+        let fixed = load(0xb82, 255, 0x1c, 5);
+        let variable = load(0xb82, 1, 0x10, 4);
+        for (instruction, bytes) in [
+            (fixed, 36),
+            (load(0xabb, 63, 0x12, 2), 20),
+            (load(0xb82, 255, 0x7fff, 5), 0x8004),
+            (load(0xb82, 255, 0xfffc, 4), 0),
+            (load(0xb82, 63, 0x12, 2), BANK_SIZE),
+        ] {
+            let stage = valid(&[instruction, EXIT]);
+            assert_eq!(stage.descriptors[0].index, 3);
+            assert_eq!(stage.cbuf_used_sizes[3], bytes);
+        }
+        for pair in [[fixed, variable], [variable, fixed]] {
+            let stage = valid(&[pair[0], pair[1], EXIT]);
+            assert_eq!(stage.cbuf_used_sizes[3], BANK_SIZE);
+        }
     }
 
     #[test]
