@@ -224,7 +224,10 @@ synthetic fixtures and runs without the game files.
   temperature was 38°C. The earlier black-screen failure remains open.
 - Two headless forest benchmarks lost the Radeon device at present
   3,893. The [GPU read fault](research.md#private-pool-page-bounds-and-the-second-forest-fault)
-  remains unexplained. A separate regression test now checks the full
+  remains unexplained. Another experimental build lost the device at
+  [present 3,314](research.md#forest-device-loss-before-the-timing-window)
+  before the measured window. We reverted the experiment. A separate
+  regression test now checks the full
   last page of a short GPU-only pool on Radeon. Another checks that
   [recorded draws keep their page mappings](research.md#page-mappings-before-submission)
   when a later allocation fills a hole before submission. We also fixed

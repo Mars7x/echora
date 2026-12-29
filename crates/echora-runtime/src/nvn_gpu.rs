@@ -9973,6 +9973,16 @@ impl Nvn {
         if whole.is_some() {
             backend.renderer.take_superseded(superseded);
         }
+        // Validate after retiring superseded imports and before handing
+        // the binding to a shader. A failed table must not be reused.
+        if super::debug_var_os("ECHORA_CHECK_PAGE_TABLE").is_some_and(|v| v == "1") {
+            if let Err(error) = backend.renderer.check_page_table() {
+                backend.page_table = None;
+                backend.renderer.fatal.get_or_insert_with(|| error.clone());
+                return Err(error);
+            }
+            backend.stat("stat: page tables checked", 1);
+        }
         backend.stat(
             "stat: page table pinned MiB",
             backend.renderer.addressed_bytes() >> 20,

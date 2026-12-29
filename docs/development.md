@@ -177,6 +177,28 @@ ECHORA_REQUIRE_PACKED_DMA=1 cargo test -p echora-gpu --lib dma_spans
 
 The `packed_lookup_matches_reverse_search` test also runs without a GPU.
 
+## Checking GPU page mappings
+
+Set `ECHORA_CHECK_PAGE_TABLE=1` for a diagnostic run. After each NVN
+page table build, Echora checks every nonzero entry against the active
+resident buffers, individual imports, retained imports and packed
+ranges. A page must fit within one range. On failure the runtime
+rejects the binding and reports the first uncovered GPU page and device
+address. The `stat: page tables checked` counter tracks successful checks.
+Scanning the table can affect frame times. Leave the option unset for
+performance comparisons.
+
+The renderer also checks its current CPU copy on the first command
+failure, even with the option unset. Look for `GPU command failure,
+current page table` in the private run log. This check never queries a
+failed device. A discrepancy can reflect changes since the failed
+submission. A clean check cannot rule out an invalid shader access or
+an error in an older table.
+
+Run the range tests with `cargo test -p echora-gpu --lib page_address_check`.
+The retirement case requires a Vulkan device with buffer device addresses.
+It checks the stale entry on the CPU without dispatching through it.
+
 ## Radeon progress markers
 
 On hardware with `VK_AMD_buffer_marker`, use a separate diagnostic run

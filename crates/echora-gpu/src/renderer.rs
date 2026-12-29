@@ -2153,6 +2153,31 @@ impl Renderer {
             .map_or(&[], |table| table.entries.as_slice())
     }
 
+    /// Verify the active CPU table against known backing allocations.
+    /// No Vulkan queries, mapped reads or access to retired buffers.
+    pub fn check_page_table(&self) -> Result<(), String> {
+        let Some(table) = &self.page_table else {
+            return Ok(());
+        };
+        let imported = self
+            .addressed
+            .iter()
+            .chain(&self.superseded)
+            .map(|span| (span.address, span.size));
+        let packed = self.packed.iter().flat_map(|group| {
+            group
+                .ranges
+                .iter()
+                .filter_map(|&(_, size, at)| Some((group.address.checked_add(at)?, size)))
+        });
+        let resident = self.report_buffers.values().copied();
+        check_page_addresses(
+            table.first_page,
+            &table.entries,
+            imported.chain(packed).chain(resident),
+        )
+    }
+
     /// Device address ranges and their offsets in the imported guest file.
     pub fn shared_device_file_mappings(&self) -> Option<(i32, Vec<(std::ops::Range<u64>, u64)>)> {
         let AddressedFile::Single(file) = self.addressed_file else {
@@ -4573,6 +4598,11 @@ impl Renderer {
                     "GPU command failed ({error}), last completed submission {}",
                     self.completed_serial
                 ));
+            }
+            // The current table can differ from the failed submission's
+            // table. Report a discrepancy without replacing the first error.
+            if let Err(detail) = self.check_page_table() {
+                eprintln!("GPU command failure, current page table: {detail}");
             }
             self.fatal = Some(error.to_owned());
         }
@@ -9975,6 +10005,49 @@ impl RecycledPageTable {
     }
 }
 
+/// Check CPU bookkeeping only, including after a device loss. A page
+/// must fit inside one allocation, even if another starts immediately
+/// after it. Overlapping ranges can have different end addresses.
+fn check_page_addresses(
+    first: u32,
+    entries: &[u64],
+    allocations: impl Iterator<Item = (u64, u64)>,
+) -> Result<(), String> {
+    use echora_shader_abi::PAGE_SIZE;
+    let mut starts: Vec<_> = allocations
+        .filter_map(|(base, size)| {
+            let last = base.checked_add(size.checked_sub(PAGE_SIZE)?)?;
+            last.checked_add(PAGE_SIZE - 1)?;
+            Some((base, last))
+        })
+        .collect();
+    starts.sort_unstable();
+    // Prefix maxima let a single lookup cover all earlier allocations.
+    let mut furthest = 0;
+    for (_, last) in &mut starts {
+        furthest = furthest.max(*last);
+        *last = furthest;
+    }
+    let mut covered = 0..=0;
+    for (index, &address) in entries.iter().enumerate() {
+        if address == 0 || covered.contains(&address) {
+            continue;
+        }
+        let after = starts.partition_point(|&(base, _)| base <= address);
+        if let Some(&(base, last)) = starts[..after].last()
+            && address <= last
+        {
+            covered = base..=last;
+            continue;
+        }
+        let page = u64::from(first) + index as u64;
+        return Err(format!(
+            "GPU page {page:#x} at device address {address:#x} lacks a full {PAGE_SIZE}-byte backing range"
+        ));
+    }
+    Ok(())
+}
+
 struct PageTableBuffer {
     address: u64,
     buffer: HostBuffer,
@@ -10260,6 +10333,33 @@ fn block_compressed(format: vk::Format) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_address_check_accepts_covered_pages_and_holes() {
+        let allocations = [(0x2000, 0x1000), (0x1000, 0x4000), (0x9000, 0x1000)];
+        check_page_addresses(
+            3,
+            &[0, 0x1000, 0x4000, 0x9000, 0x3800, 0],
+            allocations.into_iter(),
+        )
+        .unwrap();
+        check_page_addresses(0, &[0, 0], std::iter::empty()).unwrap();
+    }
+
+    #[test]
+    fn page_address_check_rejects_short_split_retired_and_wrapping_pages() {
+        for (address, allocations) in [
+            (0x1000, vec![(0x1000, 4095)]),
+            (0x1800, vec![(0x1000, 4096), (0x2000, 4096)]),
+            (0x3000, vec![(0x1000, 8192), (0x4000, 4096)]),
+            (u64::MAX - 4094, vec![(u64::MAX - 4094, 4096)]),
+        ] {
+            let error =
+                check_page_addresses(15, &[0, address], allocations.into_iter()).unwrap_err();
+            assert!(error.contains("page 0x10"));
+            assert!(error.contains(&format!("{address:#x}")));
+        }
+    }
 
     #[test]
     fn packed_lookup_matches_reverse_search_across_gaps_and_overlaps() {
@@ -11711,6 +11811,29 @@ mod tests {
         assert!(renderer.retired_condition.is_none());
         renderer.flush().unwrap();
         assert!(renderer.slot.retired_buffers.is_empty());
+    }
+
+    #[test]
+    fn page_address_check_tracks_resident_buffer_retirement() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        if !renderer.gpu.buffer_device_address {
+            return;
+        }
+        let page = echora_shader_abi::PAGE_SIZE;
+        renderer.resident_buffer(7, page * 2).unwrap();
+        let address = renderer.resident_address(7).unwrap();
+        renderer
+            .set_page_table(0x100, &[0, address + page])
+            .unwrap();
+        renderer.check_page_table().unwrap();
+        // Only inspect the CPU table. No command reads the retired address.
+        renderer.retire_resident_buffer(7);
+        let error = renderer.check_page_table().unwrap_err();
+        assert!(error.contains("page 0x101"));
+        renderer.set_page_table(0x100, &[0, 0]).unwrap();
+        renderer.check_page_table().unwrap();
     }
 
     #[test]

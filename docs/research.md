@@ -2330,6 +2330,39 @@ The four additional runs finished with no shader compilations from
 SPIR-V, skipped GPU operations, stale submissions, missing views or
 sync timeouts in the measured windows. Both save checksums matched.
 
+### Forest device loss before the timing window
+
+A forest diagnostic on `e1cf0a7` with `ECHORA_SPAN_LOG=1` recorded 75
+samples from present 3,800 onward. Four showed 117 individual imports
+and 71 showed 118. The submission counter averaged 159 shared ranges
+including packed groups. The run completed at 22.503 FPS. Logging was
+enabled, so this run is separate from the placement comparisons.
+
+We tried allowing a page table rebuild when 12 imports of at most
+16 MiB each had survived 2,048 submissions. The existing threshold
+was 128 long-lived imports. The Radeon import test preserved offsets
+and kept a newer range independent. The gameplay run then stopped
+at present 3,314 with a GPU virtual memory read fault. Device loss
+surfaced at queue submission while handling an instanced indexed draw.
+The reporting call does not identify the faulting command.
+
+The failed report recorded 424 table builds, including 404 patches.
+The 20 full builds comprised one initial build, three after a dropped
+span and 16 after joining spans. None was attributed to packing stable
+imports. Other builds packed 742 imports into 34 groups. The counters
+do not establish that the changed threshold caused the fault. The two
+[earlier failures](#private-pool-page-bounds-and-the-second-forest-fault)
+occurred at present 3,893, after the profiling reset. Their counters
+cover different intervals.
+
+We stopped the series before the room run and excluded the failed trial
+from FPS comparisons. Reverting the experiment and rebuilding restored
+the earlier runner's SHA-256. Both checkpoint checksums matched.
+The [page table check](development.md#checking-gpu-page-mappings)
+was added afterward. Tests on software Vulkan checked retired buffers
+and the CPU tests covered holes, overlapping allocations, short ranges,
+adjacent ranges and address overflow. The failure remains unresolved.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

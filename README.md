@@ -85,7 +85,11 @@ the cost of Vulkan submissions. [Testing smaller and larger batches](docs/resear
 left the default at 100 draws or dispatches.
 They check for skipped GPU work, stale submissions and sync timeouts.
 Two builds encountered a [Radeon GPU memory fault](docs/research.md#private-pool-page-bounds-and-the-second-forest-fault)
-at forest present 3,893. The cause remains open. A separate
+at forest present 3,893. A [third failure during load](docs/research.md#forest-device-loss-before-the-timing-window)
+occurred at present 3,314. The cause remains open. The
+[page table check](docs/development.md#checking-gpu-page-mappings)
+can stop a diagnostic run if a new table points outside known allocations.
+A separate
 [windowed submission fix](docs/research.md#submission-failures-before-presentation)
 stops recording after a failed submission and saves
 [GPU progress](docs/development.md#radeon-progress-markers) when enabled.
