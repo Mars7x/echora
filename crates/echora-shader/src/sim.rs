@@ -6432,7 +6432,8 @@ mod tests {
             let actual = std::array::from_fn(|n| {
                 report.invocations[0][&registers[&(12 + n as u8)]][0] as u32
             });
-            assert_eq!(actual, [8, 11, 2, 9].map(|i| base + i), "flags {flags}");
+            // The common base is (1, 1) in this four-wide image.
+            assert_eq!(actual, [4, 6, 1, 9].map(|i| base + i), "flags {flags}");
         }
     }
 

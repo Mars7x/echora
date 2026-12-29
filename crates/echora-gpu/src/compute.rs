@@ -813,32 +813,48 @@ mod tests {
                 .instance
                 .get_physical_device_features(renderer.gpu.physical)
         };
-        // TLD4.PTP through UR4. Use a single texel to isolate numeric
-        // view selection from the simulator's offset and tap order test.
-        let gather_code = [
-            mov(4, u128::from(guest_address)),
-            mov(5, 0),
-            mov(0, u128::from(0.5f32.to_bits())),
-            mov(1, u128::from(0.5f32.to_bits())),
-            mov(2, 0),
-            mov(3, 0),
-            word(&[(0, 0x882), (16, 4), (32, 1)]),
-            word(&[
-                (0, 0xf63),
-                (16, 10),
-                (24, 0),
-                (32, 2),
-                (40, 4),
-                (61, 1),
-                (64, 12),
-                (72, 15),
-                (76, 2),
-                (81, 7),
-                (91, 1),
-            ]),
-            store,
-            exit,
-        ];
+        // TLD4.PTP around (1, 1), displaced left, right, up and down.
+        let gather_code = |bindless: bool, half: bool| {
+            let mut code = vec![
+                mov(4, u128::from(guest_address)),
+                mov(5, 0),
+                mov(0, u128::from(0.5f32.to_bits())),
+                mov(1, u128::from(0.5f32.to_bits())),
+                mov(2, 0x0001_003f),
+                mov(3, 0x0100_3f00),
+                word(&[(0, 0x882), (16, 4), (32, 1)]),
+                word(&[
+                    (0, if bindless { 0xf63 } else { 0xb63 }),
+                    (16, 10),
+                    (24, 0),
+                    (32, 2),
+                    (40, if bindless { 4 } else { 0x10 }),
+                    (60, 1),
+                    (61, 1),
+                    (64, if half { 11 } else { 12 }),
+                    (72, 15),
+                    (76, 2),
+                    (79, u128::from(half)),
+                    (81, 7),
+                    (91, u128::from(bindless)),
+                ]),
+            ];
+            for tap in 0..if half { 2 } else { 4 } {
+                code.push(mov(4, u128::from(guest_address) + tap * 4));
+                code.push(word(&[
+                    (0, 0x386),
+                    (24, 4),
+                    (32, 10 + tap),
+                    (72, 1),
+                    (73, 4),
+                ]));
+            }
+            code.push(exit);
+            code
+        };
+        let direct = gather_code(false, false);
+        let packed = gather_code(false, true);
+        let pooled = gather_code(true, false);
         let output = 1;
         let (buffer, _) = renderer.resident_buffer(output, PAGE_SIZE).unwrap();
         let address = renderer.buffer_address(buffer).unwrap();
@@ -862,16 +878,34 @@ mod tests {
             let source = TextureSource::Upload {
                 key: 2 + index as u64,
                 generation: 1,
-                width: 1,
-                height: 1,
+                width: 4,
+                height: 4,
                 shape: ImageShape::D2 { layers: 1 },
                 format: view,
-                texels: Arc::new([texel, 0].into_iter().flat_map(u16::to_le_bytes).collect()),
+                texels: Arc::new(
+                    (0..16)
+                        .flat_map(|i| {
+                            let red = if i == 0 {
+                                texel
+                            } else if [4, 6, 1, 9].contains(&i) {
+                                if crate::renderer::integer_format(view) {
+                                    texel - i
+                                } else {
+                                    texel
+                                }
+                            } else {
+                                0
+                            };
+                            [red, 0]
+                        })
+                        .flat_map(u16::to_le_bytes)
+                        .collect(),
+                ),
                 levels: vec![UploadRegion {
                     level: 0,
                     layer: 0,
-                    width: 1,
-                    height: 1,
+                    width: 4,
+                    height: 4,
                     depth: 1,
                     offset: 0,
                 }]
@@ -892,18 +926,20 @@ mod tests {
                 border: [expected_border; 4],
                 ..sampler
             };
-            for (code, sampler, expected, bindless) in [
-                (fetch_code.as_slice(), sampler, expected, false),
-                (border_code.as_slice(), border, expected_border, false),
-                (gather_code.as_slice(), sampler, expected, true),
+            for (code, sampler, expected, bindless, words) in [
+                (fetch_code.as_slice(), sampler, expected, false, 1),
+                (border_code.as_slice(), border, expected_border, false, 1),
+                (packed.as_slice(), sampler, 0x3c00_3c00, false, 2),
+                (direct.as_slice(), sampler, expected, false, 4),
+                (pooled.as_slice(), sampler, expected, true, 4),
             ] {
-                if bindless
-                    && (renderer.gpu.texture_pool_layout.is_none()
-                        || features.shader_image_gather_extended == 0)
+                if (bindless && renderer.gpu.texture_pool_layout.is_none())
+                    || (words == 2 && view != vk::Format::R16G16_UNORM)
+                    || (words > 1 && features.shader_image_gather_extended == 0)
                 {
                     continue;
                 }
-                renderer.fill_resident(output, 0, 4, 0).unwrap();
+                renderer.fill_resident(output, 0, words * 4, 0).unwrap();
                 let stage = Arc::new(
                     translate(
                         code,
@@ -946,13 +982,20 @@ mod tests {
                     },
                 };
                 renderer.dispatch(&dispatch).unwrap();
-                let token = renderer.read_resident(output, 0, 4).unwrap();
+                let token = renderer.read_resident(output, 0, words * 4).unwrap();
                 renderer.flush().unwrap();
                 let actual = renderer.take_reads(&[token]).remove(&token).unwrap();
                 renderer.destroy_program(program).unwrap();
+                let expected = if words == 4 && crate::renderer::integer_format(view) {
+                    [4, 6, 1, 9]
+                        .map(|i| (expected - i).to_le_bytes())
+                        .as_flattened()
+                        .to_vec()
+                } else {
+                    expected.to_le_bytes().repeat(words as usize)
+                };
                 assert_eq!(
-                    actual,
-                    expected.to_le_bytes(),
+                    actual, expected,
                     "{view:?}, {:?}, bindless gather {bindless}",
                     sampler.address,
                 );

@@ -2049,16 +2049,34 @@ always used the floating-point view. Echora now decodes the offsets
 once and gathers from the selected view with its matching sampler.
 
 In the [simulator test](development.md#testing-texture-gathers), the old
-shader returned floating-point bit patterns instead of 108, 111, 102
-and 109 from the unsigned image. The revised shader returned the four
-expected words for unsigned, signed and floating-point images.
+shader read the floating-point view
+when the handle selected an unsigned image. The test now checks all
+four words for unsigned, signed and floating-point images.
 A separate Vulkan test on Lavapipe returned zero for a one-texel
 `R16G16_UINT` image before the change and the expected `0x4321`
 afterward. Signed and normalized readbacks also passed.
 
 We scanned 7,679 saved shader windows through the end identified by
 `sass::program_length`. Twenty-eight contained per-tap gathers, all
-directly bound. The sample contained no bindless per-tap gathers.
+directly bound. The 208 instructions included 184 with half-precision
+results and 24 with full-precision results.
+
+A second error affected both binding modes.
+[Mesa’s NAK compiler](https://raw.githubusercontent.com/chaotic-cx/mesa-mirror/main/src/nouveau/compiler/nak_nir_lower_tex.c)
+packs the four displacements unchanged. As in
+[Mesa’s NIR implementation](https://raw.githubusercontent.com/chaotic-cx/mesa-mirror/main/src/compiler/nir/nir_lower_tex.c),
+Echora now takes component 3 of each separate
+[Vulkan gather](https://docs.vulkan.org/spec/latest/chapters/textures.html#textures-gather).
+That keeps all displacements relative to the same texel. Selecting
+successive components had moved the first three samples twice.
+
+On a 4×4 unsigned image with four marked texels, Lavapipe initially
+returned zero for the first three and 0x4321 for the fourth. The fix
+returned 0x4321 for all four. The regression test now varies integer
+values by position to catch ordering errors too. The simulator returns
+104, 106, 101 and 109 for the unsigned case with a base value of 100.
+Both full and packed half-precision Vulkan readbacks passed.
+
 These tests do not explain the forest lighting difference or device loss.
 
 ### Packing texture scaling flags directly

@@ -248,7 +248,11 @@ four texture reads in the simulator. Run
 `cargo test -p echora-gpu --lib compute_texture_reads_match` on a
 Vulkan device with shader objects, buffer device addresses, texture pool
 support and extended image gathers. The GPU test can skip unsupported
-cases. See the [numeric view comparison](research.md#per-tap-gathers-from-the-texture-pool).
+cases. The 4×4 test image has a common base at (1, 1). Left, right,
+up and down must read indices 4, 6, 1 and 9 in order. Distinct signed
+and unsigned values catch swapped taps. The normalized case also
+checks two packed pairs of half-precision results.
+See the [readback comparison](research.md#per-tap-gathers-from-the-texture-pool).
 
 ## Testing indirect counts
 

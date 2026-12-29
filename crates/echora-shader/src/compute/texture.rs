@@ -917,7 +917,9 @@ impl Emitter {
         Ok((0..4).map(|n| self.texel_bits(types, result, n)).collect())
     }
 
-    /// Each per-tap gather contributes only its own lane to the result.
+    /// Each displacement is relative to the same (i0, j0) texel.
+    /// Component 3 of a Vulkan gather selects that corner. Using the tap
+    /// index here would add a second displacement to the first three.
     fn gather_taps(
         &mut self,
         types: Types,
@@ -942,7 +944,7 @@ impl Emitter {
                 ty,
                 &[sampled, coordinate, operand, OPERAND_OFFSET, offsets[tap]],
             );
-            self.texel_bits(types, gathered, tap as u32)
+            self.texel_bits(types, gathered, 3)
         })
     }
 
