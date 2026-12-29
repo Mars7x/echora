@@ -2775,6 +2775,45 @@ All six experimental runs completed without device loss, skipped GPU
 operations, stale submissions or sync timeouts. Both original checkpoint
 checksums matched. The intermittent Radeon crash remains unresolved.
 
+### Caching GPU address translations
+
+The guest-file index searches by guest address. Replay also searches
+by GPU address to find the guest bytes and the remaining pool length.
+An experiment cached 256 results in an 8 KiB table indexed by 64 KiB address
+bands. A hit must fall within the cached pool and before the next start.
+This lets a shorter overlapping pool win without shortening the byte
+count returned for its parent. A miss still checks earlier overlapping
+pools. Each rebuild clears the table, including when all pools disappear.
+
+A local trace starting at forest present 3,800 contained 400,000 lookups
+across 15 pool layouts. The existing and experimental searches returned the
+same result on every query. In an optimized harness with prebuilt indexes,
+31 alternating measurements gave medians of 5.2 and 2.7 ns per query,
+including hint resets. Keeping the fallback search out of line mattered.
+The first combined implementation took 5.9 ns. These measurements exclude
+the cost of acquiring the index and rebuilding its sorted ranges.
+
+| Route | Build | FPS | p95 ms | Replay ms/frame | µs/draw |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Cache | 22.512 | 65.007 | 28.999 | 12.065 |
+| Room | Cache | 23.995 | 45.940 | 19.477 | 12.178 |
+| Room | Cache, repeat | 23.919 | 45.847 | 19.775 | 12.464 |
+| Forest | Cache, repeat | 22.067 | 70.397 | 29.792 | 12.012 |
+| Forest | Original rebuilt | 22.934 | 60.613 | 28.565 | 11.798 |
+
+The rebuilt runner matched the original binary byte for byte. Its first
+100 forest intervals averaged 16.523 FPS versus 15.051 and 14.669 with
+the cache. Its remaining 700 averaged 24.279 versus 24.227 and 23.780.
+Guest thread 85 ran 34.50 billion instructions on the rebuilt runner
+and 35.67–36.22 billion with the cache. Work varied between runs, but
+both forest trials were slower than all three controls and the room
+showed no gain. We dropped the cache and kept the regression test for
+overlap precedence, remaining lengths, remapping and removal.
+
+All five runs completed without device loss, skipped GPU operations,
+stale submissions or sync timeouts. Every interval missed 16.67 ms.
+The earlier Radeon faults remain unexplained.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

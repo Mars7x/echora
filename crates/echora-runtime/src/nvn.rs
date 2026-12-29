@@ -10624,6 +10624,39 @@ mod tests {
     }
 
     #[test]
+    fn pool_lookup_preserves_overlap_precedence_and_forgets_remapped_storage() {
+        let mut nvn = Nvn::default();
+        let pool = |gpu, size, storage| {
+            Some(PoolAllocation {
+                storage,
+                size,
+                gpu: Some(gpu),
+                flags: 0x21,
+            })
+        };
+        nvn.memory_pools.insert(1, pool(0x1003, 0x200, 0x8000));
+        nvn.memory_pools.insert(2, pool(0x1080, 0x10, 0x9000));
+        nvn.memory_pools.insert(3, pool(0x1001003, 0x20, 0xa000));
+        for _ in 0..2 {
+            assert_eq!(nvn.pool_for(0x1003), Some((0x8000, 0x200)));
+            assert_eq!(nvn.pool_for(0x107f), Some((0x807c, 0x184)));
+            assert_eq!(nvn.pool_for(0x1080), Some((0x9000, 0x10)));
+            assert_eq!(nvn.pool_for(0x108f), Some((0x900f, 1)));
+            assert_eq!(nvn.pool_for(0x1090), Some((0x808d, 0x173)));
+            assert_eq!(nvn.pool_for(0x1203), None);
+            assert_eq!(nvn.pool_for(0x1001003), Some((0xa000, 0x20)));
+            assert_eq!(nvn.pool_for(u64::MAX), None);
+        }
+        assert_eq!(nvn.pool_for(0x1081), Some((0x9001, 15)));
+        nvn.memory_pools.insert(2, pool(0x1080, 0x10, 0xb000));
+        nvn.pool_epoch += 1;
+        assert_eq!(nvn.pool_for(0x1081), Some((0xb001, 15)));
+        nvn.memory_pools.clear();
+        nvn.pool_epoch += 1;
+        assert_eq!(nvn.pool_for(0x1081), None);
+    }
+
+    #[test]
     fn span_buckets_match_a_whole_search_across_gaps_duplicates_and_remaps() {
         let mut buckets = super::SpanBuckets::default();
         for count in [4096, 64, 127, 63, 0, 8193] {

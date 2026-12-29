@@ -82,6 +82,11 @@ The busiest guest thread also ran fewer instructions. Replay still took
 27.96–28.42 ms per forest frame and 19.09–19.52 ms per room frame.
 The 60 FPS budget is 16.67 ms.
 
+A [GPU address cache experiment](docs/research.md#caching-gpu-address-translations)
+nearly halved isolated lookup time, but the forest fell to 22.51 and
+22.07 FPS. We kept the original search, which reached 22.93 FPS on
+a repeat run. Draw calls alone took 16.25 ms per frame in that run.
+
 [Keeping texture addresses across unrelated pool changes](docs/research.md#keeping-texture-addresses-across-unrelated-pool-changes)
 avoided over 70% of address resolutions on both routes in earlier tests.
 
