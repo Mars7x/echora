@@ -224,6 +224,11 @@ we kept the previous upload path.
 eliminated about 60% of shared memory lookups. Neither route showed
 a repeatable FPS gain, so we removed the cache.
 
+[Large tiled textures](docs/research.md#unpacking-large-textures-during-loading)
+now use up to four CPU workers to prepare upload rows. In a software
+Vulkan test matching the room’s 288 MiB depth upload, conversion took
+29.54 ms, down from 39.56 ms. This measures loading work.
+
 Echora now [retries missing texture views](docs/research.md#retrying-unavailable-texture-pool-views)
 when the image data arrives. The renderer also [counts only newly allocated
 descriptor sets](docs/research.md#counting-allocated-descriptor-sets) against

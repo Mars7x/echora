@@ -649,7 +649,51 @@ pub(crate) fn unpack_block_linear_slice(
     first_row: u32,
     z: u32,
 ) {
-    copy_block_linear::<false>(tiled, packed, format, extent, shape, first_row, z);
+    // Large uncompressed bands can occupy most of the 64 MiB ring.
+    // Compressed layers already have their own decoder workers.
+    if packed.len() < 8 << 20 || format.block_width != 1 || format.block_height != 1 {
+        return copy_block_linear::<false>(tiled, packed, format, extent, shape, first_row, z);
+    }
+    static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let workers = *WORKERS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+    });
+    unpack_rows(tiled, packed, format, extent, shape, first_row, z, workers);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unpack_rows(
+    tiled: &[u8],
+    packed: &mut [u8],
+    format: FormatInfo,
+    extent: [u32; 2],
+    shape: BlockShape,
+    first_row: u32,
+    z: u32,
+    workers: usize,
+) {
+    let unpack =
+        |row, out: &mut [u8]| copy_block_linear::<false>(tiled, out, format, extent, shape, row, z);
+    if workers <= 1 {
+        return unpack(first_row, packed);
+    }
+    let row_bytes = extent[0] as usize * format.bytes_per_block as usize;
+    // Keep complete eight-row GOBs together on aligned bands. All
+    // workers address the original mip, including nonzero band starts.
+    let rows = (packed.len() / row_bytes)
+        .div_ceil(workers)
+        .next_multiple_of(8);
+    std::thread::scope(|scope| {
+        let mut bands = packed.chunks_mut(rows * row_bytes);
+        let first = bands.next().unwrap();
+        for (i, band) in bands.enumerate() {
+            let start = first_row + ((i + 1) * rows) as u32;
+            scope.spawn(move || unpack(start, band));
+        }
+        unpack(first_row, first);
+    });
 }
 
 /// Write packed rows to a tiled 2D image. Keep its padding, which can
@@ -780,6 +824,131 @@ fn pack_gobs(packed: &[u8], tiled: &mut [u8], row_bytes: usize, step: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_unpack_preserves_partial_bands_and_clipped_storage() {
+        for (format, width, height, first, rows, z) in [
+            (50, 12288, 128, 8, 113, 0),
+            (37, 131, 261, 3, 257, 1),
+            (1, 31, 35, 2, 33, 0),
+            (50, 2048, 2048, 0, 2048, 0),
+        ] {
+            let format = info(format).unwrap();
+            let shape = base_block_shape(format, height, z + 1, 1);
+            let size = block_linear_size(format, width, height, z + 1, 1, 1).0;
+            let source: Vec<_> = (0..size)
+                .map(|i| (i ^ (i >> 8) ^ (i >> 17)) as u8)
+                .collect();
+            for input in [&source[..], &source[..source.len() * 3 / 4]] {
+                let mut expected = vec![0; (width * rows * format.bytes_per_block) as usize];
+                let mut actual = vec![0xcc; expected.len()];
+                copy_block_linear::<false>(
+                    input,
+                    &mut expected,
+                    format,
+                    [width, height],
+                    shape,
+                    first,
+                    z,
+                );
+                unpack_rows(
+                    input,
+                    &mut actual,
+                    format,
+                    [width, height],
+                    shape,
+                    first,
+                    z,
+                    4,
+                );
+                assert!(actual == expected);
+                actual.fill(0xcc);
+                unpack_block_linear_slice(
+                    input,
+                    &mut actual,
+                    format,
+                    [width, height],
+                    shape,
+                    first,
+                    z,
+                );
+                assert!(actual == expected);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual 288 MiB tiled depth upload timing on Vulkan"]
+    fn tiled_depth_upload_cost() {
+        use echora_gpu::{
+            ash::vk,
+            draw::{ImageShape, TextureSource, UploadRegion},
+            renderer::Renderer,
+            vulkan::Gpu,
+        };
+        let mut renderer = Renderer::new(Gpu::new().unwrap()).unwrap();
+        let format = info(50).unwrap();
+        let width = 12288;
+        let height = 12288;
+        let shape = base_block_shape(format, height, 1, 1);
+        let bytes = block_linear_size(format, width, height, 1, 1, 1).0 as usize;
+        let tiled: Vec<_> = (0..bytes)
+            .map(|i| (i ^ (i >> 8) ^ (i >> 17)) as u8)
+            .collect();
+        let source = TextureSource::Upload {
+            key: 7,
+            generation: 1,
+            width,
+            height,
+            shape: ImageShape::D2 { layers: 1 },
+            format: vk::Format::D16_UNORM,
+            texels: Default::default(),
+            levels: vec![UploadRegion {
+                width,
+                height,
+                depth: 1,
+                layer: 0,
+                level: 0,
+                offset: 0,
+            }]
+            .into(),
+        };
+        for pass in 0..7 {
+            for i in 0..2 {
+                let workers = if (pass + i) % 2 == 0 { 1 } else { 4 };
+                let mut unpack = std::time::Duration::ZERO;
+                let start = std::time::Instant::now();
+                renderer
+                    .upload_generated_bands(&source, bytes, 1, |bands, output| {
+                        let now = std::time::Instant::now();
+                        assert_eq!(bands.len(), 1);
+                        unpack_rows(
+                            &tiled,
+                            output,
+                            format,
+                            [width, height],
+                            shape,
+                            bands[0].1,
+                            0,
+                            workers,
+                        );
+                        unpack += now.elapsed();
+                        Ok(())
+                    })
+                    .unwrap();
+                renderer.flush().unwrap();
+                let total = start.elapsed();
+                assert!(renderer.has_upload(7, 1));
+                eprintln!(
+                    "depth-upload {pass} {workers} {} {}",
+                    unpack.as_micros(),
+                    total.as_micros()
+                );
+                renderer.forget_upload(7);
+                renderer.flush().unwrap();
+            }
+        }
+    }
 
     #[test]
     fn unpacking_block_linear_bands_matches_row_runs() {

@@ -4454,6 +4454,38 @@ and the new guard did not prevent it. We stopped hardware runs after
 the recurrence. The benchmark now separates retention counts before
 and after the profiling reset, so loading events survive a complete run.
 
+### Unpacking large textures during loading
+
+Both room failures logged a 12,288 × 12,288 D16 upload before the
+two 920 MiB allocations. The upload itself contains 301,989,888 bytes
+(288 MiB). The same allocation sizes also occurred in 300 local logs
+without a failure report. Their presence alone cannot identify the
+faulting command.
+
+For uncompressed block-linear texture bands of at least 8 MiB, up to
+four CPU workers now read the same tiled input and write separate rows
+of the staging buffer. The calling thread handles the first group.
+Group sizes round up to eight rows so a band starting on a tile boundary
+keeps whole tiles together. All workers finish before recording the copy.
+Compressed textures retain their existing decoder scheduling.
+
+The [software Vulkan benchmark](development.md#testing-large-tiled-uploads)
+used synthetic D16 data at the logged dimensions. Three runs each
+discarded a warmup pair and alternated the order over six measured
+pairs. Four workers were faster in all 18 pairs for both measures.
+
+| Median time | One worker | Four workers |
+| --- | ---: | ---: |
+| Converting tiled rows | 39.56 ms | 29.54 ms |
+| Upload including conversion, image creation and final wait | 139.40 ms | 129.83 ms |
+
+A separate experiment rotated staging buffers between bands. Over six
+alternating pairs with already linear D16 data, the median first upload
+fell from 221.79 to 208.93 ms, but repeated uploads rose from 36.04 to
+52.90 ms. We discarded that experiment and kept the submission order
+and waits unchanged. These loading tests do not measure gameplay FPS
+or verify Radeon stability.
+
 ### Matching Radeon faults to buffer ranges
 
 Neither room failure has a buffer map. Future page table diagnostics

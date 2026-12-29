@@ -444,6 +444,26 @@ The live cases include both AVX2 paths and the fallback one byte above
 byte of the mapping on both sides of this boundary.
 The `false` rows use checked memory with the second half missing.
 
+## Testing large tiled uploads
+
+Run `cargo test -p echora-runtime --lib parallel_unpack` to compare
+parallel and serial output byte for byte. It covers nonzero rows,
+partial bands, a volume slice, short storage and the 8 MiB threshold.
+For the [288 MiB depth upload](research.md#unpacking-large-textures-during-loading),
+use a Vulkan device supporting 12,288 × 12,288 D16 images.
+
+```sh
+cargo test --offline --locked \
+  --config 'profile.test.package.echora-runtime.opt-level=3' \
+  --config 'profile.test.package.echora-gpu.opt-level=3' \
+  -p echora-runtime --lib tiled_depth_upload_cost -- --ignored --nocapture
+```
+
+Each `depth-upload` line gives the pair number, worker count, conversion
+time and total upload time through the final flush, both in microseconds.
+Pair zero warms the renderer. The test creates a fresh image per upload
+and uses synthetic data. It explicitly compares one and four workers.
+
 ## Testing texture gathers
 
 Run `cargo test -p echora-shader --lib bindless_per_tap` with
