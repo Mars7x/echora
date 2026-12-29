@@ -12008,14 +12008,35 @@ impl Nvn {
         // A pool already mirrored first (no scan of every NVN object); a
         // pool finalized since is dropped with its buffer key reused only
         // by a pool at the same address and size.
-        let known = self
-            .gpu
-            .as_ref()
-            .unwrap()
+        let backend = self.gpu.as_ref().unwrap();
+        let end = guest
+            .checked_add(length)
+            .ok_or("resident binding overflows")?;
+        let known = backend
             .resident
             .values()
-            .find(|pool| pool.base <= guest && guest + length <= pool.base + pool.size)
-            .map(ResidentPool::allocation);
+            .find(|pool| pool.base <= guest && end <= pool.base + pool.size);
+        // A clean cached binding or an entire pending GPU result needs
+        // no synchronization. Ask the renderer for the live handle each
+        // time. Private aliases still need the reservation checks below.
+        if !overwritten
+            && let Some(pool) = known
+            && pool.host_visible
+            && !ranges_overlap(&pool.guest_dirty, &(guest..end))
+            && (!pool.uncached || pool.gpu_covers(guest, end))
+            && !backend.aliased_mirrors.contains(&pool.base)
+            && !self
+                .indexed_pool_ranges()
+                .resident_extents
+                .contains_key(&pool.base)
+            && let Some(binding) =
+                backend
+                    .renderer
+                    .resident_binding(pool.base, guest - pool.base, length)
+        {
+            return Ok(Some(binding));
+        }
+        let known = known.map(ResidentPool::allocation);
         let Some((base, size, flags)) = known.or_else(|| {
             self.memory_pools
                 .iter()
@@ -12058,12 +12079,7 @@ impl Nvn {
                 .unwrap()
                 .resident
                 .get(&base)
-                .is_some_and(|pool| {
-                    let at = pool.gpu_dirty.partition_point(|dirty| dirty.end <= guest);
-                    pool.gpu_dirty
-                        .get(at)
-                        .is_some_and(|dirty| dirty.start <= guest && guest + length <= dirty.end)
-                });
+                .is_some_and(|pool| pool.gpu_covers(guest, guest + length));
         if uncached && !gpu_newer && !overwritten {
             self.resolve_resident(core, Some(guest..guest + length))?;
         }
@@ -12450,10 +12466,7 @@ impl Nvn {
             return Ok(None);
         };
         if !(report - pool.base).is_multiple_of(4)
-            || !pool
-                .gpu_dirty
-                .iter()
-                .any(|span| span.start <= report && report + 8 <= span.end)
+            || !pool.gpu_covers(report, report + 8)
             || self.gpu_writes_pending(&(other..other + 8))
         {
             return Ok(None);
@@ -15196,6 +15209,13 @@ struct ResidentPool {
 }
 
 impl ResidentPool {
+    fn gpu_covers(&self, start: u64, end: u64) -> bool {
+        let at = self.gpu_dirty.partition_point(|dirty| dirty.end <= start);
+        self.gpu_dirty
+            .get(at)
+            .is_some_and(|dirty| dirty.start <= start && end <= dirty.end)
+    }
+
     fn allocation(&self) -> (u64, u64, u64) {
         let flags = if self.uncached {
             2
@@ -24499,6 +24519,88 @@ mod replay_input_wait_tests {
         nvn.resolve_resident(&mut core, None).unwrap();
         assert_eq!(core.memory.read_u64(base + 80).unwrap(), 6);
         assert_eq!(core.memory.read_u64(base + 88).unwrap(), 5);
+    }
+
+    #[test]
+    fn resident_bindings_keep_gpu_counts_and_refresh_cpu_bytes() {
+        for flags in [0x22, 0x24] {
+            let Some((mut nvn, mut memory, base, address)) = counter_fixture(flags) else {
+                return;
+            };
+            let mut cpu = Cpu::default();
+            let mut core = Guest {
+                cpu: &mut cpu,
+                memory: GuestMemory::Checked(&mut memory),
+                counter: None,
+            };
+            let read = |nvn: &mut Nvn, core: &mut Guest| {
+                let binding = nvn
+                    .resident_pool_binding(core, base + 8, 8)
+                    .unwrap()
+                    .unwrap();
+                let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
+                assert_eq!(renderer.resident_binding(base, 8, 8), Some(binding));
+                assert!(renderer.resident_binding(base, u64::MAX, 8).is_none());
+                let token = renderer.read_resident(base, 8, 8).unwrap();
+                renderer.flush().unwrap();
+                renderer.take_reads(&[token]).remove(&token).unwrap()
+            };
+            core.memory.write(base + 8, &1u64.to_le_bytes()).unwrap();
+            assert_eq!(read(&mut nvn, &mut core), 1u64.to_le_bytes());
+            core.memory.write(base + 8, &2u64.to_le_bytes()).unwrap();
+            if flags == 0x24 {
+                nvn.gpu_invalidate(base + 8..base + 9, None);
+            }
+            assert_eq!(read(&mut nvn, &mut core), 2u64.to_le_bytes());
+            nvn.gpu_samples_reset().unwrap();
+            assert!(nvn.gpu_samples_report(&mut core, address, 42).unwrap());
+            assert_eq!(read(&mut nvn, &mut core), 42u64.to_le_bytes());
+            assert_eq!(core.memory.read_u64(base + 8).unwrap(), 2);
+            core.memory.write(base + 12, &3u32.to_le_bytes()).unwrap();
+            nvn.gpu_invalidate(base + 12..base + 16, None);
+            assert_eq!(read(&mut nvn, &mut core), ((3u64 << 32) | 42).to_le_bytes());
+        }
+    }
+
+    #[test]
+    #[ignore = "manual sample condition benchmark"]
+    fn sample_condition_cost() {
+        let (mut nvn, memory, _, address) = counter_fixture(0x24).unwrap();
+        let mut cpu = Cpu::default();
+        let mut view = memory.view();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::View(&mut view),
+            counter: None,
+        };
+        assert!(nvn.gpu.as_ref().unwrap().renderer.supports_conditions());
+        for i in 0..512 {
+            nvn.gpu_samples_reset().unwrap();
+            assert!(
+                nvn.gpu_samples_report(&mut core, address + i * 32, i)
+                    .unwrap()
+            );
+        }
+        nvn.render.gpu_render_condition = true;
+        for completed in [false, true] {
+            if completed {
+                nvn.gpu.as_mut().unwrap().renderer.flush().unwrap();
+            }
+            let mut times = Vec::new();
+            for _ in 0..101 {
+                let start = std::time::Instant::now();
+                let mut rejected = 0;
+                for i in 0..512 {
+                    let at = address + ((i * 47) % 512) * 32;
+                    assert!(nvn.gpu_condition(&mut core, i % 2, at).unwrap());
+                    rejected += usize::from(nvn.rejected_sample());
+                }
+                times.push(start.elapsed().as_nanos());
+                assert_eq!(rejected, if completed { 256 } else { 0 });
+            }
+            times.sort_unstable();
+            eprintln!("completed {completed}: {} ns per 512 conditions", times[50]);
+        }
     }
 
     #[test]

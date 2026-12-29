@@ -3663,6 +3663,31 @@ checks updates before and after index invalidation, adjacent writes,
 replacement at the same address and a partial overwrite of two reports.
 The effect on gameplay remains unmeasured.
 
+### Binding resident visibility counters
+
+The room profile recorded 460,609 sample conditions. When a host-visible
+buffer already has the requested bytes, Echora now asks the renderer for
+its current handle and checks the range directly. Uncached memory needs
+a pending GPU result covering the entire request. CPU changes, overlapping
+mirrors and reservations for private pages still use the full binding path.
+
+The [manual benchmark](development.md#testing-visibility-counter-order)
+checks 512 counters in a CPU-cached pool, stepping by 47 slots and
+alternating the two comparison modes. Each pass checks the number
+of draws rejected on the CPU. It must be zero with pending reports and
+256 after the reports complete. The table shows medians across 16 paired
+runs on Lavapipe in alternating order, using 101 passes per sample.
+
+| Time per 512 checks | Previous | Revised |
+| --- | ---: | ---: |
+| Pending reports | 73.22 µs | 63.16 µs |
+| Completed reports | 75.24 µs | 64.91 µs |
+
+The revised path took about 14% less CPU time in both cases. This excludes
+drawing and the wait for the reports. A separate experiment removing
+duplicate condition checks gave mixed timings and was dropped. Gameplay
+FPS and Radeon stability remain unverified for this change.
+
 ### Copying completed reports back
 
 A saved room profile recorded 989,753 resident ranges copied from

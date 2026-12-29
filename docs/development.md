@@ -211,6 +211,12 @@ ECHORA_GPU=1 cargo test --offline --locked \
   -p echora-runtime --lib sample_report_cost -- --ignored --nocapture
 ```
 
+To time [visibility checks](research.md#binding-resident-visibility-counters),
+replace `sample_report_cost` with `sample_condition_cost` in the command
+above. The benchmark requires conditional rendering. Run
+`ECHORA_GPU=1 cargo test -p echora-runtime --lib resident_bindings_keep`
+to check partial CPU writes with cached and uncached memory.
+
 ## Testing packed GPU buffers
 
 Run `cargo test -p echora-gpu --lib releasing_part_of_an_import` to

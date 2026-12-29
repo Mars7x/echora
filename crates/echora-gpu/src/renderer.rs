@@ -2045,6 +2045,17 @@ impl Renderer {
         Ok(())
     }
 
+    /// Look up an existing binding without allocating or resizing its buffer.
+    pub fn resident_binding(
+        &self,
+        key: u64,
+        offset: u64,
+        length: u64,
+    ) -> Option<(vk::Buffer, u64)> {
+        let &(buffer, _, size) = self.resident.get(&key)?;
+        (offset.checked_add(length)? <= size).then_some((buffer, offset))
+    }
+
     /// The device address of resident buffer `key`.
     pub fn resident_address(&self, key: u64) -> Option<u64> {
         let &(buffer, _, _) = self.resident.get(&key)?;
