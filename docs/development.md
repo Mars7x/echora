@@ -206,6 +206,17 @@ Run the range tests with `cargo test -p echora-gpu --lib page_address_check`.
 The retirement case requires a Vulkan device with buffer device addresses.
 It checks the stale entry on the CPU without dispatching through it.
 
+For same-base host-visible pools, run
+`ECHORA_GPU=1 ECHORA_CHECK_PAGE_TABLE=1 cargo test -p echora-runtime --lib shared_aliases_ -- --nocapture`.
+These tests require guest file backing and Vulkan DMA-BUF import.
+Look for `checking imported pages through the replay view` in **both**
+tests to confirm that the device address checks ran. They also verify
+a hole that must stay zero. The general page table check skips zero
+entries. The counters `stat: shorter pool aliases covered` and
+`stat: pool shares extended` identify new registrations that exercise
+these cases. The timer `stat: present us processing new pools` replaces
+`stat: present us scanning pools` and includes file offset resolution.
+
 ## Buffer lifetime during command preparation
 
 A draw or dispatch can resolve an input before a later binding replaces

@@ -2871,6 +2871,59 @@ No frame fell below the near-black threshold of 5. This check cannot
 exclude localized flicker or an intermittent Radeon fault. Both original
 save checksums matched after testing.
 
+### Overlapping host-visible memory pools
+
+Two NVN memory pools can start at the same guest address and expose
+different lengths at different GPU addresses. The replay worker sees
+a memory view without the guest page table. It relies on the file offsets
+recorded under the machine lock. A shorter pool could overwrite the
+record for a longer one. Growing a contiguous share across an unmapped
+page could leave a stale whole span beside a split record, and later
+growth could leave the last pages missing.
+
+Both new tests failed on Radeon before the fix. The first lost the
+fourth page of a contiguous pool when a one-page pool followed it.
+The second found both records after growth across a hole. Echora now
+tracks the scanned extent with the share generation. It checks each
+request against the latest extent, even within a single batch. A larger
+request replaces the old representation and advances the generation.
+A shorter one leaves the mapping alone. Draining the queue in place
+also avoids allocating a second list of requests.
+
+Both tests then checked the imported addresses through a replay view
+on Radeon. The last page of the larger pool and the first page of the
+shorter one matched the expected file bytes, and the hole remained
+unmapped. Finalization discarded the old records. The next scan under
+the machine lock covered only surviving pools.
+
+| Route | FPS | p95 ms | Replay ms/frame | Slot fence wait s | Pools scanned |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 21.503 | 67.217 | 29.558 | 1.068 | 786 |
+| Room | 23.725 | 46.497 | 19.448 | 0.008 | 1,603 |
+| Room repeat | 23.764 | 45.995 | 19.566 | 0.007 | 1,601 |
+| Forest repeat | 22.633 | 63.095 | 28.614 | 0.024 | 758 |
+
+All four timed windows recorded only whole shares and no extensions or
+shorter aliases. The first forest run spent an extra 1.044 seconds
+waiting for slot fences and executed 37.99 billion instructions on guest
+thread 85 versus 35.10 billion on repeat. The repeat averaged 16.104 FPS
+over the first 100 frames and 24.025 over the next 700. All 4,800
+intervals missed the 16.67 ms budget. These results establish neither a
+gameplay speedup nor a connection to the earlier Radeon faults.
+
+Separate diagnostic runs validated 932 of 932 forest and 1,607 of 1,607
+room page tables. We captured all 800 forest and 1,600 room presents at
+160 × 90. The lowest mean frame luma on a 0–255 scale was 31.66 in the
+forest and 32.34 in the room. For each non-overlapping 10 × 10 tile,
+we checked for a mean below 5 between two means of at least 30, or
+above 250 between two means of at most 220. No tile met either condition.
+The largest single-frame tile dip below both neighbors was 62.79 in
+the forest and 12.64 in the room. Motion can cause such dips. These
+thresholds miss subtler flicker and smaller regions.
+
+All six runs completed without device loss, skipped GPU operations,
+stale submissions or sync timeouts. Both checkpoint checksums matched.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

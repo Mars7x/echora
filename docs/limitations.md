@@ -237,7 +237,10 @@ synthetic fixtures and runs without the game files.
   [recorded draws keep their page mappings](research.md#page-mappings-before-submission)
   when a later allocation fills a hole before submission. We also fixed
   [stale addresses in overlapping private pools](research.md#private-pools-sharing-a-storage-base).
-  Neither timed route exercised that layout. See the
+  [Overlapping host-visible pools](research.md#overlapping-host-visible-memory-pools)
+  could also lose pages when another owner shared the same guest base.
+  Both fixes passed focused Radeon tests. Neither layout appeared in its
+  corresponding timed gameplay windows. See the
   [Radeon progress marker instructions](development.md#radeon-progress-markers)
   to capture context if the failure recurs.
 - The intermittent Radeon crash near opening presents 13,600–14,300, and on

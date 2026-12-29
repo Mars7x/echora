@@ -83,7 +83,7 @@ The busiest guest thread also ran fewer instructions. Replay still took
 The 60 FPS budget is 16.67 ms.
 
 [Deferring texture upload setup](docs/research.md#draw-setup-and-submission-slot-waits)
-keeps Vulkan format and transfer work off the cache hit path. The latest
+keeps Vulkan format and transfer work off the cache hit path. Those
 runs measured **22.72 FPS in the forest** and **24.20 FPS in the room**,
 within the earlier range. The benchmark now separates submission thread
 and fence waits from the rest of slot reuse.
@@ -145,6 +145,11 @@ failed reports separate from FPS results. Both routes completed with
 A Radeon test also caught a [retired buffer address](docs/research.md#private-pools-sharing-a-storage-base)
 when two private pools shared storage. Neither route exercised that
 layout during the fix’s benchmark runs.
+[Overlapping host-visible pools](docs/research.md#overlapping-host-visible-memory-pools)
+now keep the full live mapping when a shorter pool shares its start.
+The latest Radeon tests measured **21.50–22.63 FPS in the forest** and
+**23.73–23.76 FPS in the room**. Neither route exercised this layout
+during the timed windows.
 See the
 [frame trace](docs/research.md#guest-and-replay-overlap) for how much
 time guest code and GPU replay spend running together.

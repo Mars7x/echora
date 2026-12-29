@@ -186,6 +186,13 @@ enum PoolShareVersion {
     Imported(usize),
 }
 
+/// The scan covers the longest live pool at this guest base, including
+/// any holes after the last file-backed page.
+struct PoolShare {
+    size: u64,
+    generation: usize,
+}
+
 /// Last resolved attachment at each draw location. Texture memory can be
 /// aliased, so the view and level need to identify the same live image.
 /// A renderer change (including the first write to an image), a replay
@@ -732,7 +739,7 @@ pub struct Backend {
     projection_counts: std::cell::Cell<[u64; 4]>,
     /// The publication of each live share, even when its span count or
     /// file offsets match those of an earlier share.
-    pool_share_versions: HashMap<u64, usize>,
+    pool_shares: HashMap<u64, PoolShare>,
     /// Bumped whenever a pool is shared (or shared again): the page table
     /// is rebuilt after it changes.
     share_generation: usize,
@@ -1134,7 +1141,7 @@ impl Backend {
             shared_pieces: HashMap::default(),
             shared_guest_index: Default::default(),
             projection_counts: Default::default(),
-            pool_share_versions: HashMap::default(),
+            pool_shares: HashMap::default(),
             share_generation: 0,
             target_index: TargetIndex::default(),
             draw_attachments: DrawAttachments::default(),
@@ -1246,9 +1253,21 @@ impl Backend {
             .retain(|address| !range.contains(address));
     }
 
-    fn record_pool_share(&mut self, base: u64) {
+    fn record_pool_share(&mut self, base: u64, size: u64) {
         self.share_generation += 1;
-        self.pool_share_versions.insert(base, self.share_generation);
+        self.pool_shares.insert(
+            base,
+            PoolShare {
+                size,
+                generation: self.share_generation,
+            },
+        );
+    }
+
+    fn covers_pool(&self, base: u64, size: u64) -> bool {
+        self.pool_shares
+            .get(&base)
+            .is_some_and(|share| share.size >= size)
     }
 
     fn extend_pending_writes(&mut self) {
@@ -9653,7 +9672,7 @@ impl Nvn {
             for (size, file, offset) in released.clone() {
                 backend.renderer.release_file_range(file, offset, size);
             }
-            if backend.pool_share_versions.remove(&base).is_none() {
+            if backend.pool_shares.remove(&base).is_none() {
                 return;
             }
             backend.share_generation += 1;
@@ -9677,16 +9696,13 @@ impl Nvn {
                     .then_some(base)
             });
             for alias in whole.chain(split) {
-                backend
-                    .pool_share_versions
-                    .insert(alias, backend.share_generation);
+                if let Some(share) = backend.pool_shares.get_mut(&alias) {
+                    share.generation = backend.share_generation;
+                }
             }
         }
     }
 
-    /// Record the file offsets of memory pools not yet known, where the GPU
-    /// can share them in place (needs the page table: `core` under the
-    /// machine lock).
     /// A vertex fetch table entry (`echora_shader_abi::VertexAttribute`)
     /// for an attribute state reading NVN `format`: its stream's bound
     /// buffer, stride and divisor. A stream with no buffer reads as
@@ -9812,8 +9828,7 @@ impl Nvn {
                         let pool = self.pool_allocation(address, known)?;
                         (pool.flags & 6 != 0
                             && pool.storage != 0
-                            && !backend.shared_pools.contains_key(&pool.storage)
-                            && !backend.shared_pieces.contains_key(&pool.storage))
+                            && !backend.covers_pool(pool.storage, pool.size))
                         .then_some(address)
                     })
                     .filter(|address| !self.new_pools.contains(address))
@@ -10070,10 +10085,11 @@ impl Nvn {
             );
         }
         backend
-            .pool_share_versions
+            .pool_shares
             .get(&base)
-            .copied()
-            .map_or(PoolShareVersion::Unshared, PoolShareVersion::Imported)
+            .map_or(PoolShareVersion::Unshared, |share| {
+                PoolShareVersion::Imported(share.generation)
+            })
     }
 
     /// Write the GPU page entries for both a direct pool and a virtual alias.
@@ -11184,6 +11200,7 @@ impl Nvn {
             && super::debug_var_os("ECHORA_SHARE_AT_INIT").is_none_or(|value| value != "0")
     }
 
+    /// Record file offsets while the guest page table is accessible.
     pub(super) fn share_new_pools(&mut self, core: &Guest) {
         // ECHORA_POOL_LOG (debugging): every 300th present, the memory
         // pools a GPU page table would cover: count, bytes by CPU access
@@ -11255,45 +11272,44 @@ impl Nvn {
                     .and_then(|storage| core.memory.shared_span(storage.x[0], storage.x[1])),
             );
         }
+        // Replay views cannot inspect file offsets. Leave the requests
+        // queued for the next call under the machine lock.
+        if !core.memory.can_share() {
+            return;
+        }
         let scanned = std::time::Instant::now();
-        // Only pools made since the last present: the others were shared
-        // (or found not shareable) then, and a pool made again over the
-        // same memory is made anew.
-        let new_pools = std::mem::take(&mut self.new_pools);
-        let pools: Vec<(u64, u64)> = new_pools
-            .iter()
-            .filter_map(|address| self.objects.get(address))
-            .filter(|object| object.kind == "MemoryPool")
-            .filter_map(|pool| {
-                pool.builder
-                    .get("Storage")
-                    .map(|storage| (storage.x[0], storage.x[1]))
-            })
-            // A pool at a known base whose size changed (made again over
-            // the same memory, larger) is shared again.
-            .filter(|&(base, size)| {
-                base != 0
-                    && size != 0
-                    && backend
-                        .shared_pools
-                        .get(&base)
-                        .is_none_or(|&(shared, ..)| shared != size)
-                    && !backend.shared_pieces.contains_key(&base)
-            })
-            .collect();
         let backend = self.gpu.as_mut().unwrap();
-        backend.stat("stat: pools tried for sharing", pools.len() as u64);
-        backend.stat(
-            "stat: present us scanning pools",
-            scanned.elapsed().as_micros() as u64,
-        );
-        backend.stat("stat: pools scanned", new_pools.len() as u64);
-        for (base, size) in pools {
+        backend.stat("stat: pools scanned", self.new_pools.len() as u64);
+        // Test coverage as each request is published. Multiple owners can
+        // arrive together, and their order must never shorten a live share.
+        for address in self.new_pools.drain(..) {
+            let Some(storage) = self
+                .objects
+                .get(&address)
+                .filter(|pool| pool.kind == "MemoryPool")
+                .and_then(|pool| pool.builder.get("Storage"))
+            else {
+                continue;
+            };
+            let [base, size, ..] = storage.x;
+            if base == 0 || size == 0 {
+                continue;
+            }
+            if let Some(previous) = backend.pool_shares.get(&base) {
+                if previous.size >= size {
+                    if previous.size > size {
+                        backend.stat("stat: shorter pool aliases covered", 1);
+                    }
+                    continue;
+                }
+                backend.stat("stat: pool shares extended", 1);
+            }
+            backend.stat("stat: pools tried for sharing", 1);
             if let Some((file, offset)) = core.memory.shared_span(base, size) {
-                let backend = self.gpu.as_mut().unwrap();
                 backend.stat("stat: pools shared whole", 1);
+                backend.shared_pieces.remove(&base);
                 backend.shared_pools.insert(base, (size, file, offset));
-                backend.record_pool_share(base);
+                backend.record_pool_share(base, size);
                 continue;
             }
             // Page by page: runs of pages whose backing follows on.
@@ -11316,11 +11332,15 @@ impl Nvn {
                 }
                 offset += length;
             }
-            let backend = self.gpu.as_mut().unwrap();
             backend.stat("stat: pools shared in pieces", 1);
+            backend.shared_pools.remove(&base);
             backend.shared_pieces.insert(base, pieces);
-            backend.record_pool_share(base);
+            backend.record_pool_share(base, size);
         }
+        backend.stat(
+            "stat: present us processing new pools",
+            scanned.elapsed().as_micros() as u64,
+        );
     }
 
     /// The file bytes that back a guest range represented by one known
@@ -21487,7 +21507,7 @@ mod pool_tests {
             return;
         };
         backend.shared_pools.insert(0x4000, (4096, 1, 0));
-        backend.record_pool_share(0x4000);
+        backend.record_pool_share(0x4000, 4096);
         let mut nvn = Nvn {
             gpu: Some(backend),
             ..Nvn::default()
@@ -21517,13 +21537,166 @@ mod pool_tests {
             assert_eq!(notes["stat: shared span index spans"], 1);
         };
         walk(&nvn);
-        nvn.gpu.as_mut().unwrap().record_pool_share(0x4000);
+        nvn.gpu.as_mut().unwrap().record_pool_share(0x4000, 4096);
         walk(&nvn);
         check(&nvn, 2);
         nvn.reset_gpu_stats();
         check(&nvn, 0);
         walk(&nvn);
         check(&nvn, 1);
+    }
+
+    #[test]
+    fn shared_aliases_keep_the_longer_span_in_either_order() {
+        check_shared_aliases(false);
+    }
+
+    #[test]
+    fn shared_aliases_extend_split_mappings_across_holes() {
+        check_shared_aliases(true);
+    }
+
+    fn check_shared_aliases(split: bool) {
+        use echora_guest::memory::{READ, STATE_NORMAL, WRITE};
+        use echora_guest::{cpu::Cpu, memory::Memory};
+        use echora_shader_abi::PAGE_SIZE as P;
+
+        let Ok(Some(backend)) = Backend::create(None) else {
+            return;
+        };
+        if backend.renderer.gpu.dma_buf_import.is_none() {
+            return;
+        }
+        let mut nvn = Nvn {
+            gpu: Some(backend),
+            gpu_checked: true,
+            ..Nvn::default()
+        };
+        let mut memory = Memory::new(1 << 39);
+        let base = 0x10_0000;
+        let gpu = 0x10_0000_0000;
+        memory
+            .map(
+                base,
+                if split { P } else { 4 * P },
+                READ | WRITE,
+                STATE_NORMAL,
+                "shared",
+            )
+            .unwrap();
+        if split {
+            memory
+                .map(base + 2 * P, 2 * P, READ | WRITE, STATE_NORMAL, "tail")
+                .unwrap();
+        }
+        let Some((file, _)) = memory.shared_span(base, P) else {
+            return;
+        };
+        let mut cpu = Cpu::default();
+        let add = |nvn: &mut Nvn, owner, size, gpu| {
+            let args = |x| Args {
+                x,
+                ..Default::default()
+            };
+            nvn.initialize(
+                owner,
+                "MemoryPool",
+                BTreeMap::from([
+                    ("Storage".into(), args([base, size, 0, 0])),
+                    ("Flags".into(), args([4, 0, 0, 0])),
+                ]),
+            )
+            .unwrap();
+            nvn.objects
+                .get_mut(&owner)
+                .unwrap()
+                .state
+                .insert("GpuAddress".into(), args([gpu, 0, 0, 0]));
+            nvn.pool_epoch += 1;
+        };
+        let guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        if split {
+            add(&mut nvn, 1, P, gpu + 4 * P);
+            nvn.share_new_pools(&guest);
+            add(&mut nvn, 2, 3 * P, gpu + 5 * P);
+            nvn.share_new_pools(&guest);
+            assert!(nvn.shared_guest_range(base + P, 4).is_none());
+            assert_eq!(
+                nvn.shared_guest_range(base + 2 * P, P).unwrap().start,
+                base + 2 * P
+            );
+            assert!(!nvn.gpu.as_ref().unwrap().shared_pools.contains_key(&base));
+        }
+        add(&mut nvn, 3, 4 * P, gpu);
+        add(&mut nvn, 4, P, gpu + 8 * P);
+        nvn.share_new_pools(&guest);
+        let tail = nvn
+            .shared_guest_range(base + 3 * P, P)
+            .expect("long pool lost its last page");
+        assert_eq!((tail.file, tail.start), (file, base + 3 * P));
+        let signature = nvn.pool_share_signature(base, 4);
+        add(&mut nvn, 5, P, gpu + 9 * P);
+        nvn.share_new_pools(&guest);
+        assert_eq!(nvn.pool_share_signature(base, 4), signature);
+        let backend = nvn.gpu.as_ref().unwrap();
+        assert_eq!(backend.stat_value("stat: shorter pool aliases covered"), 2);
+        assert_eq!(
+            backend.stat_value("stat: pool shares extended"),
+            if split { 2 } else { 0 }
+        );
+        // A replay view cannot look up guest file mappings on demand.
+        let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
+        if renderer.gpu.buffer_device_address
+            && renderer.address_span(file, base, P).unwrap().is_some()
+        {
+            let mut view = memory.view();
+            let mut replay = Guest {
+                cpu: &mut cpu,
+                memory: GuestMemory::View(&mut view),
+                counter: None,
+            };
+            nvn.page_table(&mut replay).unwrap();
+            eprintln!("checking imported pages through the replay view");
+            assert!(
+                nvn.shared_table_range(gpu + 3 * P, base + 3 * P, P)
+                    .is_some()
+            );
+            assert!(nvn.shared_table_range(gpu + 8 * P, base, P).is_some());
+            if split {
+                assert_eq!(
+                    nvn.gpu.as_ref().unwrap().renderer.page_table_entries()[1],
+                    0
+                );
+            }
+        }
+        // Retire the longest alias. Only the surviving pools may be shared.
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        guest.cpu.regs[0] = 3;
+        nvn.call("nvnMemoryPoolFinalize", &mut guest).unwrap();
+        assert!(nvn.shared_guest_range(base, P).is_none());
+        let mut view = memory.view();
+        nvn.share_new_pools(&Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::View(&mut view),
+            counter: None,
+        });
+        assert!(!nvn.new_pools.is_empty());
+        nvn.share_new_pools(&Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        });
+        assert!(nvn.shared_guest_range(base, P).is_some());
+        assert!(nvn.shared_guest_range(base + 3 * P, P).is_none());
+        assert_eq!(nvn.shared_guest_range(base + 2 * P, P).is_some(), split);
     }
 
     #[test]
@@ -21591,15 +21764,15 @@ mod pool_tests {
             0x1000,
             vec![(0, 0x100, 3, 0x8000), (0x200, 0x100, 3, 0xa000)],
         );
-        backend.record_pool_share(0x1000);
+        backend.record_pool_share(0x1000, 0x300);
         backend.shared_pools.insert(0x2000, (0x100, 3, 0x8000));
-        backend.record_pool_share(0x2000);
+        backend.record_pool_share(0x2000, 0x100);
         backend
             .shared_pieces
             .insert(0x3000, vec![(0, 0x40, 3, 0xa040)]);
-        backend.record_pool_share(0x3000);
+        backend.record_pool_share(0x3000, 0x40);
         backend.shared_pools.insert(0x4000, (0x100, 3, 0xc000));
-        backend.record_pool_share(0x4000);
+        backend.record_pool_share(0x4000, 0x100);
         let mut nvn = Nvn {
             gpu: Some(backend),
             gpu_checked: true,
@@ -21626,7 +21799,7 @@ mod pool_tests {
             0x1000,
             vec![(0, 0x100, 3, 0x9000), (0x200, 0x100, 3, 0xb000)],
         );
-        backend.record_pool_share(0x1000);
+        backend.record_pool_share(0x1000, 0x300);
         assert_ne!(nvn.pool_share_signature(0x1000, 4), previous);
         assert_eq!(nvn.shared_guest_range(0x1020, 8).unwrap().start, 0x9020);
         assert_eq!(nvn.shared_guest_range(0x1200, 8).unwrap().start, 0xb000);
@@ -22113,7 +22286,7 @@ mod pool_tests {
         backend
             .shared_pieces
             .insert(guest, vec![(0, 8, 1, 0), (8, 8, 2, 48)]);
-        backend.record_pool_share(guest);
+        backend.record_pool_share(guest, 16);
         backend.renderer.resident_buffer(guest, 4096).unwrap();
         backend
             .renderer
@@ -22163,7 +22336,7 @@ mod pool_tests {
         let base = 0x10_0000;
         let size = 4096;
         backend.shared_pieces.insert(base, vec![(0, size, 1, 0)]);
-        backend.record_pool_share(base);
+        backend.record_pool_share(base, size);
         backend.renderer.resident_buffer(base, size).unwrap();
         backend.renderer.upload_resident(base, 16, &[0; 8]).unwrap();
         let serial = backend.renderer.recorded_serial();
@@ -22766,7 +22939,7 @@ mod replay_input_wait_tests {
         backend
             .shared_pieces
             .insert(guest, vec![(0, 8, 1, 0), (8, 8, 2, 48), (16, 8, 3, 0)]);
-        backend.record_pool_share(guest);
+        backend.record_pool_share(guest, 24);
         backend.renderer.resident_buffer(guest, 4096).unwrap();
         backend
             .renderer
@@ -22898,7 +23071,7 @@ mod replay_input_wait_tests {
         // Two mappings of the same file. The read spans the second half
         // of the range that a later command writes through the first.
         backend.shared_pools.insert(0x30_0000, (4096, 2, 48));
-        backend.record_pool_share(0x30_0000);
+        backend.record_pool_share(0x30_0000, 4096);
         let alias = nvn.shared_guest_range(0x30_0004, 4).unwrap();
         nvn.gpu
             .as_mut()
@@ -23217,7 +23390,7 @@ mod replay_input_wait_tests {
         }
         backend.shared_pieces.remove(&base);
         backend.shared_pools.insert(base, (4096, file, offset));
-        backend.record_pool_share(base);
+        backend.record_pool_share(base, 4096);
         backend.record_page_table_write(serial, None);
         if nvn.shared_binding(base + 16, 8).unwrap().is_none() {
             return;
