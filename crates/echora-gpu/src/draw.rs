@@ -1681,12 +1681,7 @@ impl Renderer {
                         let plan = buffer_plans.next().expect("planned with the sizes");
                         let (buffer, offset, range) =
                             if let BufferPlan::InPlace(buffer, offset, length) = plan {
-                                if length == 0 {
-                                    return Err(format!(
-                                        "empty shared storage for stage {stage_index} binding {}",
-                                        descriptor.binding
-                                    ));
-                                }
+                                self.check_storage_descriptor(offset, length)?;
                                 (buffer, offset, length)
                             } else {
                                 let BufferPlan::Bytes(bytes) = plan else {

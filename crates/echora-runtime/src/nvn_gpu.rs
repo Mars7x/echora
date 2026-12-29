@@ -8267,6 +8267,14 @@ impl Nvn {
                     // reads and writes it directly, with no copies either
                     // way (earlier in-place writes are already ordered on
                     // the GPU).
+                    // The guest base is 16-byte aligned, but the Vulkan
+                    // binding is relative to the backing allocation.
+                    let alignment = self
+                        .gpu
+                        .as_ref()
+                        .unwrap()
+                        .renderer
+                        .storage_offset_alignment();
                     let in_place = match core.memory.host_span(guest, length as usize) {
                         Some(pointer) => self
                             .gpu
@@ -8276,7 +8284,9 @@ impl Nvn {
                             .import_host(pointer, length)?,
                         None => None,
                     };
-                    if let Some((buffer, offset)) = in_place {
+                    if let Some((buffer, offset)) = in_place
+                        && offset.is_multiple_of(alignment)
+                    {
                         if probing {
                             eprintln!("probe   in place");
                         }
@@ -8296,7 +8306,10 @@ impl Nvn {
                     // pending for the range land first, so the pool's copy
                     // takes them (a counter an earlier pass wrote).
                     self.resolve_copies(core, Some(guest..guest + length))?;
-                    match self.resident_pool_binding(core, guest, length)? {
+                    match self
+                        .resident_pool_binding(core, guest, length)?
+                        .filter(|&(_, offset)| offset.is_multiple_of(alignment))
+                    {
                         Some((buffer, offset)) => {
                             if probing {
                                 eprintln!("probe   resident at {offset:#x}");
@@ -13576,12 +13589,20 @@ impl Nvn {
                         // from the pool's GPU-memory copy instead, to compare
                         // the GPU's time reading system memory.
                         if descriptor.flags & 1 == 0 {
+                            let alignment = self
+                                .gpu
+                                .as_ref()
+                                .unwrap()
+                                .renderer
+                                .storage_offset_alignment();
                             let in_place = if draw_var_os(switches, "ECHORA_DRAW_STORAGE_RESIDENT")
                                 .is_some()
                             {
                                 self.resident_pool_binding(core, guest, length)?
+                                    .filter(|&(_, offset)| offset.is_multiple_of(alignment))
                             } else {
                                 self.shared_input(guest, length)?
+                                    .filter(|&(_, offset, _)| offset.is_multiple_of(alignment))
                                     .map(|(buffer, offset, span)| {
                                         read_spans.push(span);
                                         (buffer, offset)

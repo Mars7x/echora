@@ -3117,6 +3117,7 @@ impl Renderer {
         } else {
             bytes.len() as u64
         };
+        self.check_storage_descriptor(offset, range)?;
         Ok((buffer, offset, range))
     }
 
@@ -6678,6 +6679,28 @@ impl Renderer {
     /// The alignment of a uniform buffer bound in place (`Draw::uniforms_in_place`).
     pub fn uniform_offset_alignment(&self) -> u64 {
         self.gpu.uniform_offset_alignment
+    }
+
+    /// Required alignment of the actual Vulkan buffer offset, which can
+    /// differ from the guest address after a pool or file mapping.
+    pub fn storage_offset_alignment(&self) -> u64 {
+        self.gpu.storage_offset_alignment
+    }
+
+    pub(crate) fn check_storage_descriptor(&self, offset: u64, range: u64) -> Result<(), String> {
+        let alignment = self.storage_offset_alignment();
+        if !offset.is_multiple_of(alignment) {
+            return Err(format!(
+                "storage offset {offset} requires alignment {alignment}"
+            ));
+        }
+        if range == 0 || range > self.gpu.max_storage_range || offset.checked_add(range).is_none() {
+            return Err(format!(
+                "invalid storage range {offset}+{range} (maximum length {})",
+                self.gpu.max_storage_range
+            ));
+        }
+        Ok(())
     }
 
     /// Draws can bind 8-bit index buffers (`vk::IndexType::UINT8_KHR`).

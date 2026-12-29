@@ -259,11 +259,7 @@ impl Renderer {
             }
             if descriptor.kind() == DescriptorKind::StorageBuffer {
                 if let Some(&(buffer, offset, range)) = dispatch.storage_in_place.get(&binding) {
-                    if range == 0 {
-                        return Err(format!(
-                            "empty shared storage for compute binding {binding}"
-                        ));
-                    }
+                    self.check_storage_descriptor(offset, range)?;
                     writes.push((
                         binding,
                         vk::DescriptorType::STORAGE_BUFFER,
@@ -721,10 +717,12 @@ mod tests {
 
     #[test]
     fn storage_array_length_uses_the_bound_bytes_for_shared_and_copied_buffers() {
-        let Ok(gpu) = Gpu::new() else { return };
+        let Ok(mut gpu) = Gpu::new() else { return };
         if gpu.shader_objects().is_err() {
             return;
         }
+        eprintln!("checking storage descriptor bounds on {}", gpu.name);
+        gpu.storage_offset_alignment = 256;
         let mut renderer = Renderer::new(gpu).unwrap();
         let code = spirv(
             "@group(0) @binding(0) var<storage, read> words: array<u32>;
@@ -756,6 +754,26 @@ mod tests {
             page_table: Default::default(),
             pool: Default::default(),
         };
+        // Model a stricter offset limit even on drivers accepting a
+        // 16-byte guest alignment. The copy must preserve the exact range.
+        dispatch.storage_in_place.insert(0, (buffer, 16, 12));
+        let error = renderer.dispatch_deferred(&dispatch).unwrap_err();
+        assert!(error.contains("storage offset"), "{error}");
+        dispatch.storage_in_place.clear();
+        dispatch.storage.insert(0, vec![0; 12]);
+        assert_eq!(
+            renderer.dispatch(&dispatch).unwrap()[&1],
+            3_u32.to_le_bytes()
+        );
+        let limit = renderer.gpu.max_storage_range;
+        assert!(renderer.check_storage_descriptor(0, limit).is_ok());
+        assert!(renderer.check_storage_descriptor(0, limit + 1).is_err());
+        assert!(renderer.check_storage_descriptor(0, 0).is_err());
+        assert!(
+            renderer
+                .check_storage_descriptor(u64::MAX - 255, 256)
+                .is_err()
+        );
         for shared in [false, true] {
             for words in [1_u32, 3, 4, 5] {
                 let length = words * 4;

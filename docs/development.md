@@ -923,6 +923,13 @@ the profiling reset. The next line covers the measured window. Run
 look for `checking pool lifetime` to confirm that the Vulkan device
 supports the test.
 
+To check [storage buffer alignment](research.md#storage-buffer-offset-alignment),
+run `ECHORA_GPU=1 cargo test -p echora-gpu --lib storage_array_length -- --nocapture`.
+Look for `checking storage descriptor bounds` and the device name.
+The test requires shader objects. It simulates a 256-byte minimum
+alignment, then checks the shader-visible array lengths of copied
+and directly bound storage.
+
 For shared uniform changes, run
 `ECHORA_GPU=1 cargo test -p echora-runtime --lib shared_uniform_covers -- --nocapture`.
 Check for `checking shared uniform vector coverage` in the output.

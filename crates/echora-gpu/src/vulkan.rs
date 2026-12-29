@@ -157,6 +157,8 @@ pub struct Gpu {
     /// minUniformBufferOffsetAlignment: a uniform buffer bound in place
     /// starts at a multiple of it.
     pub uniform_offset_alignment: u64,
+    pub(crate) storage_offset_alignment: u64,
+    pub(crate) max_storage_range: u64,
 
     /// The driver's shaderBinaryUUID and shaderBinaryVersion: shader object
     /// binaries it wrote load again only while both are unchanged.
@@ -778,6 +780,8 @@ impl Gpu {
             texture_pool_layout,
             dynamic_uniform_limit: properties.limits.max_descriptor_set_uniform_buffers_dynamic,
             uniform_offset_alignment: properties.limits.min_uniform_buffer_offset_alignment.max(1),
+            storage_offset_alignment: properties.limits.min_storage_buffer_offset_alignment.max(1),
+            max_storage_range: u64::from(properties.limits.max_storage_buffer_range),
             texture_pool_spares: {
                 const PER_SET: u32 = TEXTURE_POOL_CAPACITY
                     * (echora_shader_abi::texture_pool::COUNT - 2)

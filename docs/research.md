@@ -4879,6 +4879,28 @@ recovered all 815,046 ranges from history with no readback batches.
 There is no evidence that adjacent reports dominated that route or that
 these savings translate directly to higher FPS.
 
+### Storage buffer offset alignment
+
+NVN starts storage bindings at a 16-byte guest boundary. Vulkan applies
+the device’s minimum storage offset alignment to the offset within the
+actual buffer. A host import, a file span and a resident mirror can
+each have a different starting address.
+
+Replay checks each candidate offset before choosing a direct binding.
+When none qualifies, the existing copy path handles the read and any
+write-back. Draws and dispatches also reject misaligned storage offsets,
+empty descriptor ranges, overflowing ends and lengths above the device
+limit before sending a descriptor to Vulkan. These checks do not establish
+the backing buffer’s lifetime or size.
+
+On Lavapipe the compute test used a simulated 256-byte alignment and
+rejected an offset of 16. A subsequent copied 12-byte binding returned
+three words through the shader’s array length query. Both paths returned
+the expected lengths for 4, 12, 16 and 20 bytes. Synchronization validation
+reported no errors. This test exercises the renderer directly. The saved
+routes have not established whether replay encounters misaligned offsets
+or whether they contributed to a Radeon fault.
+
 ### Visibility reports used by shaders
 
 On Lavapipe a compute shader read the initial value 1 from a storage
