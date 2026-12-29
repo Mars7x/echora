@@ -73,6 +73,26 @@ in nanoseconds per draw. Each batch starts with one untimed draw, times
 1,024 more and flushes after the timer stops. Compare the medians across
 alternating runs. See the [recording results](research.md#repeated-indexed-draws).
 
+### Testing descriptor pool recovery
+
+The triangle test simulates a full descriptor pool after the draw
+uploads uniforms. It checks that the submission number stays fixed,
+draws again with the original program and reads pixels from all three
+draws. With dynamic uniforms enabled it also checks reuse of a set from
+the original pool.
+
+```sh
+for mode in 0 1; do
+  ECHORA_DYNAMIC_UNIFORMS=$mode VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+    cargo test --offline --locked -p echora-gpu --lib a_triangle_draws_with_a_uniform_color -- --nocapture
+done
+```
+
+Check that a Vulkan device is available before running this test.
+The test skips if device creation fails. To exercise descriptor allocation
+on every timed draw, run the indexed benchmark above with
+`ECHORA_DYNAMIC_UNIFORMS=0`.
+
 ## Notes
 
 - The translation is built against the clone's sources and links to the

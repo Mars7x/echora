@@ -2098,6 +2098,37 @@ unavailable pool views, skipped GPU operations, stale submissions or
 sync timeouts. All 7,200 intervals exceeded 16.67 ms. Both checkpoint
 checksums matched.
 
+### Replacing a full descriptor pool
+
+A graphics draw uploads uniforms and storage before it knows whether
+it can reuse the previous descriptor set. If Vulkan reported a full or
+fragmented pool despite the initial capacity check, the renderer flushed
+and retried allocation. That flush could reset the upload ring while
+the draw still held offsets into it.
+
+A [forced allocation failure](development.md#testing-descriptor-pool-recovery)
+on Lavapipe advanced the recording serial from 6 to 7 before the fix.
+Echora now replaces just the descriptor pool. The old pool stays live
+until the submission finishes. Both pools count against the same
+submission budget, and a second exhaustion returns an error. The test
+keeps the serial unchanged and verifies pixels drawn with both pools,
+with dynamic uniforms enabled and disabled. The six Radeon windows
+above recorded no such failures. This test establishes no connection
+to the device losses.
+
+We also revisited the longer texture and descriptor cache locks above.
+For six unchanged uploaded textures, median recording time dropped
+from 1,226 to 1,221.5 ns on Lavapipe and improved in 12 of 20 pairs.
+We kept the original lock scope.
+
+Disabling dynamic uniforms forced new sets in the indexed draw test.
+Writing a single descriptor set handle directly into a stack variable
+instead of allocating a vector took 6,555 versus 6,570 ns per draw
+and won 11 of 20 pairs. Keeping up to 12 descriptor writes on the stack
+as well took 6,574 versus 6,584 ns and won 13 of 20 pairs. Both trials
+alternated run order. Neither result justified changing the normal
+allocation path.
+
 ### Private pool page bounds and the second forest fault
 
 A diagnostic build of `d09c6c9` recorded memory pool lifetimes and

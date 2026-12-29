@@ -33,7 +33,10 @@ uses a copy of each save.
 
 **Radeon stability** remains unresolved. Two later [room runs](docs/research.md#room-device-loss-during-loading)
 lost the device during loading. Subsequent fixes have passed software
-Vulkan tests. We still need to check both saved routes on the Radeon.
+Vulkan tests. If Vulkan runs out of [descriptor pool space](docs/research.md#replacing-a-full-descriptor-pool)
+during a draw, Echora now preserves that draw’s data. We haven’t
+linked this failure to the Radeon crashes. Both saved routes still
+need hardware testing.
 
 [Reusing unchanged index bindings and shader constants](docs/research.md#repeated-indexed-draws)
 cut the CPU time to record a repeated draw from 5.30 to 5.09 µs in a

@@ -1001,6 +1001,11 @@ struct Slot {
     ring: HostBuffer,
     ring_used: u64,
     descriptor_pool: vk::DescriptorPool,
+    // If allocation failed, earlier sets still belong to this pool until
+    // the slot's fence signals. At most one replacement per submission.
+    retired_descriptor_pool: Option<vk::DescriptorPool>,
+    #[cfg(test)]
+    fail_next_set: bool,
     sets_used: u32,
     descriptors_used: [u32; 4],
     pending_reads: Vec<(u64, u64, usize)>,
@@ -1083,6 +1088,9 @@ impl Slot {
             ring: HostBuffer::empty(),
             ring_used: 0,
             descriptor_pool: vk::DescriptorPool::null(),
+            retired_descriptor_pool: None,
+            #[cfg(test)]
+            fail_next_set: false,
             sets_used: 0,
             descriptors_used: [0; 4],
             pending_reads: Vec::new(),
@@ -1130,6 +1138,9 @@ impl Slot {
         // The destroy operations accept null handles from partial setup.
         unsafe {
             device.destroy_descriptor_pool(self.descriptor_pool, None);
+            if let Some(pool) = self.retired_descriptor_pool {
+                device.destroy_descriptor_pool(pool, None);
+            }
             device.destroy_fence(self.fence, None);
             device.destroy_command_pool(self.command_pool, None);
         }
@@ -1202,10 +1213,14 @@ impl Slot {
     /// A descriptor set of `layout` from this slot's pool, or none when
     /// the pool is full.
     fn allocate_set(
-        &self,
+        &mut self,
         device: &ash::Device,
         layout: vk::DescriptorSetLayout,
     ) -> Result<Option<vk::DescriptorSet>, String> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_set) {
+            return Ok(None);
+        }
         let layouts = [layout];
         let info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.descriptor_pool)
@@ -3133,6 +3148,11 @@ impl Renderer {
     }
 
     #[cfg(test)]
+    pub(crate) fn simulate_full_descriptor_pool(&mut self) {
+        self.slot.fail_next_set = true;
+    }
+
+    #[cfg(test)]
     pub(crate) fn descriptor_usage(&self) -> (u32, [u32; 4]) {
         (self.slot.sets_used, self.slot.descriptors_used)
     }
@@ -3148,12 +3168,17 @@ impl Renderer {
             self.slot.count_set(descriptors);
             return Ok(set);
         }
-        // Sets already written stay valid until their work is done. The
-        // flush makes another slot the one recorded: the set comes from
-        // that slot's pool, not from the pool of the submission just sent
-        // (reset when that slot is reused, under work recorded now that
-        // still uses the set).
-        self.flush()?;
+        // A graphics draw has already written uniforms to the current
+        // ring. Flushing here could overwrite them and invalidate earlier
+        // sets. Replace only the pool and keep both alive for this batch.
+        if self.slot.retired_descriptor_pool.is_some() {
+            return Err("vkAllocateDescriptorSets: replacement pool exhausted".into());
+        }
+        let replacement = create_descriptor_pool(&self.gpu.device)?;
+        self.slot.retired_descriptor_pool = Some(std::mem::replace(
+            &mut self.slot.descriptor_pool,
+            replacement,
+        ));
         *self
             .stats
             .entry("stat: descriptor pool full mid-draw")
@@ -4976,6 +5001,9 @@ impl Renderer {
                     vk::DescriptorPoolResetFlags::empty(),
                 )
                 .map_err(vk_error("vkResetDescriptorPool"))?;
+            if let Some(pool) = self.slot.retired_descriptor_pool.take() {
+                device.destroy_descriptor_pool(pool, None);
+            }
             // Keep the completed fence signaled if a pool reset fails,
             // so a retry can observe completion without another submission.
             device

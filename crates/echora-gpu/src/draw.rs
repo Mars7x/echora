@@ -2626,15 +2626,34 @@ pub(crate) mod tests {
 
         let alternate = renderer.create_program(program.stages.clone()).unwrap();
         draw.program = &alternate;
+        // The new program needs its first set after uploading the uniforms.
+        // Even an unexpected pool failure must keep both draws in this slot.
+        draw.fixed.scissor = [0, 1, 1, 1];
+        draw.uniforms = &blue;
+        renderer.simulate_full_descriptor_pool();
         renderer.draw(&draw).unwrap();
+        assert_eq!(renderer.recorded_serial(), serial);
         let stats = renderer.take_stats();
+        assert_eq!(stats["stat: descriptor pool full mid-draw"], 1);
         assert!(!stats.contains_key("stat: graphics vertex input sets"));
         assert_eq!(stats["stat: graphics ABI pushes"], 1);
         assert_eq!(stats["stat: graphics rescaling pushes"], 1);
         draw.program = &program;
-
+        draw.uniforms = &tint_only;
+        draw.fixed.scissor = [0, 2, 1, 1];
+        renderer.draw(&draw).unwrap();
+        assert_eq!(renderer.recorded_serial(), serial);
+        if !program.dynamic_uniforms.is_empty() {
+            assert_eq!(
+                renderer.take_stats()["stat: dynamic graphics descriptor sets reused"],
+                1
+            );
+        }
+        draw.fixed.scissor = [0, 0, 1, 4];
         let texels = renderer.read_target(7).unwrap();
         assert_eq!(texels[0], [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(texels[4], [0.0, 1.0, 1.0, 1.0]);
+        assert_eq!(texels[8], [1.0, 1.0, 1.0, 1.0]);
 
         // An empty draw leaves both the image and the command buffer alone.
         draw.uniforms = &black;
