@@ -72,6 +72,10 @@ five idle workers and 26 ns instead of 25 ns with none idle.
 cut the CPU time to record a repeated draw from 5.30 to 5.09 µs in a
 software Vulkan test.
 
+Texture cache checks now keep [readable bytes beside a gap](docs/research.md#texture-changes-beside-unreadable-pages).
+A regression test caught a four-byte texture whose first two bytes
+could change without invalidating the cached image.
+
 Software Vulkan tests have verified fixes for
 [texture gather coordinates and integer formats](docs/research.md#per-tap-gathers-from-the-texture-pool),
 [texture bindings](docs/research.md#first-writes-to-bindless-texture-slots),

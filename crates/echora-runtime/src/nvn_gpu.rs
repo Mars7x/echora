@@ -15453,10 +15453,19 @@ const SHADOW_LIMIT: u64 = 16 << 20;
 const STORAGE_CHUNK: u64 = 64 << 10;
 
 /// Read guest storage into `bytes`, substituting zeros for unreadable pages.
-fn read_storage_into(core: &Guest, base: u64, mut bytes: &mut [u8]) {
+fn read_storage_into(core: &Guest, base: u64, bytes: &mut [u8]) {
     if core.memory.read(base, bytes).is_ok() {
         return;
     }
+    read_storage_pages(core, base, bytes, |_, _| {});
+}
+
+fn read_storage_pages(
+    core: &Guest,
+    base: u64,
+    mut bytes: &mut [u8],
+    mut missing: impl FnMut(usize, usize),
+) {
     let mut address = base;
     let page_size = echora_shader_abi::PAGE_SIZE;
     while !bytes.is_empty() {
@@ -15464,6 +15473,7 @@ fn read_storage_into(core: &Guest, base: u64, mut bytes: &mut [u8]) {
         let (chunk, rest) = bytes.split_at_mut(available.min(bytes.len()));
         if core.memory.read(address, chunk).is_err() {
             chunk.fill(0);
+            missing((address - base) as usize, chunk.len());
         }
         address += chunk.len() as u64;
         bytes = rest;
@@ -15497,8 +15507,7 @@ pub(super) fn texture_sample(
     format: u32,
     dimensions: [u32; 3],
 ) -> u64 {
-    // Each successful memory read fills its entire slice. Failed reads
-    // fall back to sampling, which clears every unreadable chunk.
+    // Failed reads keep readable bytes and zero only the missing pages.
     thread_local! {
         static SCRATCH: std::cell::RefCell<TextureSample> =
             const { std::cell::RefCell::new([0; size_of::<TextureSample>()]) };
@@ -15510,52 +15519,74 @@ pub(super) fn texture_sample(
             if core.memory.read(base, bytes).is_ok() {
                 return (seed ^ hash_bytes(bytes)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             }
+            return partial_texture_sample(core, base, storage_size as usize, data, seed);
         }
-        match &core.memory {
-            super::GuestMemory::Checked(memory) => {
-                sample_into(data, seed, base, storage_size, |address, bytes| {
-                    memory.read(address, bytes).is_ok()
-                })
-            }
-            super::GuestMemory::View(view) => {
-                // A contiguous live view can check all 256 chunks at once.
-                // Keep the per-chunk fallback for partial and short reads.
-                if storage_size > SAMPLE_DATA as u64
-                    && let Ok(length) = usize::try_from(storage_size)
-                    && let Some(ptr) = view.host_span(base, length)
-                {
-                    #[cfg(target_arch = "x86_64")]
-                    if length <= 1 << 20 && std::is_x86_feature_detected!("avx2") {
-                        // SAFETY: the whole range is live and separate from
-                        // scratch, and the host supports AVX2.
-                        #[allow(unsafe_code)]
-                        unsafe {
-                            gather_texture_sample(ptr, length, data);
-                        }
-                        return (seed ^ hash_bytes(data)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                    }
-                    return sample_into(data, seed, 0, storage_size, |offset, bytes| {
-                        // SAFETY: sample_into selects offsets through length
-                        // minus SAMPLE_BYTES. The entire span was checked
-                        // above and scratch is separate from guest memory.
-                        // As in GuestView::read, keep the live source raw.
-                        #[allow(unsafe_code)]
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                ptr.add(offset as usize),
-                                bytes.as_mut_ptr(),
-                                SAMPLE_BYTES,
-                            );
-                        }
-                        true
-                    });
+        // A contiguous live view can check all 256 chunks at once.
+        if let super::GuestMemory::View(view) = &core.memory
+            && let Ok(length) = usize::try_from(storage_size)
+            && let Some(ptr) = view.host_span(base, length)
+        {
+            #[cfg(target_arch = "x86_64")]
+            if length <= 1 << 20 && std::is_x86_feature_detected!("avx2") {
+                // SAFETY: the whole range is live and separate from
+                // scratch, and the host supports AVX2.
+                #[allow(unsafe_code)]
+                unsafe {
+                    gather_texture_sample(ptr, length, data);
                 }
-                sample_into(data, seed, base, storage_size, |address, bytes| {
-                    view.read(address, bytes).is_ok()
-                })
+                return (seed ^ hash_bytes(data)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             }
+            return sample_into(data, seed, 0, storage_size, |offset, bytes| {
+                // SAFETY: sample_into selects offsets through length
+                // minus SAMPLE_BYTES. The entire span was checked
+                // above and scratch is separate from guest memory.
+                // As in GuestView::read, keep the live source raw.
+                #[allow(unsafe_code)]
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        ptr.add(offset as usize),
+                        bytes.as_mut_ptr(),
+                        SAMPLE_BYTES,
+                    );
+                }
+                true
+            });
         }
+        sample_into(data, seed, base, storage_size, |address, bytes| {
+            if core.memory.read(address, bytes).is_ok() {
+                return true;
+            }
+            let page = echora_shader_abi::PAGE_SIZE;
+            if page - address % page < SAMPLE_BYTES as u64 {
+                read_storage_pages(core, address, bytes, |_, _| {});
+            } else {
+                bytes.fill(0);
+            }
+            false
+        })
     })
+}
+
+/// A small texture spans at most five pages. Read each piece once and
+/// append one readability bit per 64 bytes, including a short tail.
+#[cold]
+fn partial_texture_sample(
+    core: &Guest,
+    base: u64,
+    size: usize,
+    data: &mut TextureSample,
+    seed: u64,
+) -> u64 {
+    let (bytes, tail) = data.split_at_mut(size);
+    let mask = &mut tail[..size.div_ceil(SAMPLE_BYTES * 8)];
+    mask.fill(u8::MAX);
+    read_storage_pages(core, base, bytes, |start, len| {
+        for index in start / SAMPLE_BYTES..(start + len).div_ceil(SAMPLE_BYTES) {
+            mask[index / 8] &= !(1 << (index % 8));
+        }
+    });
+    let length = size + mask.len();
+    (seed ^ hash_bytes(&data[..length])).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
 /// Gather the same 256 chunks as sample_into. For strides up to about
@@ -15570,8 +15601,9 @@ pub(super) fn texture_sample(
 unsafe fn gather_texture_sample(ptr: *const u8, length: usize, data: &mut TextureSample) {
     use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
     const AHEAD: usize = 16;
-    let span = length - SAMPLE_BYTES;
-    let offset = |i: usize| span * i / (SAMPLE_COUNT - 1);
+    // The largest product is below 256 MiB for spans up to 1 MiB.
+    let span = (length - SAMPLE_BYTES) as u32;
+    let offset = |i: usize| (span * i as u32 / (SAMPLE_COUNT - 1) as u32) as usize;
     let (chunks, mask) = data.split_at_mut(SAMPLE_DATA);
     mask.fill(u8::MAX);
     let chunks = chunks.as_chunks_mut::<SAMPLE_BYTES>().0;
@@ -15614,10 +15646,18 @@ fn sample_chunks(
         sample,
         base,
         storage_size,
-        read_chunk,
+        |address, bytes| {
+            let ok = read_chunk(address, bytes);
+            if !ok {
+                bytes.fill(0);
+            }
+            ok
+        },
     )
 }
 
+/// The reader fills every byte, including zeroes for missing data.
+/// A false result marks a partially or entirely unreadable chunk.
 fn sample_into(
     data: &mut TextureSample,
     sample: u64,
@@ -15639,7 +15679,6 @@ fn sample_into(
         let offset = span * index as u64 / (SAMPLE_COUNT - 1) as u64;
         if !read_chunk(base + offset, chunk) {
             read_mask[index / 8] &= !(1 << (index % 8));
-            chunk.fill(0);
         }
     }
     (sample ^ hash_bytes(data)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -22587,6 +22626,93 @@ mod pool_tests {
         assert_ne!(nvn.pool_share_signature(0x1000, 4), previous);
         assert_eq!(nvn.shared_guest_range(0x1020, 8).unwrap().start, 0x9020);
         assert_eq!(nvn.shared_guest_range(0x1200, 8).unwrap().start, 0xb000);
+    }
+
+    #[test]
+    fn texture_samples_notice_changes_on_both_sides_of_a_gap() {
+        use echora_guest::memory::{Memory, READ, STATE_NORMAL, WRITE};
+        let mut cpu = echora_guest::cpu::Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let gap = 0x20000;
+        for base in [gap - 0x10000, gap + 0x1000] {
+            memory
+                .map(base, 0x10000, READ | WRITE, STATE_NORMAL, "texture")
+                .unwrap();
+        }
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        for size in [4, 64, 4097, 16384, 16385, 65536] {
+            for (start, changed) in [(gap - 2, gap - 1), (gap + 0x1002 - size, gap + 0x1000)] {
+                let sample =
+                    |core: &Guest| super::texture_sample(core, start, size, 37, [32, 32, 1]);
+                let initial = sample(&core);
+                core.memory.write(changed, &[1]).unwrap();
+                assert_ne!(sample(&core), initial, "{start:x} size {size}");
+                core.memory.write(changed, &[0]).unwrap();
+                assert_eq!(sample(&core), initial);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual texture cache benchmark"]
+    fn texture_sample_cost() {
+        use echora_guest::memory::{Memory, READ, STATE_NORMAL, WRITE};
+        use std::hint::black_box;
+        let mut cpu = echora_guest::cpu::Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let base = 0x10000;
+        let length = 1 << 26;
+        memory
+            .map(base, length, READ | WRITE, STATE_NORMAL, "texture")
+            .unwrap();
+        memory.write(base, &vec![0x55; length as usize]).unwrap();
+        let mut view = memory.view();
+        for live in [true, false] {
+            let core = Guest {
+                cpu: &mut cpu,
+                memory: if live {
+                    GuestMemory::View(&mut view)
+                } else {
+                    GuestMemory::Checked(&mut memory)
+                },
+                counter: None,
+            };
+            for size in if live {
+                &[4096, 16384, 65536, 131072, 1048576][..]
+            } else {
+                &[64, 4096, 16384][..]
+            } {
+                let mut samples = [0; 9];
+                let iterations = if live { 2048 } else { 128 };
+                for time in &mut samples {
+                    let start = std::time::Instant::now();
+                    for i in 0..iterations {
+                        let at = if live {
+                            base + 3 + i * 262144 % (length - 2097152)
+                        } else {
+                            base + length - size / 2
+                        };
+                        black_box(super::texture_sample(
+                            black_box(&core),
+                            at,
+                            *size,
+                            37,
+                            [32, 32, 1],
+                        ));
+                    }
+                    *time = start.elapsed().as_nanos();
+                }
+                samples.sort_unstable();
+                eprintln!(
+                    "sample-cost {live} {size} {}",
+                    samples[4] / u128::from(iterations)
+                );
+            }
+        }
     }
 
     #[test]

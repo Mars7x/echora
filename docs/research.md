@@ -2829,6 +2829,44 @@ the loading phase, including presents 2,704 and 3,314 where two earlier
 runs failed. A clean run cannot establish whether the fix prevented
 a failure there. Leave diagnostics off for performance comparisons.
 
+### Texture changes beside unreadable pages
+
+The upload reader fills missing pages with zeroes. The cache check
+used to discard an entire 64-byte sample when any of its bytes were
+unreadable. On `cd84c77`, changing the last readable byte of a four-byte
+texture starting two bytes before a gap left its fingerprint unchanged.
+
+After a failed full read of at most 16 KiB, Echora now reads only the
+requested bytes, one page fragment at a time. It hashes those bytes
+with a readability bit per 64 bytes. For larger textures, a failed
+sample straddling a page boundary retries the two parts separately.
+The regression checks both sides of a gap for six sizes from 4 bytes
+to 64 KiB. It also restores the changed byte and checks the old hash.
+
+The fully mapped AVX2 path still reads all 256 positions. For textures
+through 1 MiB, the largest offset numerator fits in 32 bits. Using that
+width reduces the arithmetic for both prefetches and reads. Here are
+median ns per check in an optimized standalone harness compiled from
+the two sampling functions with release dependencies. Eight pairs
+alternated order on one CPU. Each run used the [manual benchmark's](development.md#testing-texture-cache-checks)
+nine passes of 2,048 live or 128 checked reads.
+
+| Storage | Size | Previous ns | Revised ns |
+| --- | ---: | ---: | ---: |
+| Live | 4 KiB | 144 | 145.5 |
+| Live | 16 KiB | 482 | 479.5 |
+| Live | 64 KiB | 685 | 672.5 |
+| Live | 128 KiB | 707 | 697.5 |
+| Live | 1 MiB | 713 | 703 |
+| Half missing | 64 B | 5,792.5 | 66 |
+| Half missing | 4 KiB | 3,469 | 165 |
+| Half missing | 16 KiB | 3,440 | 561 |
+
+The large savings apply to failed reads in checked memory. The
+fully mapped results are close. Neither the frequency of partial
+reads in gameplay nor a connection to a visible artifact or the Radeon
+fault has been established.
+
 ### Reading texture samples ahead on AVX2
 
 Texture binding took 4.352 ms per frame in the [forest profile](#buffer-lifetime-during-draw-preparation).

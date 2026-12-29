@@ -298,6 +298,26 @@ on a Vulkan device with buffer device addresses and shader objects.
 The vertex test compares pixels from aligned positions with those from
 an unaligned stream crossing a page. Unsupported devices can skip it.
 
+## Testing texture cache checks
+
+Run `cargo test -p echora-runtime --lib texture_sample` to check
+[changes beside unmapped pages](research.md#texture-changes-beside-unreadable-pages)
+and compare the live sampler with individual reads. To time cache
+checks without launching the game, optimize the guest memory and
+hashing code as well as the runtime.
+
+```sh
+cargo test --offline --locked \
+  --config 'profile.test.package.echora-runtime.opt-level=3' \
+  --config 'profile.test.package.echora-guest.opt-level=3' \
+  --config 'profile.test.package.twox-hash.opt-level=3' \
+  -p echora-runtime --lib texture_sample_cost -- --ignored --nocapture
+```
+
+Each row gives the memory mode, texture size in bytes and median ns
+per check. The `true` rows rotate through fully mapped live memory.
+The `false` rows use checked memory with the second half missing.
+
 ## Testing texture gathers
 
 Run `cargo test -p echora-shader --lib bindless_per_tap` with
