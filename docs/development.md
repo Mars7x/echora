@@ -396,6 +396,17 @@ Keep scheduler overrides and tracing disabled for the
 `&mut Core`. Callers that take ownership of the field can keep the box
 or move out its value with `*machine.core`.
 
+To check the deadline and tracing paths, run the following tests.
+
+```sh
+cargo test --offline --locked -p echora-runtime --lib worker_slices_and_timers
+cargo test --offline --locked -p echora-runtime --lib startup_and_recent_svc_histories
+cargo test --offline --locked -p echora-runtime --test wait_timeouts --test sync_stress --test folded_cores --test fault_hook
+```
+
+The processor query benchmark has no outstanding timers. Use the
+deadline tests to check long slices and the serial path.
+
 ## Testing worker scheduling
 
 Run `cargo test -p echora-runtime --lib worker_wakes_match` to compare

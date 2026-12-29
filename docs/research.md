@@ -1009,6 +1009,18 @@ One worker runs the serial path and never exchanges cores. It took
 18.1% with six. The change favors parallel gameplay. These timings
 do not predict the frame rate or account for Radeon stability.
 
+The default parallel slice ends after 50,000 instructions. A pending
+timer limits the interval to 100,000 instructions, so checking for one
+cannot shorten that slice. The scheduler now skips those lookups for
+short slices and still checks for expired waits at the same boundaries.
+Once the first 4,096 service calls have been recorded, only the rolling
+2,048-call history needs the event. Moving it there avoids a clone.
+
+A follow-up comparison with the boxed build found no consistent speed
+change over 12 pairs at any worker count. That test had no pending
+timers. Separate tests checked the earlier of the slice and timer
+limits, both service histories and races between signals and timeouts.
+
 ### Choosing which workers to wake
 
 After a guest thread returns to the scheduler, the worker holding the

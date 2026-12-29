@@ -2670,37 +2670,35 @@ impl Machine {
             || self.pending_thread_exit.is_some()
             || self.pending_mutex_wait.is_some()
             || self.pending_synchronization_wait.is_some();
-        // Timed waits are checked at block boundaries at least this often,
-        // and another runnable thread takes the processor after a slice.
-        let mut check_at = u64::MAX;
-        if self.synchronization_waits.has_deadline()
-            || self.mutex_waits.earliest_deadline().is_some()
-            || self.services.next_audio_deadline().is_some()
-        {
-            check_at = self
-                .core
-                .steps
-                .saturating_add(HOST_TIMER_CHECK_INSTRUCTIONS);
-        }
         // Any other runnable thread, backing off from a spin or not, gets the
         // processor back at slice ends.
         let current = self.core.current_thread_id;
-        if self.parallel
-            || (self.main_thread_state == ThreadState::Runnable
-                && self.layout.main_thread_id != current
-                && !self.running.contains(&Some(self.layout.main_thread_id)))
+        let slice = if self.parallel {
+            self.layout.parallel_slice.max(1)
+        } else if (self.main_thread_state == ThreadState::Runnable
+            && self.layout.main_thread_id != current
+            && !self.running.contains(&Some(self.layout.main_thread_id)))
             || self
                 .threads
                 .runnable_ids()
                 .any(|id| id != current && !self.running.contains(&Some(id)))
         {
-            let slice = if self.parallel {
-                self.layout.parallel_slice
-            } else {
-                self.layout.scheduler_slice
-            };
-            check_at = check_at.min(self.core.steps.saturating_add(slice.max(1)));
-        }
+            self.layout.scheduler_slice.max(1)
+        } else {
+            u64::MAX
+        };
+        // A shorter slice already reaches the host in time. Only ask
+        // about deadlines when a timer could shorten this run.
+        let interval = if slice > HOST_TIMER_CHECK_INSTRUCTIONS
+            && (self.synchronization_waits.has_deadline()
+                || self.mutex_waits.earliest_deadline().is_some()
+                || self.services.next_audio_deadline().is_some())
+        {
+            HOST_TIMER_CHECK_INSTRUCTIONS
+        } else {
+            slice
+        };
+        let check_at = self.core.steps.saturating_add(interval);
         // `attention` forces the next boundary too: one compare per block.
         self.core.host_check_at = if self.core.attention { 0 } else { check_at };
         self.core.spin_polls = 0;
@@ -3873,10 +3871,10 @@ impl Machine {
         if self.recent_svcs.len() == 2048 {
             self.recent_svcs.pop_front();
         }
-        self.recent_svcs.push_back(event.clone());
         if self.svc_trace.len() < 4096 {
-            self.svc_trace.push(event);
+            self.svc_trace.push(event.clone());
         }
+        self.recent_svcs.push_back(event);
         // ECHORA_MEMORY_LOG (debugging): each heap resize and memory
         // unmap or map, with the present it happened at (released pages
         // under a span the GPU imported keep their old contents there).
@@ -6950,6 +6948,55 @@ mod tests {
             priority,
             core,
         ]);
+    }
+
+    #[test]
+    fn worker_slices_and_timers_use_the_earlier_boundary() {
+        let mut m = thread_machine();
+        m.parallel = true;
+        m.core.steps = 72;
+        m.layout.parallel_slice = 2 * HOST_TIMER_CHECK_INSTRUCTIONS;
+        m.host_ready().unwrap();
+        assert_eq!(m.core.host_check_at, 72 + m.layout.parallel_slice);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        m.synchronization_waits
+            .begin_sleep(2, 60_000_000_000, deadline)
+            .unwrap();
+        for slice in [0, 50_000, HOST_TIMER_CHECK_INSTRUCTIONS, 200_000] {
+            m.layout.parallel_slice = slice;
+            m.host_ready().unwrap();
+            assert_eq!(
+                m.core.host_check_at,
+                72 + slice.clamp(1, HOST_TIMER_CHECK_INSTRUCTIONS)
+            );
+        }
+        m.parallel = false;
+        m.host_ready().unwrap();
+        assert_eq!(m.core.host_check_at, 72 + HOST_TIMER_CHECK_INSTRUCTIONS);
+    }
+
+    #[test]
+    fn startup_and_recent_svc_histories_keep_distinct_windows() {
+        let mut m = thread_machine();
+        for pc in 0..7000 {
+            m.core.cpu.pc = pc * 4;
+            m.svc(0x10).unwrap();
+        }
+        assert_eq!(m.svc_trace.len(), 4096);
+        assert_eq!(m.recent_svcs.len(), 2048);
+        assert!(
+            m.svc_trace
+                .iter()
+                .map(|event| event.pc)
+                .eq((0..4096).map(|i| i * 4))
+        );
+        assert!(
+            m.recent_svcs
+                .iter()
+                .map(|event| event.pc)
+                .eq((7000 - 2048..7000).map(|i| i * 4))
+        );
     }
 
     #[test]
