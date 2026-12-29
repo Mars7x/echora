@@ -130,6 +130,23 @@ struct PageMapping {
     mapped: Option<(PoolShareVersion, bool)>,
 }
 
+impl PageMapping {
+    /// An earlier owner may have rewritten a page this mapping won in
+    /// the full build. Reapply the entire mapping in registry order.
+    fn invalidate_overlap(
+        &mut self,
+        pages: &std::ops::Range<usize>,
+        modified: &[std::ops::Range<u64>],
+    ) {
+        if self.mapped.is_some()
+            && !pages.is_empty()
+            && ranges_overlap(modified, &(pages.start as u64..pages.end as u64))
+        {
+            self.mapped = None;
+        }
+    }
+}
+
 /// Both lists follow the memory-pool registry's object order. Virtual
 /// mappings within one object follow ascending offset (fixed-width hex).
 /// Merge them once to carry forward matching mappings and collect the
@@ -165,17 +182,6 @@ fn carry_page_mappings(
         }
     }
     merge_ranges(&mut cleared);
-    if !cleared.is_empty() {
-        for row in current {
-            let pages = row.pool.pages(first, count);
-            if row.mapped.is_some()
-                && !pages.is_empty()
-                && ranges_overlap(&cleared, &(pages.start as u64..pages.end as u64))
-            {
-                row.mapped = None;
-            }
-        }
-    }
     (cleared, gone)
 }
 
@@ -10218,18 +10224,24 @@ impl Nvn {
         let checked = core.memory.can_share();
         for row in &mut pools {
             let pool = row.pool;
-            let signature = self.pool_share_signature(pool.base, pool.flags);
+            let pages = pool.pages(first, count);
+            // Include both removals and all earlier writes in this build.
+            // A remap can itself overwrite the next carried mapping.
+            if let Some(changes) = &modified {
+                row.invalidate_overlap(&pages, changes);
+            }
             // Mapped with this sharing already; one with unmapped pages
             // again only when it was mapped without the guest's page table
             // to look spans up in, which this build has.
             if let Some((built, retry)) = row.mapped
-                && built == signature
                 && !(retry && checked)
+                && built == self.pool_share_signature(pool.base, pool.flags)
             {
                 continue;
             }
             // ECHORA_PAGE_TABLE_LOG (debugging): each pool mapped and why.
             if super::debug_var_os("ECHORA_PAGE_TABLE_LOG").is_some() {
+                let signature = self.pool_share_signature(pool.base, pool.flags);
                 eprintln!(
                     "page table map {pool:x?} present {} checked {checked}: was {:x?}, now {signature:x?}",
                     self.presented_frames, row.mapped
@@ -10240,12 +10252,13 @@ impl Nvn {
                 backend.stat("stat: page table pool remap attempts", 1);
                 backend.stat("stat: page table bytes considered for remapping", pool.size);
             }
-            let pages = pool.pages(first, count);
             let (complete, has_pages) = if let Some(range) = entries.get_mut(pages.clone()) {
                 range.fill(0);
                 self.map_pool_pages(core, pool, first + pages.start as u64, range)?;
-                if let Some(modified) = &mut modified {
-                    modified.push(pages.start as u64..pages.end as u64);
+                if let Some(modified) = &mut modified
+                    && !pages.is_empty()
+                {
+                    add_range(modified, pages.start as u64..pages.end as u64);
                 }
                 let complete = !range.is_empty() && !range.contains(&0);
                 (complete, complete || range.iter().any(|&entry| entry != 0))
@@ -10274,11 +10287,10 @@ impl Nvn {
             "stat: page table map microseconds",
             started.elapsed().as_micros() as u64,
         );
-        if let Some(modified) = &mut modified {
-            merge_ranges(modified);
-            if let Some(hints) = run_hints.get_mut() {
-                hints.update(&entries, PAGE_SIZE, modified);
-            }
+        if let Some(modified) = &modified
+            && let Some(hints) = run_hints.get_mut()
+        {
+            hints.update(&entries, PAGE_SIZE, modified);
         }
         let table = backend.set_page_table(
             key,
@@ -20106,10 +20118,12 @@ mod pool_tests {
             row(7, 11, 1, 9),
             row(9, 13, 1, 6),
         ];
-        assert_eq!(
-            carry_page_mappings(&old, &mut next, 10, 32),
-            (vec![1..2, 12..14, 31..32], 3)
-        );
+        let (cleared, gone) = carry_page_mappings(&old, &mut next, 10, 32);
+        assert_eq!(gone, 3);
+        assert_eq!(cleared, vec![1..2, 12..14, 31..32]);
+        for row in &mut next {
+            row.invalidate_overlap(&row.pool.pages(10, 32), &cleared);
+        }
         let got = next.iter().map(|entry| entry.mapped).collect::<Vec<_>>();
         assert_eq!(
             got,
@@ -23957,6 +23971,79 @@ mod replay_input_wait_tests {
             .state
             .insert("GpuAddress".into(), args([address, 0, 0, 0]));
         Some((nvn, memory, base, address))
+    }
+
+    #[test]
+    fn page_table_patch_matches_rebuild_across_overlapping_pools() {
+        use echora_guest::memory::{READ, STATE_NORMAL, WRITE};
+        use echora_shader_abi::PAGE_SIZE;
+        let Some((mut nvn, mut memory, base, address)) = counter_fixture(0x21) else {
+            return;
+        };
+        if !nvn.gpu.as_ref().unwrap().renderer.gpu.buffer_device_address {
+            return;
+        }
+        memory
+            .map(
+                base + 4 * PAGE_SIZE,
+                6 * PAGE_SIZE,
+                READ | WRITE,
+                STATE_NORMAL,
+                "aliases",
+            )
+            .unwrap();
+        let add = |nvn: &mut Nvn, owner: u64| {
+            let args = |x| Args {
+                x,
+                ..Default::default()
+            };
+            let storage = base + owner * 2 * PAGE_SIZE;
+            nvn.initialize(
+                owner,
+                "MemoryPool",
+                BTreeMap::from([
+                    ("Storage".into(), args([storage, 2 * PAGE_SIZE, 0, 0])),
+                    ("Flags".into(), args([0x21, 0, 0, 0])),
+                ]),
+            )
+            .unwrap();
+            let gpu = address + (owner - 2) * PAGE_SIZE;
+            nvn.objects
+                .get_mut(&owner)
+                .unwrap()
+                .state
+                .insert("GpuAddress".into(), args([gpu, 0, 0, 0]));
+        };
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        // Owner 2 replaces page 0 and touches 3's first page. Restoring
+        // owner 3 in turn touches 4's first page.
+        add(&mut nvn, 3);
+        add(&mut nvn, 4);
+        nvn.page_table(&mut core).unwrap();
+        add(&mut nvn, 2);
+        nvn.pool_epoch += 1;
+        nvn.page_table(&mut core).unwrap();
+        let backend = nvn.gpu.as_mut().unwrap();
+        let patched = backend.renderer.page_table_entries()[..4].to_vec();
+        backend.page_table = None;
+        backend.page_build = None;
+        nvn.page_table(&mut core).unwrap();
+        let renderer = &nvn.gpu.as_ref().unwrap().renderer;
+        let rebuilt = &renderer.page_table_entries()[..4];
+        for owner in 2..=4 {
+            assert_eq!(
+                rebuilt[owner - 2],
+                renderer
+                    .resident_address(base + owner as u64 * 2 * PAGE_SIZE)
+                    .unwrap()
+            );
+        }
+        assert_eq!(patched, rebuilt);
     }
 
     #[test]

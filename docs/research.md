@@ -3336,6 +3336,30 @@ had failed at 2,704 without the lookup experiment. We removed the
 experiment, kept the failed report locally and excluded that run from
 FPS comparisons.
 
+### Overlapping pools in incremental page tables
+
+On Lavapipe an incremental update gave one of four GPU pages a different
+device address from a full rebuild. Both buffers were live. A new pool
+appeared before two existing pools in registry order. Writing its pages
+overwrote an entry belonging to the next pool, whose unchanged storage
+signature let it skip remapping.
+
+The mapping loop now checks each carried pool against pages cleared or
+rewritten so far. Restoring one pool can overwrite a later pool, so each
+write extends the sorted set of changed pages. This folds the previous
+separate invalidation pass into the mapping loop. The [regression test](development.md#checking-gpu-page-mappings)
+checks the winning addresses and compares all four pages after a full
+rebuild. Whether this case occurs in the Radeon crashes is unknown.
+
+An isolated CPU timing moved one of 4,096 disjoint one-page pools to
+the adjacent page. With the middle pool moving, four runs measured
+18.60–18.81 µs before and 17.58–17.66 µs after. Each run alternated
+build order over 16 pairs, taking the median of 80 iterations per
+sample and the upper median across pairs. Moving the first or last
+pool showed more variation, including one slower run. This measures
+carrying mappings and selecting changed pages with synthetic signatures.
+It excludes driver calls, uploads and gameplay.
+
 ### Images referenced by later texture pool users
 
 An image could outlive its last explicit binding. A later batch using

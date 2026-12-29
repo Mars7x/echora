@@ -213,6 +213,12 @@ files. The two DMA tests above exercise actual imports separately.
 
 ## Checking GPU page mappings
 
+Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib page_table_patch_matches`
+on a Vulkan device with buffer device addresses. This compares a patch
+with a fresh build after adding an [overlapping pool](research.md#overlapping-pools-in-incremental-page-tables).
+Both possible addresses can be live, so a backing range check alone
+would miss a change of owner. The test skips without a suitable device.
+
 Set `ECHORA_CHECK_PAGE_TABLE=1` for a diagnostic run. After each NVN
 page table build, Echora checks every nonzero entry against the active
 resident buffers, individual imports, retained imports and packed
