@@ -2840,6 +2840,35 @@ All five runs completed without device loss, skipped GPU operations,
 stale submissions or sync timeouts. Every interval missed 16.67 ms.
 The earlier Radeon faults remain unexplained.
 
+### Sorting updated GPU pool ranges
+
+In the [forest lookup trace](#caching-gpu-address-translations), 4,518
+GPU ranges stayed constant across 15 layouts. Only the final range
+moved or disappeared. The runtime now starts with the previous order
+of registry positions, sorts those positions by current GPU address
+and uses current registry order to break ties. Already sorted inputs
+skip this step. It rebuilds the range ends and search buckets each time.
+
+The trace retained sorted ranges, so the original registry order is
+unknown. A CPU harness used both the captured order and a synthetic
+shuffle keyed by guest address. All 400,000 lookups agreed with the
+original implementation in both cases, including remaining lengths.
+The [unit test](development.md#checking-gpu-page-mappings) also checks
+duplicate starts and changes in the number of pools.
+
+| Input order | Earlier µs for 15 builds | Revised µs for 15 builds |
+| --- | ---: | ---: |
+| Sorted by GPU address | 171.82 | 173.07 |
+| Shuffled by guest address | 1,076.13 | 683.81 |
+
+Each figure is the median of five runs of 31 alternating comparisons
+in a native optimized build. Timing includes loading the ranges from
+arrays, ordering them and building the search index. It excludes pool
+enumeration and lookups. The extra range and position arrays hold
+about 177 KiB of data for 4,519 entries. The shuffled case took 36%
+less time. Sorted input changed by less than 1%. The effect on
+gameplay remains unmeasured.
+
 ### Draw setup and submission slot waits
 
 A forest control recorded 1,101,752 draws, including 652,131 that

@@ -232,6 +232,11 @@ files. The two DMA tests above exercise actual imports separately.
 
 ## Checking GPU page mappings
 
+Run `cargo test -p echora-runtime --lib pool_range_updates` to check
+[GPU address ordering](research.md#sorting-updated-gpu-pool-ranges)
+against a stable sort. Run `cargo test -p echora-runtime --lib pool_lookup_preserves`
+to verify address translation after a remap. Neither needs a GPU.
+
 Run `cargo test -p echora-runtime --lib shared_span` to check the
 [guest memory index](research.md#reusing-the-guest-memory-index).
 The refresh test checks alias priority, cache invalidation, changes to

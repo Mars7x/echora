@@ -47,7 +47,9 @@ and [copying completed reports back](docs/research.md#copying-completed-reports-
 got faster in isolated tests. [Reusing unchanged guest memory mappings](docs/research.md#reusing-the-guest-memory-index)
 cut the time to replay 400,000 recorded forest lookups from 4.38 to
 2.47 ms, including index updates. [Pool release](docs/research.md#releasing-imported-buffer-ranges)
-now keeps the surviving imports in place. Gameplay measurements are pending.
+now keeps the surviving imports in place. The [GPU address index](docs/research.md#sorting-updated-gpu-pool-ranges)
+reuses the previous sort order when rebuilding from changed pools.
+Gameplay measurements are pending.
 
 <details>
 <summary>Earlier benchmarks, rendering fixes and Radeon diagnostics</summary>

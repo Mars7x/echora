@@ -1312,10 +1312,39 @@ struct PoolRanges {
     buckets: SpanBuckets,
     epoch: Option<u64>,
     entries: Vec<PoolRange>,
+    scratch: Vec<PoolRange>,
+    order: Vec<usize>,
     page_pools: Vec<PagePool>,
     /// Largest live mirror at each base used by private GPU pages.
     resident_extents: FastMap<u64, u64>,
     private_aliases: usize,
+}
+
+impl PoolRanges {
+    fn finish_ranges(&mut self) {
+        // Pool recreation often changes just the last GPU range. Start
+        // with the previous permutation, but sort on current addresses
+        // and break ties by registry position as in a stable sort.
+        if !self.entries.is_sorted_by_key(|range| range.gpu) {
+            let count = self.entries.len();
+            if self.order.len() > count {
+                self.order.retain(|&i| i < count);
+            }
+            self.order.extend(self.order.len()..count);
+            self.order
+                .sort_unstable_by_key(|&i| (self.entries[i].gpu, i));
+            self.scratch.clear();
+            self.scratch
+                .extend(self.order.iter().map(|&i| self.entries[i]));
+            std::mem::swap(&mut self.entries, &mut self.scratch);
+        }
+        let mut end = 0;
+        for range in &mut self.entries {
+            end = end.max(range.gpu.saturating_add(range.size));
+            range.furthest_end = end;
+        }
+        self.buckets.rebuild(&self.entries, |range| range.gpu);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1341,7 +1370,7 @@ struct PagePool {
     flags: u64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct PoolRange {
     gpu: u64,
     size: u64,
@@ -8518,16 +8547,15 @@ impl Nvn {
     fn index_pool_ranges(&self, index: &mut PoolRanges) {
         use echora_shader_abi::PAGE_SIZE;
 
-        let ranges = &mut index.entries;
-        ranges.clear();
+        index.entries.clear();
         index.page_pools.clear();
         let mut add = |gpu, size, guest| {
-            ranges.push(PoolRange {
+            index.entries.push(PoolRange {
                 gpu,
                 size,
                 guest,
                 furthest_end: 0,
-            });
+            })
         };
         for (&address, &known) in &self.memory_pools {
             let Some(PoolAllocation {
@@ -8618,13 +8646,7 @@ impl Nvn {
                 }
             }
         }
-        ranges.sort_by_key(|range| range.gpu);
-        index.buckets.rebuild(ranges, |range| range.gpu);
-        let mut end = 0;
-        for range in ranges {
-            end = end.max(range.gpu.saturating_add(range.size));
-            range.furthest_end = end;
-        }
+        index.finish_ranges();
     }
 
     fn virtual_mapping_storage(&self, mapping: &Args) -> Option<std::ops::Range<u64>> {
@@ -10675,6 +10697,40 @@ mod tests {
             view.equals(end, &[0]),
             Err(Trap::MemoryFault { address, .. }) if address == end
         ));
+    }
+
+    #[test]
+    fn pool_range_updates_match_stable_sort_after_growth_removal_and_reordering() {
+        let mut index = PoolRanges::default();
+        for (pass, count) in [128, 128, 127, 33, 513, 0, 81].into_iter().enumerate() {
+            index.entries = (0..count)
+                .map(|i| {
+                    let gpu = ((i * 31 + pass as u64 * 17) % 47) * 64;
+                    PoolRange {
+                        gpu,
+                        size: i % 113 + 1,
+                        guest: 4096 * (i + 1),
+                        furthest_end: 0,
+                    }
+                })
+                .collect();
+            let mut expected: Vec<_> = index
+                .entries
+                .iter()
+                .map(|r| (r.gpu, r.size, r.guest))
+                .collect();
+            expected.sort_by_key(|entry| entry.0);
+            index.finish_ranges();
+            assert_eq!(index.entries.len(), count as usize);
+            let mut end = 0;
+            for (entry, (gpu, size, guest)) in index.entries.iter().zip(expected) {
+                end = end.max(gpu + size);
+                assert_eq!(
+                    (entry.gpu, entry.size, entry.guest, entry.furthest_end),
+                    (gpu, size, guest, end)
+                );
+            }
+        }
     }
 
     #[test]
