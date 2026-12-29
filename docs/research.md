@@ -2482,6 +2482,45 @@ the loading phase, including presents 2,704 and 3,314 where two earlier
 runs failed. A clean run cannot establish whether the fix prevented
 a failure there. Leave diagnostics off for performance comparisons.
 
+### Reading texture samples ahead on AVX2
+
+Texture binding took 4.352 ms per frame in the [forest profile](#buffer-lifetime-during-draw-preparation).
+A contiguous guest texture larger than 16 KiB is sampled in 256
+evenly spaced chunks of 64 bytes. On x86-64 with AVX2, for textures
+up to 1 MiB, we now ask the CPU to fetch the cache lines at both ends
+of a chunk 16 iterations before copying it. The last 16 copies issue
+no prefetch. All 256 offsets, the readability mask and the hash stay
+the same. The reference test compares individual reads at unaligned
+starts and at the end of the mapping, including exactly 1 MiB and
+one byte above.
+
+On the Ryzen 7 5800X3D a local harness cycled through a 256 MiB array
+of synthetic textures, rotating the order of eight variants over
+eight passes of 4,096 samples each. At 128 KiB the median copy and
+hash time fell from 1,309 to 1,120 ns. At 4 MiB it rose from 989 to
+1,087 ns, so larger strides keep the existing path. A single texture
+repeatedly read from cache also behaved differently from a rotating
+set. We measured the complete check on both saved routes.
+
+| Route | Build | FPS | p95 ms | Checks | µs/check | Replay ms/frame | Guest instructions (billions) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | Prefetch | 22.679 | 62.151 | 456,247 | 2.688 | 28.970 | 34.140 |
+| Room | Prefetch | 23.522 | 49.602 | 631,777 | 2.706 | 20.398 | 61.296 |
+| Room | Control | 23.372 | 49.895 | 637,835 | 2.747 | 20.653 | 63.677 |
+| Forest | Control | 22.028 | 64.311 | 452,100 | 2.763 | 28.736 | 38.710 |
+
+The table follows run order. Both builds include the buffer lifetime
+fix. The control used `b03fff7`. Checks averaged 2.7% less time in
+the forest and 1.5% less in the room. At the prefetch run's check
+counts those differences amount to about 0.043 and 0.016 ms per frame.
+Forest replay took slightly longer overall. Guest instruction counts
+on the busiest thread differed enough that we cannot attribute the
+FPS differences to prefetching.
+
+All four runs completed without device loss, skipped GPU operations,
+stale submissions or sync timeouts. Every measured interval exceeded
+16.67 ms. Both save checksums matched.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

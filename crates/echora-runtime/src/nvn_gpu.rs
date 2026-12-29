@@ -14915,6 +14915,16 @@ pub(super) fn texture_sample(
                     && let Ok(length) = usize::try_from(storage_size)
                     && let Some(ptr) = view.host_span(base, length)
                 {
+                    #[cfg(target_arch = "x86_64")]
+                    if length <= 1 << 20 && std::is_x86_feature_detected!("avx2") {
+                        // SAFETY: the whole range is live and separate from
+                        // scratch, and the host supports AVX2.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            gather_texture_sample(ptr, length, data);
+                        }
+                        return (seed ^ hash_bytes(data)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    }
                     return sample_into(data, seed, 0, storage_size, |offset, bytes| {
                         // SAFETY: sample_into selects offsets through length
                         // minus SAMPLE_BYTES. The entire span was checked
@@ -14937,6 +14947,42 @@ pub(super) fn texture_sample(
             }
         }
     })
+}
+
+/// Gather the same 256 chunks as sample_into. For strides up to about
+/// one page, prefetch both ends of each unaligned chunk 16 reads ahead.
+///
+/// # Safety
+/// The caller supplies a readable span of 16 KiB to 1 MiB disjoint from
+/// data and checks AVX2 support. Keep the live guest pointer raw.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+unsafe fn gather_texture_sample(ptr: *const u8, length: usize, data: &mut TextureSample) {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    const AHEAD: usize = 16;
+    let span = length - SAMPLE_BYTES;
+    let offset = |i: usize| span * i / (SAMPLE_COUNT - 1);
+    let (chunks, mask) = data.split_at_mut(SAMPLE_DATA);
+    mask.fill(u8::MAX);
+    let chunks = chunks.as_chunks_mut::<SAMPLE_BYTES>().0;
+    let mut reads = chunks.iter_mut().enumerate();
+    for (i, dst) in reads.by_ref().take(SAMPLE_COUNT - AHEAD) {
+        // SAFETY: both indices are below SAMPLE_COUNT. Even the last
+        // prefetched byte is within the checked mapping.
+        unsafe {
+            let next = ptr.add(offset(i + AHEAD));
+            _mm_prefetch(next.cast(), _MM_HINT_T0);
+            _mm_prefetch(next.add(SAMPLE_BYTES - 1).cast(), _MM_HINT_T0);
+            std::ptr::copy_nonoverlapping(ptr.add(offset(i)), dst.as_mut_ptr(), SAMPLE_BYTES);
+        }
+    }
+    for (i, dst) in reads {
+        // SAFETY: the final copy ends exactly at length.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr.add(offset(i)), dst.as_mut_ptr(), SAMPLE_BYTES);
+        }
+    }
 }
 
 fn texture_sample_seed(format: u32, [width, height, depth_or_layers]: [u32; 3]) -> u64 {
@@ -21566,9 +21612,9 @@ mod pool_tests {
         let base = 0x10000;
         let mut memory = Memory::new(1 << 39);
         memory
-            .map(base, 0x20000, READ | WRITE, STATE_NORMAL, "texture")
+            .map(base, 0x101000, READ | WRITE, STATE_NORMAL, "texture")
             .unwrap();
-        let data: Vec<_> = (0..0x20000).map(|i| (i ^ (i >> 8)) as u8).collect();
+        let data: Vec<_> = (0..0x101000).map(|i| (i ^ (i >> 8)) as u8).collect();
         memory.write(base, &data).unwrap();
         let mut view = memory.view();
         let mut cpu = echora_guest::cpu::Cpu::default();
@@ -21583,6 +21629,8 @@ mod pool_tests {
             (base + 1, 16385),
             (base + 63, 65536),
             (base + 3, 0x20000 - 3),
+            (base + 4096, 1 << 20),
+            (base + 4095, (1 << 20) + 1),
         ] {
             let expected = super::sample_chunks(seed, start, length, |address, bytes| {
                 core.memory.read(address, bytes).is_ok()
