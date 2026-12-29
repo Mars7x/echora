@@ -44,8 +44,10 @@ took 16.6% less CPU time in a test of 65,536 mixed commands.
 cut another 6.9% from replay time in a separate run of that test.
 [Recording and replaying a 16 KiB uniform update](docs/research.md#capturing-uniform-updates)
 fell from 8.32 to 1.71 µs. [Binding eight textures at once](docs/research.md#reading-deferred-binding-arrays)
-took 49 ns, down from 150 ns. The gameplay figures above predate
-these CPU tests.
+took 49 ns, down from 150 ns.
+[Recording visibility reports](docs/research.md#reusing-visible-buffers-for-counter-writes)
+took 13–19% less CPU time on software Vulkan. The gameplay figures
+above predate these CPU tests.
 
 <details>
 <summary>Earlier benchmarks, rendering fixes and Radeon diagnostics</summary>

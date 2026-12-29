@@ -12013,14 +12013,14 @@ impl Nvn {
             .resident
             .values()
             .find(|pool| pool.base <= guest && end <= pool.base + pool.size);
-        // A clean cached binding or an entire pending GPU result needs
-        // no synchronization. Ask the renderer for the live handle each
-        // time. Private aliases still need the reservation checks below.
-        if !overwritten
-            && let Some(pool) = known
+        // A full overwrite needs no previous contents. Reads still require
+        // clean cached bytes or an entire pending GPU result. Ask for the
+        // live handle each time and leave private reservations to the full path.
+        if let Some(pool) = known
             && pool.host_visible
-            && !ranges_overlap(&pool.guest_dirty, &(guest..end))
-            && (!pool.uncached || pool.gpu_covers(guest, end))
+            && (overwritten
+                || (!ranges_overlap(&pool.guest_dirty, &(guest..end))
+                    && (!pool.uncached || pool.gpu_covers(guest, end))))
             && !backend.aliased_mirrors.contains(&pool.base)
             && !self
                 .indexed_pool_ranges()
@@ -12031,6 +12031,11 @@ impl Nvn {
                     .renderer
                     .resident_binding(pool.base, guest - pool.base, length)
         {
+            if overwritten {
+                let base = pool.base;
+                let pool = self.gpu.as_mut().unwrap().resident.get_mut(&base).unwrap();
+                remove_range(&mut pool.guest_dirty, guest..end);
+            }
             return Ok(Some(binding));
         }
         let known = known.map(ResidentPool::allocation);
@@ -24654,6 +24659,43 @@ mod replay_input_wait_tests {
             eprintln!("stride {stride}: {} ns per completed batch", copies[20]);
             times.sort_unstable();
             eprintln!("stride {stride}: {} ns per reset and report", times[20]);
+        }
+    }
+
+    #[test]
+    fn repeated_report_preserves_cpu_writes_on_both_sides() {
+        for flags in [0x22, 0x24] {
+            let Some((mut nvn, mut memory, base, address)) = counter_fixture(flags) else {
+                return;
+            };
+            let mut cpu = Cpu::default();
+            let mut core = Guest {
+                cpu: &mut cpu,
+                memory: GuestMemory::Checked(&mut memory),
+                counter: None,
+            };
+            nvn.gpu_samples_reset().unwrap();
+            assert!(nvn.gpu_samples_report(&mut core, address + 16, 1).unwrap());
+            nvn.resolve_resident(&mut core, None).unwrap();
+            core.memory.write(base, &[0xab; 48]).unwrap();
+            nvn.gpu_invalidate(base..base + 48, None);
+            nvn.gpu_samples_reset().unwrap();
+            assert!(nvn.gpu_samples_report(&mut core, address + 16, 42).unwrap());
+            let pool = &nvn.gpu.as_ref().unwrap().resident[&base];
+            assert_eq!(pool.guest_dirty, [base..base + 16, base + 32..base + 16384]);
+            // A wider binding must upload both neighbors without replacing
+            // the new GPU count and timestamp with stale CPU bytes.
+            nvn.resident_pool_binding(&mut core, base, 48)
+                .unwrap()
+                .unwrap();
+            let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
+            let token = renderer.read_resident(base, 0, 48).unwrap();
+            renderer.flush().unwrap();
+            let bytes = renderer.take_reads(&[token]).remove(&token).unwrap();
+            assert_eq!(bytes[..16], [0xab; 16]);
+            assert_eq!(bytes[16..24], [0; 8]);
+            assert_eq!(bytes[24..32], 42u64.to_le_bytes());
+            assert_eq!(bytes[32..], [0xab; 16]);
         }
     }
 

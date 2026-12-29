@@ -3850,6 +3850,33 @@ checks updates before and after index invalidation, adjacent writes,
 replacement at the same address and a partial overwrite of two reports.
 The effect on gameplay remains unmeasured.
 
+### Reusing visible buffers for counter writes
+
+Each visibility report overwrites all 16 bytes of its count and
+timestamp. When a host-visible pool already has a buffer covering
+those bytes, replay now gets the live handle directly and drops only
+that interval from the pending CPU uploads. Overlapping mirrors and
+private page reservations still go through the full allocation checks.
+A [Vulkan readback test](development.md#testing-visibility-counter-order)
+checks both neighbors and the report after binding all three together.
+
+We compared the same recording benchmark against `48cca30` on Lavapipe
+with both builds pinned to the same CPU. Each row gives median ns per
+reset and report over 16 pairs in alternating order, with 41 batches
+of 512 reports per sample. Every timestamp matched. Each access pattern
+was faster in all 16 pairs.
+
+| Step | Previous ns | Revised ns |
+| ---: | ---: | ---: |
+| 1 | 93 | 75.5 |
+| 47 | 130 | 109 |
+| 511 | 141 | 122 |
+
+The separate benchmark for reading 512 conditions changed by less
+than 1% for both pending and completed reports. The recording timings
+exclude draws and GPU waits. Neither benchmark measures gameplay FPS
+or reproduces the Radeon fault.
+
 ### Binding resident visibility counters
 
 The room profile recorded 460,609 sample conditions. When a host-visible

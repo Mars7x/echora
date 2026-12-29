@@ -305,6 +305,12 @@ ECHORA_GPU=1 cargo test --offline --locked \
   -p echora-runtime --lib sample_report_cost -- --ignored --nocapture
 ```
 
+Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib repeated_report_preserves`
+to verify [repeated writes](research.md#reusing-visible-buffers-for-counter-writes)
+in cached and uncached pools. The test writes 48 bytes from the CPU,
+replaces the middle 16 with a GPU report and reads the entire binding
+back from Vulkan. It can skip when the GPU backend is unavailable.
+
 To time [visibility checks](research.md#binding-resident-visibility-counters),
 replace `sample_report_cost` with `sample_condition_cost` in the command
 above. The benchmark requires conditional rendering. Run
