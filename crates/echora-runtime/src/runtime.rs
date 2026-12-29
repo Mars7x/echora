@@ -1997,11 +1997,48 @@ impl Machine {
             .map(|(_, _, id)| id)
     }
 
+    /// Request preemptions and return the parked workers to wake before
+    /// the current worker resumes its thread.
+    fn schedule_workers(&mut self) -> u64 {
+        let waiting = self.request_preemptions();
+        if self.parked_workers == 0 || waiting == 0 {
+            return 0;
+        }
+        // Preemption already excluded the current thread and all other
+        // running threads. Only holds and placement overrides need a
+        // thread-by-thread eligibility check on each parked worker.
+        let (any, _, one, split) = Self::scheduler_flags();
+        if *any
+            || *one
+            || split.is_some()
+            || self.core_hold.iter().any(Option::is_some)
+            || crate::nvn::debug_var_os("ECHORA_CORE_MAP").is_some()
+        {
+            return self.parked_workers_with_work();
+        }
+        // Fold guest core c onto worker c % workers.
+        let workers = self.core_threads.len().max(1);
+        let mut eligible = waiting;
+        let mut rest = waiting >> workers;
+        while rest != 0 {
+            eligible |= rest;
+            rest >>= workers;
+        }
+        let mut wake = 0;
+        for (worker, thread) in self.core_threads.iter().enumerate() {
+            if thread.is_none() {
+                wake |= eligible & (1 << worker);
+            }
+        }
+        wake
+    }
+
     /// Horizon preemption across workers: a runnable thread no worker runs
     /// takes a core whose running thread has a worse priority, at that
     /// core's next block boundary. The game relies on it (a better-priority
     /// thread it wakes runs before the waker's core goes on).
-    fn request_preemptions(&mut self) {
+    /// Return the guest cores with at least one waiting thread.
+    fn request_preemptions(&mut self) -> u64 {
         self.note_core_thread();
         self.keeps_running = Some(self.core.current_thread_id);
         let priority = |machine: &Machine, id: u64| -> u8 {
@@ -2014,6 +2051,7 @@ impl Machine {
         // The best priority waiting for each application core, in one pass
         // over the threads no worker runs (a mask naming no application core
         // waits for every one of them).
+        let mut waiting = 0;
         let mut best = [u8::MAX; APPLICATION_CORE_COUNT];
         for (id, scheduling) in self.runnable_threads() {
             if self.running.contains(&Some(id)) || id == self.core.current_thread_id {
@@ -2025,6 +2063,7 @@ impl Machine {
             } else {
                 mask & APPLICATION_CORES
             };
+            waiting |= cores;
             let mut bits = cores;
             while bits != 0 {
                 let core = bits.trailing_zeros() as usize;
@@ -2032,8 +2071,8 @@ impl Machine {
                 bits &= bits - 1;
             }
         }
-        if best == [u8::MAX; APPLICATION_CORE_COUNT] {
-            return;
+        if waiting == 0 {
+            return 0;
         }
         for core in 0..self.core_threads.len() {
             // This worker's own core was just scheduled.
@@ -2063,6 +2102,7 @@ impl Machine {
                 }
             }
         }
+        waiting
     }
 
     /// Record the thread this worker runs as its guest core's last, for the
@@ -5873,12 +5913,7 @@ impl Worker {
                 }
                 match outcome {
                     Ok(()) => {
-                        machine.request_preemptions();
-                        let spare = if machine.parked_workers != 0 {
-                            machine.parked_workers_with_work()
-                        } else {
-                            0
-                        };
+                        let spare = machine.schedule_workers();
                         self.swap_out(&mut machine, true);
                         // A yield that kept this thread: the next ones for a
                         // moment return without the lock (a thread made
@@ -6993,6 +7028,81 @@ mod tests {
             assert_eq!(m.core.cpu.regs[0], 0);
         }
         handle
+    }
+
+    #[test]
+    fn worker_wakes_match_individual_scheduling_checks() {
+        let mut m = thread_machine();
+        let child = mutex_test_child(&mut m, 28, true);
+        let waiting = m.real_thread_id_for_handle(child).unwrap();
+        let child = mutex_test_child(&mut m, 29, true);
+        let other = m.real_thread_id_for_handle(child).unwrap();
+        m.worker_core = Some(0);
+        m.main_thread_affinity = (0, APPLICATION_CORES);
+        m.threads.set_affinity(other, -1, 0b10_0100).unwrap();
+        for workers in 2..=APPLICATION_CORE_COUNT {
+            m.core_threads.resize(workers, None);
+            m.core_threads[0] = Some(m.current_thread_id());
+            // Include a mask outside the application cores, eligible anywhere.
+            for mask in 1..=APPLICATION_CORES + 1 {
+                m.threads.set_affinity(waiting, -1, mask).unwrap();
+                for busy in [None, Some(other)] {
+                    m.core_threads[1] = busy;
+                    m.running[1] = busy;
+                    m.parked_workers = workers - 1 - usize::from(busy.is_some());
+                    for hold in [None, Some(waiting)] {
+                        m.core_hold[1] = hold;
+                        let wake = m.schedule_workers();
+                        assert_eq!(
+                            wake,
+                            m.parked_workers_with_work(),
+                            "workers {workers}, mask {mask:#x}, busy {busy:?}, hold {hold:?}"
+                        );
+                        assert_eq!(m.worker_core, Some(0));
+                    }
+                }
+            }
+        }
+        // No waiting threads remain, even though other workers are idle.
+        m.core_hold.fill(None);
+        m.core_threads[2] = Some(waiting);
+        m.running[2] = Some(waiting);
+        m.parked_workers = APPLICATION_CORE_COUNT - 3;
+        assert_eq!(m.schedule_workers(), 0);
+    }
+
+    #[test]
+    #[ignore = "manual worker scheduling benchmark"]
+    fn worker_scheduling_cost() {
+        let mut m = thread_machine();
+        m.worker_core = Some(0);
+        m.core_threads.resize(APPLICATION_CORE_COUNT, None);
+        m.core_threads[0] = Some(m.current_thread_id());
+        for core in 1..APPLICATION_CORE_COUNT {
+            let handle = mutex_test_child(&mut m, 28, true);
+            let id = m.real_thread_id_for_handle(handle).unwrap();
+            m.threads.set_affinity(id, core as i32, 1 << core).unwrap();
+            m.core_threads[core] = Some(id);
+            m.running[core] = Some(id);
+        }
+        for parked in 0..APPLICATION_CORE_COUNT {
+            if parked != 0 {
+                m.core_threads[parked] = None;
+                m.running[parked] = None;
+            }
+            m.parked_workers = parked;
+            let mut times = Vec::new();
+            for _ in 0..11 {
+                let start = std::time::Instant::now();
+                for _ in 0..20_000 {
+                    let wake = std::hint::black_box(&mut m).schedule_workers();
+                    assert_eq!(wake, (1 << (parked + 1)) - 2);
+                }
+                times.push(start.elapsed().as_nanos() / 20_000);
+            }
+            times.sort_unstable();
+            println!("parked {parked} ns {}", times[5]);
+        }
     }
 
     #[test]

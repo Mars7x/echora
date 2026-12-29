@@ -52,6 +52,11 @@ above predate these CPU tests.
 <details>
 <summary>Earlier benchmarks, rendering fixes and Radeon diagnostics</summary>
 
+The [guest scheduler](docs/research.md#choosing-which-workers-to-wake)
+now reuses its scan of runnable threads. In a six-worker CPU test,
+choosing which workers to wake took 43 ns instead of 155 ns with
+five idle workers and 26 ns instead of 25 ns with none idle.
+
 [Reusing unchanged index bindings and shader constants](docs/research.md#repeated-indexed-draws)
 cut the CPU time to record a repeated draw from 5.30 to 5.09 µs in a
 software Vulkan test.

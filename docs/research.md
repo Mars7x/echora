@@ -945,6 +945,35 @@ The longer run averaged 21.130 FPS with a 55.944 ms 95th percentile.
 All 1,600 intervals missed the 60 Hz budget. The ten-frame window
 checks accounting only.
 
+### Choosing which workers to wake
+
+After a guest thread returns to the scheduler, the worker holding the
+machine lock checks for higher-priority threads waiting on other cores.
+Previously it then scanned runnable threads again for each idle worker.
+It now remembers which cores have waiting threads during the priority
+check. It maps each core to its worker and removes busy workers. Core
+holds and diagnostic placement rules still use individual checks.
+
+The [CPU benchmark](development.md#testing-worker-scheduling) models six
+workers with one runnable thread pinned to each guest core. Each idle
+worker has work available. Times are median ns per decision over 15
+pairs of runs in alternating order on the same CPU. Each run takes the
+median of 11 passes of 20,000 decisions per row.
+
+| Idle workers | Separate scans | Shared scan |
+| ---: | ---: | ---: |
+| 0 | 25 | 26 |
+| 1 | 82 | 71 |
+| 2 | 95 | 64 |
+| 3 | 112 | 58 |
+| 4 | 132 | 50 |
+| 5 | 155 | 43 |
+
+With at least one idle worker the shared scan was faster in every pair.
+The test checks the wake mask and excludes actual thread wake-up, lock
+acquisition and guest execution. The number of idle workers at each
+scheduling decision in gameplay is unknown.
+
 ### Separate physical cores for guest workers
 
 On the Ryzen 7 5800X3D, the six workers previously shared a mask of

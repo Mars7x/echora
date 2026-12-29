@@ -200,6 +200,26 @@ moving scene with image capture disabled.
 | `ECHORA_PC_STACKS=LO-HI` | Record up to 16 frames per sample for guest PCs in the hexadecimal range `LO <= PC < HI`. The report lists the 32 most frequent chains in `pc_stacks`. The first two entries are the sampled PC and link register, followed by saved return addresses. |
 | `ECHORA_PC_SAMPLES_FROM=N` | Sample guest PCs and stacks only from presented frame N on. Every sixteenth host boundary contributes 16 hits. These counts do not measure elapsed time. |
 
+## Testing worker scheduling
+
+Run `cargo test -p echora-runtime --lib worker_wakes_match` to compare
+the wake mask with an individual scheduling check for every idle worker.
+Run each diagnostic placement setting in a fresh process because the
+scheduler reads some settings once at startup.
+
+For the [timing comparison](research.md#choosing-which-workers-to-wake),
+leave the scheduling overrides unset. Disable debug assertions in the
+runtime for this benchmark because they recheck the runnable list
+against the full thread table on every scan.
+
+```sh
+cargo test --offline --locked -p echora-runtime --lib \
+  --config 'profile.test.package.echora-runtime.opt-level=3' \
+  --config 'profile.test.package.echora-runtime.debug-assertions=false' \
+  --config 'profile.test.package.echora-gpu.opt-level=3' \
+  worker_scheduling_cost -- --ignored --nocapture
+```
+
 ## Timing queued bindings
 
 Run this with command logging, frame capture, timelines and NVN
