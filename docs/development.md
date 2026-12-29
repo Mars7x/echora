@@ -254,6 +254,12 @@ The benchmark discards three warmups and prints ten timings in ns for
 a complete batch. It checks the last texture, buffer and scissor values.
 For a paired comparison, pin both binaries to the same CPU, alternate
 the order of builds and compare the medians of the ten timings.
+Replace `replay_binding_cost` with `replay_vertex_binding_cost` to
+include [one vertex buffer bind per eight commands](research.md#vertex-buffer-bindings-by-stream).
+Run `cargo test -p echora-runtime --lib vertex_bindings_survive` with
+and without `ECHORA_NVN_PROFILE=1` to check that a paused queue retains
+the right vertex stream and that a zero address clears the binding.
+
 See [single-slot replay](research.md#single-slot-binding-replay) and
 [texture change tracking](research.md#tracking-texture-changes-by-stage).
 Run `cargo test -p echora-runtime --lib texture_changes_are_independent`

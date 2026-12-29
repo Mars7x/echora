@@ -10116,12 +10116,8 @@ impl Nvn {
             vertex_format(format).ok_or_else(|| format!("vertex attribute format {format}"))?;
         let stream = attribute.stream as usize;
         let offset = attribute.offset;
-        let (Some(props), Some(bind)) = (
-            streams.get(stream),
-            self.render
-                .state
-                .get(bind_key("BindVertexBuffer", None, stream as u64)),
-        ) else {
+        let (Some(props), Some(bind)) = (streams.get(stream), self.render.vertex_buffer(stream))
+        else {
             return Ok(Default::default());
         };
         if encoded.components == 0 || bind.x[2] == 0 {
@@ -14048,11 +14044,7 @@ impl Nvn {
             } else {
                 0
             };
-            let data = match self
-                .render
-                .state
-                .get(bind_key("BindVertexBuffer", None, index as u64))
-            {
+            let data = match self.render.vertex_buffer(index) {
                 Some(bind) if bind.x[3] > skip => {
                     let reach = props
                         .byte_end(vertex_end, first_instance, instances, element)
@@ -14081,12 +14073,9 @@ impl Nvn {
                 .any(|key| key == format!("{:016x}", keys.0) || key == format!("{:016x}", keys.1))
         }) {
             for index in 0..16 {
-                let (Some(bind), Some(props)) = (
-                    self.render
-                        .state
-                        .get(bind_key("BindVertexBuffer", None, index as u64)),
-                    stream_states.get(index),
-                ) else {
+                let (Some(bind), Some(props)) =
+                    (self.render.vertex_buffer(index), stream_states.get(index))
+                else {
                     continue;
                 };
                 let stride = value(props, "Stride");
@@ -19919,6 +19908,80 @@ mod pool_tests {
     use crate::nvn::{Args, Command, Guest, GuestMemory};
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    #[test]
+    fn vertex_bindings_survive_queue_switches_and_replay_pauses() {
+        use crate::nvn::{QueueItem, ReplayBudget};
+        let mut cpu = echora_guest::cpu::Cpu::default();
+        let mut memory = echora_guest::memory::Memory::new(1 << 39);
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut nvn = Nvn::default();
+        let bind = |slot, address| Command {
+            name: "nvnCommandBufferBindVertexBuffer",
+            x: [1, slot, address, 128, 42, 73, 0, 0],
+            v: [0; 8],
+            captured: Vec::new(),
+            states: Default::default(),
+        };
+        let attribute = super::ParsedAttribute {
+            stream: 2,
+            offset: 12,
+            format: 10,
+        };
+        let streams = [super::ParsedStream {
+            stride: 16,
+            divisor: 3,
+        }; 3];
+        let fetch = |nvn: &Nvn| nvn.fetch_entry(&attribute, &streams).unwrap();
+        nvn.pending
+            .entry(1)
+            .or_default()
+            .push_back(QueueItem::List {
+                commands: Arc::new(vec![bind(2, 0x2000), bind(128, 0x5000), bind(2, 0)]),
+                next: 0,
+                descriptor_epoch: 8,
+                submission: 4,
+            });
+        nvn.replay_budget = Some(ReplayBudget::new(2, false));
+        nvn.pump_queues(&mut guest).unwrap();
+        assert!(nvn.replay_paused());
+        let entry = fetch(&nvn);
+        assert_eq!(
+            (entry.address, entry.size, entry.stride, entry.divisor),
+            (0x200c, 116, 16, 3)
+        );
+        assert_eq!(nvn.render.descriptor_epoch, Some(8));
+        assert!(nvn.render.vertex_buffer(1).is_none());
+        let snapshot = nvn.render.clone();
+        nvn.switch_render_queue(2, &mut guest).unwrap();
+        assert_eq!(fetch(&nvn).address, 0);
+        nvn.execute_command(&bind(2, 0x3000), &mut guest).unwrap();
+        assert_eq!(fetch(&nvn).address, 0x300c);
+        nvn.replay_budget = None;
+        nvn.pump_queues(&mut guest).unwrap();
+        assert_eq!(fetch(&nvn).address, 0);
+        assert_eq!(nvn.render.vertex_buffer(2).unwrap().x[2], 0);
+        assert_eq!(snapshot.vertex_buffer(2).unwrap().x[2], 0x2000);
+        let mut dump: Vec<_> = nvn
+            .render
+            .named_bindings()
+            .map(|(key, args)| (key, args.x))
+            .collect();
+        dump.sort_unstable();
+        assert_eq!(
+            dump,
+            [
+                ("BindVertexBuffer/128", [1, 128, 0x5000, 128, 42, 73]),
+                ("BindVertexBuffer/2", [1, 2, 0, 128, 42, 73]),
+            ]
+        );
+        nvn.switch_render_queue(2, &mut guest).unwrap();
+        assert_eq!(fetch(&nvn).address, 0x300c);
+    }
 
     #[test]
     fn storage_layout_tracks_array_layers_and_reused_handles() {

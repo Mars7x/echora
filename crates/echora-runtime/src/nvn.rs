@@ -1445,6 +1445,8 @@ pub struct RenderState {
     pub bound_textures: TextureBindings,
     bound_uniforms: StageBindings<BindingArgs>,
     bound_storage: StageBindings<BindingArgs>,
+    /// Vertex streams have one slot namespace shared by all stages.
+    bound_vertices: StageBindings<BindingArgs, 1>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1485,6 +1487,7 @@ enum SlotBinding {
     Texture,
     Uniform,
     Storage,
+    Vertex,
 }
 
 impl SlotBinding {
@@ -1493,6 +1496,7 @@ impl SlotBinding {
             "BindTexture" => Some(Self::Texture),
             "BindUniformBuffer" => Some(Self::Uniform),
             "BindStorageBuffer" => Some(Self::Storage),
+            "BindVertexBuffer" => Some(Self::Vertex),
             _ => None,
         }
     }
@@ -1531,21 +1535,21 @@ impl StageChanges {
 
 /// Resource bindings indexed by stage and slot.
 #[derive(Clone, Debug)]
-pub struct StageBindings<T> {
-    stages: [Vec<Option<T>>; INLINE_STAGES],
+pub struct StageBindings<T, const N: usize = INLINE_STAGES> {
+    stages: [Vec<Option<T>>; N],
     extended: BTreeMap<(u64, u64), T>,
 }
 
-impl<T> Default for StageBindings<T> {
+impl<T, const N: usize> Default for StageBindings<T, N> {
     fn default() -> Self {
         Self {
-            stages: Default::default(),
+            stages: std::array::from_fn(|_| Vec::new()),
             extended: BTreeMap::new(),
         }
     }
 }
 
-impl<T> StageBindings<T> {
+impl<T, const N: usize> StageBindings<T, N> {
     /// Match the range of cached command state keys.
     const SLOTS: u64 = 128;
 
@@ -1673,11 +1677,20 @@ impl RenderState {
         })
     }
 
+    fn vertex_buffer(&self, stream: usize) -> Option<&BindingArgs> {
+        self.bound_vertices.get(0, stream as u64)
+    }
+
     fn named_bindings(&self) -> impl Iterator<Item = (&'static str, BindingArgs)> {
         self.state
             .iter()
             .filter(|(key, _)| key.contains('/'))
             .map(|(&key, bind)| (key, BindingArgs::from_command(bind)))
+            .chain(
+                self.bound_vertices.iter().map(|((_, slot), &bind)| {
+                    (gpu::bind_key("BindVertexBuffer", None, slot), bind)
+                }),
+            )
             .chain(
                 self.bound_textures
                     .iter()
@@ -6518,6 +6531,9 @@ impl Nvn {
     #[inline]
     fn bind_slot(&mut self, binding: SlotBinding, args: BindingArgs, log: bool) {
         match binding {
+            SlotBinding::Vertex => {
+                self.render.bound_vertices.insert((0, args.x[1]), args);
+            }
             SlotBinding::Texture => {
                 let [_, stage, slot, handle, a, b] = args.x;
                 self.bind_texture(stage, slot, [handle, a, b]);
@@ -7387,7 +7403,6 @@ impl Nvn {
                         "BindImage" | "BindSeparateTexture" | "BindSeparateSampler" => {
                             gpu::bind_key(rest, Some(command.x[1]), command.x[2])
                         }
-                        "BindVertexBuffer" => gpu::bind_key(rest, None, command.x[1]),
                         "BindPolygonState"
                         | "BindDepthStencilState"
                         | "BindMultisampleState"
@@ -15305,6 +15320,16 @@ mod tests {
     #[test]
     #[ignore = "manual queue replay benchmark"]
     fn replay_binding_cost() {
+        measure_binding_replay(false);
+    }
+
+    #[test]
+    #[ignore = "manual queue replay benchmark with vertex buffers"]
+    fn replay_vertex_binding_cost() {
+        measure_binding_replay(true);
+    }
+
+    fn measure_binding_replay(vertices: bool) {
         let mut cpu = Cpu::default();
         let mut memory = Memory::new(1 << 39);
         let mut guest = Guest {
@@ -15319,6 +15344,7 @@ mod tests {
                     (0..128)
                         .map(|i| Command {
                             name: match i % 8 {
+                                5 if vertices => "nvnCommandBufferBindVertexBuffer",
                                 0 | 3 | 5 => "nvnCommandBufferBindTexture",
                                 1 | 2 | 6 => "nvnCommandBufferBindUniformBuffer",
                                 4 => "nvnCommandBufferBindStorageBuffer",
@@ -15353,7 +15379,19 @@ mod tests {
             }
             let elapsed = start.elapsed();
             assert_eq!(nvn.render.scissor, Some([1, 15, 65535, 16]));
-            assert_eq!(nvn.render.bound_textures.get(1, 15), Some(&[65533, 16, 0]));
+            let texture = if vertices { 65531 } else { 65533 };
+            assert_eq!(
+                nvn.render.bound_textures.get(1, 15),
+                Some(&[texture, 16, 0])
+            );
+            if vertices {
+                let (_, bind) = nvn
+                    .render
+                    .named_bindings()
+                    .find(|(name, _)| *name == "BindVertexBuffer/1")
+                    .unwrap();
+                assert_eq!(bind.x, [0, 1, 15, 65533, 16, 0]);
+            }
             assert_eq!(nvn.render.bound_uniforms.get(1, 15).unwrap().x[3], 65534);
             assert_eq!(nvn.render.bound_storage.get(1, 15).unwrap().x[3], 65532);
             if pass > 2 {

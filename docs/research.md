@@ -2074,6 +2074,37 @@ per-run medians fell from 1.194 to 0.996 ms per batch, with the revised
 path faster in every pair. The benchmark excludes draws and GPU waits.
 Gameplay FPS remains unmeasured on this build.
 
+### Vertex buffer bindings by stream
+
+Two saved replay profiles counted 824,708 vertex buffer binds in
+20,719,129 commands in the forest and 1,095,253 in 32,121,178 commands
+in the starting room. Each bind cloned a command into a map. Draws
+looked up a string key for each stream or each pulled attribute.
+
+The queue now keeps the six integer arguments used by draws and
+diagnostic dumps in a table indexed by stream. Slots 0 through 127
+use a vector that grows on demand. Larger slot numbers use a sparse
+map. The stream table belongs to the queue's render state. A regression
+test pauses replay after two commands, switches queues, checks the
+attribute address and extent, then resumes with an explicit zero
+binding. It checks the saved state and dump arguments for both a
+normal slot and slot 128.
+
+We compared the [queued binding tests](development.md#timing-queued-bindings)
+with `57b091d` on the same CPU over 20 pairs in alternating order.
+Each entry is the median of 20 runs, each using ten timed batches of
+65,536 commands after three warmups. The vertex variant replaces the
+third texture bind in each group of eight with a vertex buffer bind.
+
+| Batch | Previous ms | Revised ms | Faster pairs |
+| --- | ---: | ---: | ---: |
+| 8,192 vertex binds | 1.305 | 0.925 | 20 of 20 |
+| Original mix without vertex binds | 0.953 | 0.949 | 13 of 20 |
+
+Vertex binds make up 12.5% of the first test and about 3–4% of the
+saved profiles. Neither test includes draw execution or GPU waits.
+The effect on frame time and Radeon stability remains unmeasured.
+
 ### Tracking texture changes by stage
 
 A texture handle change tells replay to rebuild the cached texture pool

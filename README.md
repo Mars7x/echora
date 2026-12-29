@@ -68,6 +68,11 @@ now reuses its scan of runnable threads. In a six-worker CPU test,
 choosing which workers to wake took 43 ns instead of 155 ns with
 five idle workers and 26 ns instead of 25 ns with none idle.
 
+[Indexing vertex buffers by stream](docs/research.md#vertex-buffer-bindings-by-stream)
+cut replay time from 1.305 to 0.925 ms in a CPU test with 8,192 vertex
+buffer binds among 65,536 commands. The saved routes use fewer vertex
+binds per command.
+
 [Reusing unchanged index bindings and shader constants](docs/research.md#repeated-indexed-draws)
 cut the CPU time to record a repeated draw from 5.30 to 5.09 µs in a
 software Vulkan test.
