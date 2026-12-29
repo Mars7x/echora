@@ -218,6 +218,15 @@ Run `cargo test -p echora-runtime --lib replay_resumes_mixed_bindings`
 with and without `ECHORA_NVN_PROFILE=1` to check both execution paths
 with a two-command budget.
 
+To measure [deferred texture arrays](research.md#reading-deferred-binding-arrays),
+substitute `deferred_texture_cost` for `replay_binding_cost`. It prints
+the mean ns per command over 32,768 changes at each array size.
+Run `cargo test -p echora-runtime --lib array_bindings_read_all` to
+check capture timing, unreadable arrays and the 32-slot limit. With
+Vulkan available, `ECHORA_GPU=1 cargo test -p echora-runtime --lib deferred_texture_bind_reads`
+checks that two GPU-written handles reach the right slots while the
+next handle stays on the GPU.
+
 ## Testing uniform updates
 
 Run `cargo test -p echora-runtime --lib uniform_update` to check the

@@ -90,6 +90,18 @@ impl GuestMemory<'_> {
         Ok(u32::from_le_bytes(bytes))
     }
 
+    /// Read one complete binding array before changing any slots.
+    fn read_words(&self, address: u64, words: &mut [u64]) -> Result<(), Trap> {
+        if !words.is_empty() {
+            self.read(address, bytemuck::cast_slice_mut(words))?;
+            #[cfg(target_endian = "big")]
+            for word in words {
+                *word = u64::from_le(*word);
+            }
+        }
+        Ok(())
+    }
+
     pub fn read_u64(&self, address: u64) -> Result<u64, Trap> {
         let mut bytes = [0; 8];
         self.read(address, &mut bytes)?;
@@ -1543,6 +1555,30 @@ impl<T> StageBindings<T> {
 }
 
 impl TextureBindings {
+    /// Replace one consecutive run, counting only handles that changed.
+    fn bind_handles(&mut self, stage: u64, first: u64, handles: &[u64]) -> u64 {
+        let mut changed = 0;
+        if stage < self.stages.len() as u64
+            && first.saturating_add(handles.len() as u64) <= Self::SLOTS
+        {
+            let slots = &mut self.stages[stage as usize];
+            let end = first as usize + handles.len();
+            if end > slots.len() {
+                slots.resize(end, None);
+            }
+            for (slot, &handle) in slots[first as usize..end].iter_mut().zip(handles) {
+                let old = slot.replace([handle, 0, 0]);
+                changed += u64::from(old.is_none_or(|args| args[0] != handle));
+            }
+        } else {
+            for (i, &handle) in handles.iter().enumerate() {
+                let old = self.insert((stage, first + i as u64), [handle, 0, 0]);
+                changed += u64::from(old.is_none_or(|args| args[0] != handle));
+            }
+        }
+        changed
+    }
+
     fn handle(&self, stage: u64, slot: u64) -> Option<&u64> {
         self.get(stage, slot).map(|args| &args[0])
     }
@@ -6515,6 +6551,81 @@ impl Nvn {
         }
     }
 
+    fn bind_array(
+        &mut self,
+        command: &Command,
+        core: &mut Guest,
+        rest: &str,
+        single: &'static str,
+        words: usize,
+    ) -> Result<(), Trap> {
+        let pc = core.cpu.pc;
+        let stop = |message: String| Trap::UnsupportedService {
+            pc,
+            service: "nvn".into(),
+            command_id: None,
+            message: format!("executing {}: {message}", command.name),
+        };
+        let count = (command.x[3] as usize).min(MAX_ARRAY_BINDINGS);
+        if count == 0 {
+            return Ok(());
+        }
+        command.x[2]
+            .checked_add(count as u64 - 1)
+            .ok_or_else(|| stop(format!("{rest} slot overflow")))?;
+        let length = count * words;
+        // At most two words (address and size) per binding.
+        let mut scratch;
+        let values = if rest.ends_with("Deferred") {
+            self.resolve_draw_input(core, command.x[4], (length * 8) as u64)
+                .map_err(stop)?;
+            scratch = [0u64; MAX_ARRAY_BINDINGS * 2];
+            core.memory
+                .read_words(command.x[4], &mut scratch[..length])?;
+            &scratch[..length]
+        } else {
+            command
+                .captured
+                .get(..length)
+                .ok_or_else(|| stop(format!("incomplete {rest} array")))?
+        };
+        if single == "BindTexture" {
+            let stage = command.x[1];
+            let changed = self
+                .render
+                .bound_textures
+                .bind_handles(stage, command.x[2], values);
+            if changed != 0 {
+                *self.stage_binds.entry(stage).or_default() += changed;
+            }
+            return Ok(());
+        }
+        let unpooled_log = command_switches().unpooled_log;
+        for (index, value) in values.chunks_exact(words).enumerate() {
+            let slot = command.x[2] + index as u64;
+            // Built directly: a clone would copy the whole
+            // captured array per slot only to drop it.
+            if words == 2 {
+                let bind = BindingArgs {
+                    x: [command.x[0], command.x[1], slot, value[0], value[1], 0],
+                };
+                self.bind_buffer(rest, single == "BindUniformBuffer", bind, unpooled_log);
+                continue;
+            }
+            let bind = Command {
+                name: "nvnCommandBufferBindImage",
+                x: [command.x[0], command.x[1], slot, value[0], 0, 0, 0, 0],
+                v: command.v,
+                captured: Vec::new(),
+                states: command.states.clone(),
+            };
+            self.render
+                .state
+                .insert(gpu::bind_key(single, Some(command.x[1]), slot), bind);
+        }
+        Ok(())
+    }
+
     fn execute_other(&mut self, command: &Command, core: &mut Guest) -> Result<(), Trap> {
         match command.name {
             "nvnCommandBufferSetRenderEnable" => {
@@ -7208,51 +7319,7 @@ impl Nvn {
                     eprintln!("{line}");
                 }
                 if let Some((single, words)) = plural_bind(rest) {
-                    let count = (command.x[3] as usize).min(32);
-                    let values = if rest.ends_with("Deferred") {
-                        // Deferred bindings read the array in queue order.
-                        self.resolve_draw_input(core, command.x[4], (count * words * 8) as u64)
-                            .map_err(stop)?;
-                        let mut values = Vec::with_capacity(count * words);
-                        for index in 0..(count * words) as u64 {
-                            values.push(core.memory.read_u64(command.x[4] + index * 8)?);
-                        }
-                        std::borrow::Cow::Owned(values)
-                    } else {
-                        std::borrow::Cow::Borrowed(command.captured.as_slice())
-                    };
-                    for (index, value) in values.chunks(words).take(count).enumerate() {
-                        let slot = command.x[2] + index as u64;
-                        // Built directly: a clone would copy the whole
-                        // captured array per slot only to drop it.
-                        if words == 2 {
-                            let bind = BindingArgs {
-                                x: [command.x[0], command.x[1], slot, value[0], value[1], 0],
-                            };
-                            self.bind_buffer(
-                                rest,
-                                single == "BindUniformBuffer",
-                                bind,
-                                command_switches().unpooled_log,
-                            );
-                            continue;
-                        }
-                        if single == "BindTexture" {
-                            self.bind_texture(command.x[1], slot, [value[0], 0, 0]);
-                            continue;
-                        }
-                        let bind = Command {
-                            name: "nvnCommandBufferBindImage",
-                            x: [command.x[0], command.x[1], slot, value[0], 0, 0, 0, 0],
-                            v: command.v,
-                            captured: Vec::new(),
-                            states: command.states.clone(),
-                        };
-                        self.render
-                            .state
-                            .insert(gpu::bind_key(single, Some(command.x[1]), slot), bind);
-                    }
-                    return Ok(());
+                    return self.bind_array(command, core, rest, single, words);
                 }
                 // nvnCommandBufferBarrier(cmd, NVNbarrierBits): draws in an
                 // open pass and the work before have no ordering of their
@@ -10343,6 +10410,8 @@ pub(crate) fn program_key(bit: u32) -> &'static str {
     KEYS[bit as usize]
 }
 
+const MAX_ARRAY_BINDINGS: usize = 32;
+
 fn plural_bind(rest: &str) -> Option<(&'static str, usize)> {
     // strip_suffix, not trim_end_matches: this runs for every replayed
     // command, and a &str pattern search sets up a searcher per call.
@@ -10358,21 +10427,17 @@ fn plural_bind(rest: &str) -> Option<(&'static str, usize)> {
 /// Data NVN reads through pointer arguments when a command is recorded.
 fn capture(command: &mut Command, core: &Guest) -> Result<(), Trap> {
     let read_u64s = |address: u64, count: usize| -> Result<Vec<u64>, Trap> {
-        (0..count as u64)
-            .map(|index| {
-                if address == 0 {
-                    Ok(0)
-                } else {
-                    core.memory.read_u64(address + index * 8)
-                }
-            })
-            .collect()
+        let mut values = vec![0; count];
+        if address != 0 {
+            core.memory.read_words(address, &mut values)?;
+        }
+        Ok(values)
     };
     // Plural binds read their array at record time (Deferred ones when the
     // work runs).
     let rest = without_prefix(&command.name, "nvnCommandBuffer");
     if let Some((_, words)) = plural_bind(rest).filter(|_| !rest.ends_with("Deferred")) {
-        let count = (command.x[3] as usize).min(32);
+        let count = (command.x[3] as usize).min(MAX_ARRAY_BINDINGS);
         command.captured = read_u64s(command.x[4], count * words)?;
         return Ok(());
     }
@@ -14468,6 +14533,114 @@ mod tests {
                 assert!(nvn.execute_command(&update, &mut core).is_err());
             }
         }
+    }
+
+    #[test]
+    #[ignore = "manual deferred texture binding benchmark"]
+    fn deferred_texture_cost() {
+        let base = 0x10_0000;
+        let mut memory = Memory::new(1 << 39);
+        memory
+            .map(base, 0x2000, READ | WRITE, STATE_NORMAL, "deferred")
+            .unwrap();
+        let mut cpu = Cpu::default();
+        let mut view = memory.view();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::View(&mut view),
+            counter: None,
+        };
+        let mut nvn = Nvn {
+            gpu_checked: true,
+            ..Default::default()
+        };
+        for i in 0..64 {
+            guest.memory.write_u64(base + i * 8, i + 100).unwrap();
+        }
+        for count in [1, 4, 8, 16, 32] {
+            let mut command = Command {
+                name: "nvnCommandBufferBindTexturesDeferred",
+                x: [0, 1, 0, count, base, 0, 0, 0],
+                v: [0; 8],
+                captured: Vec::new(),
+                states: Default::default(),
+            };
+            let start = std::time::Instant::now();
+            for i in 0..32768 {
+                command.x[4] = base + (i % 2) * 256;
+                nvn.execute_command(&command, &mut guest).unwrap();
+            }
+            println!("deferred {count} ns {}", start.elapsed().as_nanos() / 32768);
+            assert_eq!(
+                nvn.render.bound_textures.handle(1, count - 1),
+                Some(&(131 + count))
+            );
+        }
+    }
+
+    #[test]
+    fn array_bindings_read_all_words_before_changing_slots() {
+        let mut memory = Memory::new(1 << 39);
+        let base = 0x10_0000;
+        memory
+            .map(base, 8192, READ | WRITE, STATE_NORMAL, "bindings")
+            .unwrap();
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut nvn = Nvn::default();
+        let address = base + 4093;
+        let handles = [0u64, 12, 13, 14];
+        core.memory
+            .write(address, handles.map(u64::to_le_bytes).as_flattened())
+            .unwrap();
+        let mut command = Command {
+            name: "nvnCommandBufferBindTextures",
+            x: [0, 1, 2, 4, address, 0, 0, 0],
+            v: [0; 8],
+            captured: Vec::new(),
+            states: Default::default(),
+        };
+        capture(&mut command, &core).unwrap();
+        core.memory.write_u64(address + 8, 99).unwrap();
+        nvn.execute_command(&command, &mut core).unwrap();
+        assert_eq!(nvn.render.bound_textures.handle(1, 3), Some(&12));
+        assert_eq!(nvn.stage_binds[&1], 4);
+        command.captured.pop();
+        assert!(nvn.execute_command(&command, &mut core).is_err());
+        command.name = "nvnCommandBufferBindTexturesDeferred";
+        nvn.execute_command(&command, &mut core).unwrap();
+        nvn.execute_command(&command, &mut core).unwrap();
+        assert_eq!(nvn.render.bound_textures.handle(1, 3), Some(&99));
+        assert_eq!(nvn.stage_binds[&1], 5);
+        command.x[4] = base + 8192 - 24;
+        assert!(nvn.execute_command(&command, &mut core).is_err());
+        assert_eq!(
+            nvn.render.bound_textures.handles(1).collect::<Vec<_>>(),
+            [0, 99, 13, 14]
+        );
+        assert_eq!(nvn.stage_binds[&1], 5);
+        command.x[3] = 0;
+        command.x[4] = u64::MAX;
+        nvn.execute_command(&command, &mut core).unwrap();
+
+        // Two words per buffer. The last pair ends exactly at the mapping boundary.
+        command.name = "nvnCommandBufferBindStorageBuffersDeferred";
+        command.x[3] = 33;
+        command.x[4] = base + 8192 - 512;
+        core.memory.write_u64(base + 8192 - 16, 0x1234).unwrap();
+        core.memory.write_u64(base + 8192 - 8, 0x56).unwrap();
+        nvn.execute_command(&command, &mut core).unwrap();
+        assert_eq!(
+            nvn.render.bound_storage.get(1, 33).unwrap().x[3..5],
+            [0x1234, 0x56]
+        );
+        assert!(nvn.render.bound_storage.get(1, 34).is_none());
+        command.x[2] = u64::MAX;
+        assert!(nvn.execute_command(&command, &mut core).is_err());
     }
 
     #[test]

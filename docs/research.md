@@ -1986,6 +1986,33 @@ per-run medians fell from 1.194 to 0.996 ms per batch, with the revised
 path faster in every pair. The benchmark excludes draws and GPU waits.
 Gameplay FPS remains unmeasured on this build.
 
+### Reading deferred binding arrays
+
+The forest and room profiles above counted 1,134,113 and 1,892,064
+`BindTexturesDeferred` commands. Replay now waits for the requested
+range, reads the whole array into space for up to 64 words and then
+updates the slots. The common case checks the slot bounds once and
+counts changed handles with one update per stage. Arrays that cross
+slot 127 still use the extended slot map. Immediate commands retain
+the values copied at recording time.
+
+The [CPU benchmark](development.md#timing-queued-bindings) alternates
+two arrays of different handles in a live guest view. Each row gives
+median ns per command over 21 pairs with alternating build order.
+
+| Handles | Previous ns | Revised ns | Faster pairs |
+| ---: | ---: | ---: | ---: |
+| 1 | 58 | 48 | 20 |
+| 4 | 94 | 46 | 21 |
+| 8 | 150 | 49 | 21 |
+| 16 | 269 | 55 | 21 |
+| 32 | 494 | 69 | 21 |
+
+This isolates command execution with no pending GPU writes. The
+profiles do not give the array lengths or the fraction of handles
+that change in gameplay. A separate Vulkan test reads two distinct
+handles from a pending buffer and leaves a third pending.
+
 ### Capturing uniform updates
 
 One forest profile recorded 64,732 `UpdateUniformBuffer` calls.

@@ -23328,7 +23328,13 @@ mod pool_tests {
         backend.renderer.resident_buffer(base, size).unwrap();
         backend
             .renderer
-            .upload_resident(base, 0, &[handle.to_le_bytes(); 2].concat())
+            .upload_resident(
+                base,
+                0,
+                &[handle, handle + 1, handle + 2]
+                    .map(u64::to_le_bytes)
+                    .as_flattened(),
+            )
             .unwrap();
         backend.resident.insert(
             base,
@@ -23339,7 +23345,7 @@ mod pool_tests {
                 host_visible: true,
                 reports: Default::default(),
                 guest_dirty: Vec::new(),
-                gpu_dirty: std::iter::once(base..base + 16).collect(),
+                gpu_dirty: std::iter::once(base..base + 24).collect(),
             },
         );
         let mut nvn = Nvn {
@@ -23366,7 +23372,7 @@ mod pool_tests {
         nvn.execute(
             &Command {
                 name: "nvnCommandBufferBindTexturesDeferred",
-                x: [0, 0, 1, 1, base, 0, 0, 0],
+                x: [0, 0, 1, 2, base, 0, 0, 0],
                 v: [0; 8],
                 captured: Vec::new(),
                 states: Default::default(),
@@ -23376,12 +23382,13 @@ mod pool_tests {
         .unwrap();
 
         assert_eq!(nvn.render.bound_textures.handle(0, 1), Some(&handle));
-        assert_eq!(core.memory.read_u64(base + 8).unwrap(), 0);
+        assert_eq!(nvn.render.bound_textures.handle(0, 2), Some(&(handle + 1)));
+        assert_eq!(core.memory.read_u64(base + 16).unwrap(), 0);
         assert!(
             nvn.gpu
                 .as_ref()
                 .unwrap()
-                .resident_writes_pending(&(base + 8..base + 16))
+                .resident_writes_pending(&(base + 16..base + 24))
         );
     }
 
