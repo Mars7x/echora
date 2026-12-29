@@ -133,7 +133,9 @@ cargo test --offline --locked --config 'profile.test.package.echora-runtime.opt-
 ```
 
 Run `cargo test -p echora-runtime --lib vertex_layouts_reuse` to check
-snapshot changes, eviction, rebinding and unbinding. The test
+snapshot changes, eviction, rebinding and unbinding. It holds layouts
+through two cache clears, checks that spare allocations release their
+snapshots and verifies the combined 128-slot limit. The test
 `all_vertex_format_codes_match_the_decoder` checks the decoded format and
 cached shader encoding for all 1,024 codes. It also checks that the
 decoder rejects two out-of-range codes.

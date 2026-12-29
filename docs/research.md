@@ -1853,6 +1853,33 @@ through 256 layouts repeatedly clears the 128-entry cache and took
 this shader only reads three. The test excludes rendering and cannot
 measure the overall FPS change.
 
+### Recycling evicted vertex layouts
+
+When the 128-entry layout cache fills, replay releases the snapshots and
+keeps the storage for layouts with no other readers. It clears and refills
+the attribute and stream arrays on reuse. Draws that still hold a layout
+keep their original data. Live entries and spare allocations together
+stay within the same 128-slot limit.
+
+We repeated the [layout benchmark](development.md#timing-vertex-layout-setup)
+against `019b925` in 12 alternating pairs on one CPU. The table gives
+median nanoseconds per draw. Precomputing the 1,024 shader format codes
+in a separate experiment saved only 1.9% in the 256-layout case, so we
+kept the existing encoding path.
+
+| Layouts | Consecutive draws per layout | Previous ns | Recycled ns |
+| ---: | ---: | ---: | ---: |
+| 1 | 1 | 23.83 | 24.29 |
+| 8 | 3 | 23.63 | 23.69 |
+| 8 | 1 | 23.67 | 23.53 |
+| 48 | 1 | 24.32 | 24.25 |
+| 256 | 1 | 341.65 | 274.86 |
+
+The median paired reduction was 19.2% with 256 layouts. All smaller
+sets changed by less than half a nanosecond per draw. This addresses
+the earlier slowdown under repeated eviction. The captured forest frame
+fits in the cache, so this test gives no evidence of a gameplay FPS gain.
+
 ### Reusing vertex uploads
 
 When two draws use identical vertex fetch entries, the renderer now

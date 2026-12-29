@@ -16295,6 +16295,7 @@ mod vertex_stream_range_tests {
 #[derive(Debug, Default)]
 pub(super) struct VertexLayouts {
     entries: HashMap<(usize, usize), Arc<ParsedVertexState>>,
+    spare: Vec<Arc<ParsedVertexState>>,
 }
 
 impl VertexLayouts {
@@ -16312,39 +16313,44 @@ impl VertexLayouts {
         // Match the recording worker's cache limit. Different workers can
         // record different snapshots even for the same guest bytes.
         if self.entries.len() == 128 {
-            self.entries.clear();
+            // Release snapshots at eviction. Only recycle layouts that
+            // have no other readers, including draws still in progress.
+            for (_, mut layout) in self.entries.drain() {
+                if let Some(state) = Arc::get_mut(&mut layout) {
+                    state.snapshots = Default::default();
+                    self.spare.push(layout);
+                }
+            }
         }
         let value = |props: &BTreeMap<String, super::Args>, key: &str| {
             props.get(key).map_or(0, |args| args.x[0])
         };
-        let parsed = Arc::new(ParsedVertexState {
-            snapshots: (attributes.clone(), streams.clone()),
-            attributes: attributes
-                .iter()
-                .map(|props| {
-                    let format = props.get("Format");
-                    ParsedAttribute::new(
-                        format.map_or(0, |args| args.x[0] as u32),
-                        value(props, "StreamIndex"),
-                        format.map_or(0, |args| args.x[1]),
-                    )
-                })
-                .collect(),
-            streams: streams
-                .iter()
-                .map(|props| ParsedStream {
-                    stride: value(props, "Stride"),
-                    divisor: value(props, "Divisor"),
-                })
-                .collect(),
-        });
+        let mut parsed = self.spare.pop().unwrap_or_default();
+        let state = Arc::get_mut(&mut parsed).expect("unshared layout storage");
+        state.snapshots = (attributes.clone(), streams.clone());
+        state.attributes.clear();
+        state.attributes.extend(attributes.iter().map(|props| {
+            let format = props.get("Format");
+            ParsedAttribute::new(
+                format.map_or(0, |args| args.x[0] as u32),
+                value(props, "StreamIndex"),
+                format.map_or(0, |args| args.x[1]),
+            )
+        }));
+        state.streams.clear();
+        state
+            .streams
+            .extend(streams.iter().map(|props| ParsedStream {
+                stride: value(props, "Stride"),
+                divisor: value(props, "Divisor"),
+            }));
         self.entries.insert(key, parsed.clone());
         parsed
     }
 }
 
 /// The vertex attribute and stream snapshots' props a draw reads.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct ParsedVertexState {
     snapshots: (StateSnapshots, StateSnapshots),
     attributes: Vec<ParsedAttribute>,
@@ -20104,11 +20110,20 @@ mod pool_tests {
                 assert_eq!((entry.stride, entry.divisor), (24, 3));
             }
         }
+        let mut recycled = false;
         for i in 0..256 {
             let layout = nvn.vertex_state_memo.lookup(&attributes(i), &b);
             assert_eq!(layout.attributes[0].offset, u64::from(i));
-            assert!(nvn.vertex_state_memo.entries.len() <= 128);
+            let cache = &nvn.vertex_state_memo;
+            assert!(cache.entries.len() + cache.spare.len() <= 128);
+            if let Some(spare) = cache.spare.last() {
+                recycled = true;
+                assert!(spare.snapshots.0.is_empty() && spare.snapshots.1.is_empty());
+            }
+            assert_eq!(first.attributes[0].offset, 4);
+            assert_eq!(wider.streams[0].stride, 48);
         }
+        assert!(recycled);
         let rebuilt = nvn.vertex_state_memo.lookup(&a, &b);
         assert!(!Arc::ptr_eq(&first, &rebuilt));
         assert_eq!(rebuilt.attributes[0].offset, 4);

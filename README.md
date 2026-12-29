@@ -85,9 +85,11 @@ Echora also [remembers vertex layouts](docs/research.md#remembering-parsed-verte
 across draws. In a CPU test cycling through 48 layouts, preparing three
 attributes took 34 ns per draw, down from 352 ns.
 [Caching the shader format](docs/research.md#encoding-vertex-formats-once-per-layout)
-then reduced setup from 33 to 24 ns in a separate comparison. Cycling
-through 256 layouts exceeded the cache capacity and slowed setup by 5.4%.
-Gameplay timing is still pending.
+then reduced setup from 33 to 24 ns in a separate comparison. With 256
+layouts, caching the format initially slowed setup by 5.4%. A follow-up
+[reused storage after eviction](docs/research.md#recycling-evicted-vertex-layouts)
+and brought setup down from 342 to 275 ns in that test. Gameplay timing
+is still pending.
 
 [Reusing unchanged index bindings and shader constants](docs/research.md#repeated-indexed-draws)
 cut the CPU time to record a repeated draw from 5.30 to 5.09 µs in a
