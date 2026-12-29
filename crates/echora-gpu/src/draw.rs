@@ -625,8 +625,65 @@ pub enum Indices {
     Shared {
         buffer: vk::Buffer,
         offset: u64,
+        /// Validated length of the shared span beginning at offset.
+        bytes: u64,
         kind: vk::IndexType,
     },
+}
+
+/// Validated bytes used by a nonempty draw. Uploaded slices begin at
+/// the first selected index, so the Vulkan draw always starts at zero.
+enum IndexPlan<'a> {
+    None,
+    Upload(&'a [u8], vk::IndexType),
+    Guest(u64, u64, vk::IndexType),
+    Shared(vk::Buffer, u64, vk::IndexType),
+}
+
+impl Indices {
+    fn plan(&self, first: u32, count: u32, uint8: bool) -> Result<IndexPlan<'_>, String> {
+        let (kind, available) = match self {
+            Self::None => return Ok(IndexPlan::None),
+            Self::U16(data) => (vk::IndexType::UINT16, data.len() as u64),
+            Self::U32(data) => (vk::IndexType::UINT32, data.len() as u64),
+            Self::Guest { bytes, kind, .. } | Self::Shared { bytes, kind, .. } => (*kind, *bytes),
+        };
+        let width = match kind {
+            vk::IndexType::UINT8_KHR if uint8 => 1,
+            vk::IndexType::UINT16 => 2,
+            vk::IndexType::UINT32 => 4,
+            _ => return Err("unsupported draw index type".into()),
+        };
+        let start = u64::from(first) * width;
+        let len = u64::from(count) * width;
+        let end = start + len;
+        if end > available {
+            return Err(format!(
+                "draw needs index bytes {start}..{end} in {available} bytes"
+            ));
+        }
+        match self {
+            Self::None => unreachable!(),
+            Self::U16(data) | Self::U32(data) => {
+                Ok(IndexPlan::Upload(&data[start as usize..end as usize], kind))
+            }
+            Self::Guest { address, .. } => {
+                address
+                    .checked_add(end)
+                    .ok_or("guest index range overflows")?;
+                Ok(IndexPlan::Guest(address + start, len, kind))
+            }
+            Self::Shared { buffer, offset, .. } => {
+                if *buffer == vk::Buffer::null()
+                    || !offset.is_multiple_of(width)
+                    || offset.checked_add(end).is_none()
+                {
+                    return Err("invalid shared index range".into());
+                }
+                Ok(IndexPlan::Shared(*buffer, offset + start, kind))
+            }
+        }
+    }
 }
 
 pub struct Draw<'a> {
@@ -1338,6 +1395,12 @@ impl Renderer {
         if empty {
             return Ok(Vec::new());
         }
+        let index_plan =
+            draw.indices
+                .plan(draw.first, draw.count, self.supports_uint8_indices())?;
+        if matches!(index_plan, IndexPlan::Guest(..)) && draw.read_guest.is_none() {
+            return Err("no reader for guest indices".into());
+        }
         if draw.fixed.logic_op.is_some() {
             if !self.gpu.logic_op {
                 return Err("logic operations require Vulkan logicOp".into());
@@ -1501,11 +1564,10 @@ impl Renderer {
             .iter()
             .map(|stream| stream.upload_len(draw.read_guest.is_some()) as u64 + 16)
             .sum::<u64>();
-        bytes += match &draw.indices {
-            Indices::None => 0,
-            Indices::U16(data) | Indices::U32(data) => data.len() as u64 + 16,
-            Indices::Guest { bytes, .. } => bytes + 16,
-            Indices::Shared { .. } => 0,
+        bytes += match &index_plan {
+            IndexPlan::None | IndexPlan::Shared(..) => 0,
+            IndexPlan::Upload(data, _) => data.len() as u64 + 16,
+            IndexPlan::Guest(_, len, _) => len + 16,
         };
         let vertex_fetch_bytes = draw.vertex_fetch.len() as u64 * 32;
         // Reserve even on a potential hit. A submission here invalidates
@@ -1680,26 +1742,17 @@ impl Renderer {
             scratch.vertex_buffers.push(buffer);
             scratch.vertex_offsets.push(offset);
         }
-        let index = match &draw.indices {
-            Indices::None => None,
-            Indices::U16(bytes) => Some((self.ring_upload(bytes, 16)?, vk::IndexType::UINT16)),
-            Indices::U32(bytes) => Some((self.ring_upload(bytes, 16)?, vk::IndexType::UINT32)),
-            &Indices::Guest {
-                address,
-                bytes,
-                kind,
-            } => {
-                let read = draw.read_guest.ok_or("no reader for guest indices")?;
+        let index = match index_plan {
+            IndexPlan::None => None,
+            IndexPlan::Upload(data, kind) => Some((self.ring_upload(data, 16)?, kind)),
+            IndexPlan::Guest(address, bytes, kind) => {
+                let read = draw.read_guest.expect("validated guest index reader");
                 Some((
                     self.ring_upload_with(bytes, 16, |ring| read(address, ring))?,
                     kind,
                 ))
             }
-            &Indices::Shared {
-                buffer,
-                offset,
-                kind,
-            } => Some(((buffer, offset), kind)),
+            IndexPlan::Shared(buffer, offset, kind) => Some(((buffer, offset), kind)),
         };
 
         // Targets this draw samples were maybe rendered just before.
@@ -2137,7 +2190,7 @@ impl Renderer {
                     commands,
                     draw.count,
                     draw.instances,
-                    draw.first,
+                    0,
                     draw.base_vertex,
                     draw.first_instance,
                 );
@@ -2324,6 +2377,55 @@ pub(crate) mod tests {
             push_fields: 0,
             texture_pool_bindings: 0,
         })
+    }
+
+    #[test]
+    fn draw_index_ranges_are_checked_before_upload() {
+        use ash::vk::Handle;
+        for (kind, width) in [
+            (vk::IndexType::UINT8_KHR, 1),
+            (vk::IndexType::UINT16, 2),
+            (vk::IndexType::UINT32, 4),
+        ] {
+            let buffer = vk::Buffer::from_raw(1);
+            let shared = |offset, bytes| Indices::Shared {
+                buffer,
+                offset,
+                bytes,
+                kind,
+            };
+            let guest = |address, bytes| Indices::Guest {
+                address,
+                bytes,
+                kind,
+            };
+            let length = 6 * width;
+            assert!(matches!(shared(16, length).plan(2, 4, true),
+                Ok(IndexPlan::Shared(b, at, ty)) if b == buffer && at == 16 + 2 * width && ty == kind));
+            assert!(matches!(guest(3, length).plan(2, 4, true),
+                Ok(IndexPlan::Guest(at, size, ty)) if at == 3 + 2 * width && size == width * 4 && ty == kind));
+            for input in [
+                shared(16, length - 1),
+                guest(3, length - 1),
+                shared(u64::MAX - 3, length),
+                guest(u64::MAX - 3, length),
+            ] {
+                assert!(input.plan(2, 4, true).is_err());
+            }
+            assert!(guest(0, length).plan(u32::MAX, 2, true).is_err());
+            assert_eq!(shared(1, length).plan(0, 1, true).is_ok(), width == 1);
+            assert_eq!(guest(3, length).plan(0, 1, false).is_ok(), width != 1);
+        }
+        for (input, width) in [
+            (Indices::U16((0..16).collect()), 2),
+            (Indices::U32((0..16).collect()), 4),
+        ] {
+            let Ok(IndexPlan::Upload(bytes, _)) = input.plan(1, 2, false) else {
+                panic!("expected selected indices")
+            };
+            assert_eq!(bytes, &(width..3 * width).collect::<Vec<_>>());
+            assert!(input.plan(1, 16 / u32::from(width), false).is_err());
+        }
     }
 
     #[test]
@@ -2541,6 +2643,7 @@ pub(crate) mod tests {
         draw.indices = Indices::Shared {
             buffer: indices.buffer,
             offset: 0,
+            bytes: 32,
             kind: vk::IndexType::UINT16,
         };
         if pulled {
@@ -2628,6 +2731,7 @@ pub(crate) mod tests {
             (other.buffer, 16, vk::IndexType::UINT32),
         ] {
             draw.indices = Indices::Shared {
+                bytes: 32 - offset,
                 buffer,
                 offset,
                 kind,
@@ -2636,6 +2740,20 @@ pub(crate) mod tests {
         }
         assert_eq!(renderer.take_stats()["stat: graphics index binds"], 4);
         renderer.flush().unwrap();
+        // Four u32 indices at the exact end of a shared buffer. If
+        // first is applied twice, the draw would read past the allocation.
+        draw.indices = Indices::Shared {
+            buffer: indices.buffer,
+            offset: 0,
+            bytes: 32,
+            kind: vk::IndexType::UINT32,
+        };
+        draw.first = 4;
+        draw.uniforms = &red;
+        draw.blends = &blend;
+        renderer.draw(&draw).unwrap();
+        assert_eq!(renderer.read_target(7).unwrap()[0], [1.0, 1.0, 0.0, 1.0]);
+        draw.first = 0;
         other.destroy(&renderer.gpu.device);
         draw.indices = Indices::None;
         indices.destroy(&renderer.gpu.device);
@@ -2729,7 +2847,13 @@ pub(crate) mod tests {
         assert_eq!(renderer.recorded_serial(), serial);
         assert_eq!(renderer.read_target(7).unwrap(), texels);
 
+        // One index beyond the supplied data must fail before recording.
         draw.count = 4;
+        draw.first = 1;
+        let serial = renderer.recorded_serial();
+        assert!(renderer.draw(&draw).is_err());
+        assert_eq!(renderer.recorded_serial(), serial);
+        draw.first = 0;
         draw.uniforms = &blue;
         let no_guest_uniforms = crate::FastMap::default();
         draw.guest_uniforms = &no_guest_uniforms;
@@ -2746,10 +2870,13 @@ pub(crate) mod tests {
             Ok(())
         };
         draw.read_guest = Some(&read_indices);
-        for (address, bytes, kind) in [
-            (0x2000, 8, vk::IndexType::UINT16),
-            (0x3000, 16, vk::IndexType::UINT32),
+        for (first, address, bytes, kind) in [
+            (0, 0x2000, 8, vk::IndexType::UINT16),
+            (2, 0x1ffc, 12, vk::IndexType::UINT16),
+            (4, 0x2ff0, 128 << 20, vk::IndexType::UINT32),
+            (0, 0x3000, 16, vk::IndexType::UINT32),
         ] {
+            draw.first = first;
             renderer
                 .clear_color(7, None, vk::ClearColorValue { float32: [0.0; 4] })
                 .unwrap();
@@ -2764,6 +2891,7 @@ pub(crate) mod tests {
             assert_eq!(texels[3], [0.0; 4]);
         }
 
+        draw.first = 0;
         let mut partial_stage = program.stages[1].as_ref().clone();
         partial_stage.frag_color_components = 0xc;
         let partial = renderer

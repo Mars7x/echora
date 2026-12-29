@@ -58,6 +58,21 @@ default:
 ECHORA_TEST_NUP=/path/to/game.nup cargo test --workspace --release -- --include-ignored
 ```
 
+### Checking index buffers
+
+Supply `Indices::Shared::bytes` as the number of readable bytes starting
+at `offset`. Limit it to the imported span, even when the underlying
+buffer is larger. Pass `first` in indices. The renderer applies it once
+when selecting the bytes and records a zero first index.
+
+```sh
+cargo test --offline --locked -p echora-gpu --lib draw_index_ranges
+ECHORA_GPU=1 cargo test --offline --locked -p echora-runtime --lib copied_indices_keep
+```
+
+The pixel test below also covers exact-end shared draws and a guest
+reader that checks the address and length of its only read.
+
 ### Timing indexed draws
 
 Use the same Vulkan driver for both builds. Run without validation

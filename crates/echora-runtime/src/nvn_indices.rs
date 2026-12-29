@@ -225,6 +225,7 @@ mod tests {
                 kind: vk::IndexType::UINT16,
             },
             Indices::Shared {
+                bytes: 12,
                 buffer: vk::Buffer::null(),
                 offset: 0,
                 kind: vk::IndexType::UINT16,

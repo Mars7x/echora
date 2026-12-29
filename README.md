@@ -87,6 +87,10 @@ still pending.
 cut the CPU time to record a repeated draw from 5.30 to 5.09 µs in a
 software Vulkan test.
 
+Echora [checks index ranges](docs/research.md#checking-indexed-draw-ranges)
+before recording a draw and uploads only the selected indices. A software
+Vulkan test drew a strip with a 16-byte read from a 128 MiB range.
+
 Texture cache checks now keep [readable bytes beside a gap](docs/research.md#texture-changes-beside-unreadable-pages).
 A regression test caught a four-byte texture whose first two bytes
 could change without invalidating the cached image.

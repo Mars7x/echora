@@ -1079,7 +1079,7 @@ impl GuestFileIndex {
 }
 
 /// Shared Vulkan binding, or the producer serial to wait for before a CPU copy.
-enum UniformSource {
+enum DrawInputSource {
     Shared(vk::Buffer, u64, SharedRange),
     Copy(Option<u64>),
 }
@@ -9348,7 +9348,7 @@ impl Nvn {
         range: std::ops::Range<u64>,
         address: u64,
         bound: u64,
-    ) -> Result<UniformSource, String> {
+    ) -> Result<DrawInputSource, String> {
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let mode = *MODE.get_or_init(|| {
             match super::debug_var_os("ECHORA_UNIFORMS_IN_PLACE")
@@ -9363,7 +9363,7 @@ impl Nvn {
         });
         let serial = self.draw_input_write_serial(range.clone());
         let Some(backend) = self.gpu.as_ref() else {
-            return Ok(UniformSource::Copy(serial));
+            return Ok(DrawInputSource::Copy(serial));
         };
         let pending = serial.is_some_and(|serial| {
             if mode == 1 {
@@ -9373,7 +9373,7 @@ impl Nvn {
             }
         });
         if mode == 0 || (mode != 2 && !pending) || self.gpu_writes_pending(&range) {
-            return Ok(UniformSource::Copy(serial));
+            return Ok(DrawInputSource::Copy(serial));
         }
         // The descriptor pool is populated on the CPU before the draw.
         // In-place bindings bypass guest_uniforms, so they cannot supply
@@ -9385,7 +9385,7 @@ impl Nvn {
                 .get(&(Arc::as_ptr(stage) as usize))
                 .is_some_and(|reads| reads.may_read_bank(bank))
         {
-            return Ok(UniformSource::Copy(serial));
+            return Ok(DrawInputSource::Copy(serial));
         }
         let alignment = backend.renderer.uniform_offset_alignment();
         // The shader may use a single word of its final 16-byte vector.
@@ -9397,13 +9397,13 @@ impl Nvn {
         if length != used
             && (length > bound || self.gpu_to_guest(address, length).ok() != Some(range.start))
         {
-            return Ok(UniformSource::Copy(serial));
+            return Ok(DrawInputSource::Copy(serial));
         }
         let Some(span) = self
             .shared_guest_index()
             .and_then(|index| index.covering_range(range.start, used, length))
         else {
-            return Ok(UniformSource::Copy(serial));
+            return Ok(DrawInputSource::Copy(serial));
         };
         let Some((buffer, offset)) = self
             .gpu
@@ -9412,51 +9412,45 @@ impl Nvn {
             .renderer
             .import_file(span.file, span.start, length)?
         else {
-            return Ok(UniformSource::Copy(serial));
+            return Ok(DrawInputSource::Copy(serial));
         };
         if offset.is_multiple_of(alignment) {
-            Ok(UniformSource::Shared(buffer, offset, span))
+            Ok(DrawInputSource::Shared(buffer, offset, span))
         } else {
             // The import succeeded, but the draw will copy. Check the current
             // backing after the import even if there was no writer beforehand.
-            Ok(UniformSource::Copy(self.draw_input_write_serial(range)))
+            Ok(DrawInputSource::Copy(self.draw_input_write_serial(range)))
         }
     }
 
-    /// The shared buffer and offset to read a draw's `length` bytes of
-    /// guest indices at `guest` (`size` bytes each) from in place: when GPU
-    /// work not yet finished may write them (else they are copied, as
-    /// before) and they lie in a span the GPU shares, as for uniforms
-    /// (`draw_uniform_source`). ECHORA_INDICES_IN_PLACE=0 (debugging): copied
-    /// after that work, as before.
-    fn indices_in_place(
+    /// Share indices with pending GPU writers when possible. Otherwise
+    /// keep the producer serial for the CPU copy, including fragmented
+    /// ranges that cannot be imported as a single index buffer.
+    fn draw_index_source(
         &mut self,
         guest: u64,
         length: u64,
         size: u64,
-    ) -> Result<Option<(vk::Buffer, u64, SharedRange)>, String> {
+    ) -> Result<DrawInputSource, String> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *ENABLED.get_or_init(|| {
             super::debug_var_os("ECHORA_INDICES_IN_PLACE").is_none_or(|value| value != "0")
         });
-        let Some(end) = guest.checked_add(length) else {
-            return Ok(None);
-        };
+        let end = guest
+            .checked_add(length)
+            .ok_or("guest index range overflows")?;
         let range = guest..end;
-        let Some(backend) = self.gpu.as_ref() else {
-            return Ok(None);
-        };
-        if !enabled
-            || !self
-                .draw_input_write_serial(range.clone())
-                .is_some_and(|serial| serial > backend.renderer.completed_serial())
-            || self.gpu_writes_pending(&range)
+        let serial = self.draw_input_write_serial(range.clone());
+        if enabled
+            && let Some(backend) = self.gpu.as_ref()
+            && serial.is_some_and(|at| at > backend.renderer.completed_serial())
+            && !self.gpu_writes_pending(&range)
+            && let Some((buffer, offset, span)) = self.shared_input(guest, length)?
+            && offset.is_multiple_of(size)
         {
-            return Ok(None);
+            return Ok(DrawInputSource::Shared(buffer, offset, span));
         }
-        Ok(self
-            .shared_input(guest, length)?
-            .filter(|&(_, offset, _)| offset.is_multiple_of(size)))
+        Ok(DrawInputSource::Copy(serial))
     }
 
     fn uniform_write_serial(&mut self, stages: &[Arc<Translated>]) -> Result<u64, String> {
@@ -9478,7 +9472,7 @@ impl Nvn {
                 }
                 if let Ok(guest) = self.gpu_to_guest(bind.x[3], size)
                     && let Some(end) = guest.checked_add(size)
-                    && let UniformSource::Copy(Some(writes)) =
+                    && let DrawInputSource::Copy(Some(writes)) =
                         self.draw_uniform_source(stage, bank, guest..end, bind.x[3], bind.x[4])?
                 {
                     serial = serial.max(writes);
@@ -13328,7 +13322,7 @@ impl Nvn {
                                 address,
                                 bind.x[4],
                             )? {
-                                UniformSource::Shared(buffer, offset, span) => {
+                                DrawInputSource::Shared(buffer, offset, span) => {
                                     read_spans.push(span);
                                     uniforms_in_place.insert(
                                         (index, descriptor.binding),
@@ -13340,7 +13334,7 @@ impl Nvn {
                                         .stat("stat: draw uniforms read in place", 1);
                                     continue;
                                 }
-                                UniformSource::Copy(serial) => Some(serial),
+                                DrawInputSource::Copy(serial) => Some(serial),
                             }
                         } else {
                             None
@@ -13898,12 +13892,37 @@ impl Nvn {
                 // output) are read in place, ordered after that work by its
                 // barrier, instead of waiting for it to finish to copy them
                 // (~12 ms a frame of the replay thread's in the forest).
-                let in_place = if pulling && !rewrites_indices && count > 0 {
-                    self.indices_in_place(guest, length, size)?
+                let indices = if pulling && !rewrites_indices && count > 0 {
+                    match self.draw_index_source(guest, length, size)? {
+                        DrawInputSource::Shared(buffer, offset, span) => {
+                            read_spans.push(span);
+                            self.gpu
+                                .as_mut()
+                                .unwrap()
+                                .stat("stat: draw indices read in place", 1);
+                            Indices::Shared {
+                                bytes: span.end - span.start,
+                                buffer,
+                                offset,
+                                kind,
+                            }
+                        }
+                        DrawInputSource::Copy(serial) => {
+                            self.resolve_draw_input_after(
+                                core,
+                                "indices",
+                                guest,
+                                length,
+                                Some(serial),
+                            )?;
+                            Indices::Guest {
+                                address: guest,
+                                bytes: length,
+                                kind,
+                            }
+                        }
+                    }
                 } else {
-                    None
-                };
-                if in_place.is_none() {
                     // Waits counted by why the CPU reads them.
                     let kind = if !pulling {
                         "indices for fetched vertices"
@@ -13917,25 +13936,6 @@ impl Nvn {
                         "indices"
                     };
                     self.resolve_draw_input_of(core, kind, guest, length)?;
-                }
-                let indices = if let Some((buffer, offset, span)) = in_place {
-                    read_spans.push(span);
-                    self.gpu
-                        .as_mut()
-                        .unwrap()
-                        .stat("stat: draw indices read in place", 1);
-                    Indices::Shared {
-                        buffer,
-                        offset,
-                        kind,
-                    }
-                } else if pulling && !rewrites_indices && count > 0 {
-                    Indices::Guest {
-                        address: guest,
-                        bytes: length,
-                        kind,
-                    }
-                } else {
                     let mut bytes = vec![0; length as usize];
                     core.memory
                         .read(guest, &mut bytes)
@@ -24321,9 +24321,16 @@ mod replay_input_wait_tests {
             .unwrap()
             .unwrap();
         if super::super::debug_var_os("ECHORA_INDICES_IN_PLACE").is_none_or(|v| v != "0") {
-            let (_, _, indices) = nvn.indices_in_place(base + 128, 6, 2).unwrap().unwrap();
+            let super::DrawInputSource::Shared(_, _, indices) =
+                nvn.draw_index_source(base + 128, 6, 2).unwrap()
+            else {
+                panic!("expected shared indices")
+            };
             assert_eq!(indices, nvn.shared_guest_range(alias + 128, 6).unwrap());
-            assert!(nvn.indices_in_place(base + 129, 6, 2).unwrap().is_none());
+            assert!(matches!(
+                nvn.draw_index_source(base + 129, 6, 2).unwrap(),
+                super::DrawInputSource::Copy(Some(_))
+            ));
             reads.push(indices);
         }
         assert_eq!(reads[0], nvn.shared_guest_range(alias + 64, 4).unwrap());
@@ -24527,9 +24534,9 @@ mod replay_input_wait_tests {
             let source = nvn
                 .draw_uniform_source(&stage, 4, base..base + 20, gpu, bound)
                 .unwrap();
-            assert!(matches!(source, super::UniformSource::Copy(Some(at)) if at == serial));
+            assert!(matches!(source, super::DrawInputSource::Copy(Some(at)) if at == serial));
         }
-        let super::UniformSource::Shared(_, _, span) = nvn
+        let super::DrawInputSource::Shared(_, _, span) = nvn
             .draw_uniform_source(&stage, 4, base..base + 20, gpu, 32)
             .unwrap()
         else {
@@ -24557,6 +24564,38 @@ mod replay_input_wait_tests {
         assert_eq!(bind(gpu + 6, 5), serial);
         assert_eq!(bind(gpu + 9, 0), 0);
         assert_eq!(bind(gpu + 9, 1), serial);
+    }
+
+    #[test]
+    fn copied_indices_keep_the_writer_across_shared_pieces() {
+        let Some((mut nvn, _, _, serial)) = uniform_fixture() else {
+            return;
+        };
+        let base = 0x10_0000;
+        assert!(nvn.draw_index_source(u64::MAX - 1, 4, 2).is_err());
+        // Only the second piece contains a pending write, at byte nine.
+        assert!(matches!(
+            nvn.draw_index_source(base, 8, 2).unwrap(),
+            super::DrawInputSource::Copy(Some(0))
+        ));
+        let super::DrawInputSource::Copy(writer) = nvn.draw_index_source(base, 10, 2).unwrap()
+        else {
+            panic!("two files cannot form a single index binding")
+        };
+        assert_eq!(writer, Some(serial));
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let hits = nvn.gpu.as_ref().unwrap().input_write_hits.get();
+        nvn.resolve_draw_input_after(&mut guest, "indices", base, 10, Some(writer))
+            .unwrap();
+        let backend = nvn.gpu.as_ref().unwrap();
+        assert!(backend.renderer.completed_serial() >= serial);
+        assert_eq!(backend.input_write_hits.get(), hits);
     }
 
     #[test]

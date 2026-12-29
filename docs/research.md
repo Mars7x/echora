@@ -2025,6 +2025,28 @@ one push per range across the first three draws. It checks a fresh
 submission, changes each part of the index binding independently,
 changes the page table and switches programs.
 
+### Checking indexed draw ranges
+
+The renderer used to reserve and upload the full supplied array and
+pass the first index to Vulkan. A short array could let the draw run
+into the next upload. Echora now checks the selected interval against
+the supplied byte length before recording, including for shared
+buffers. It advances the binding or copy source once and retains the
+base vertex. A Lavapipe pixel test selects four 32-bit indices from a
+declared 128 MiB guest range, verifies the 16-byte read and draws from
+the last 16 bytes of a separate 32-byte shared buffer.
+
+NVN usually supplies an exact range with first index zero. When it
+must copy indices after checking for pending GPU writes, it now keeps
+the writer serial for the wait. A test splits the input across two
+files and puts the pending write in the second piece.
+
+In 12 alternating pairs against `825bf98`, median shared draw recording
+time was 4.96 µs before and 4.91 µs after on Lavapipe. The new version
+won seven pairs with a median paired improvement of 0.07%, effectively
+flat. This measures renderer recording only. It excludes the NVN lookup
+and gives no evidence of a gameplay gain or a fix for Radeon device loss.
+
 ### Sharing uniform uploads within one draw
 
 A diagnostic forest run counted 4,281,738 requests for 9,701,666,356
