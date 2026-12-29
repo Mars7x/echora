@@ -392,6 +392,18 @@ ECHORA_GPU=1 cargo test --offline --locked \
   -p echora-runtime --lib sample_report_cost -- --ignored --nocapture
 ```
 
+To measure [pending report lookups](research.md#looking-up-pending-visibility-reports)
+on a device with buffer addresses, run the command below. Each row gives
+the batch size, write stride and median nanoseconds per lookup. Stride 1
+writes in order and stride 47 visits the same slots in a different order.
+The timer excludes recording, submission and readback.
+
+```sh
+ECHORA_GPU=1 cargo test --offline --locked \
+  --config 'profile.test.package.echora-gpu.opt-level=3' \
+  -p echora-gpu --lib pending_lookup_cost -- --ignored --nocapture
+```
+
 Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib repeated_report_preserves`
 to verify [repeated writes](research.md#reusing-visible-buffers-for-counter-writes)
 in cached and uncached pools. The test writes 48 bytes from the CPU,

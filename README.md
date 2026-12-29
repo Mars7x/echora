@@ -46,8 +46,10 @@ cut another 6.9% from replay time in a separate run of that test.
 fell from 8.32 to 1.71 µs. [Binding eight textures at once](docs/research.md#reading-deferred-binding-arrays)
 took 49 ns, down from 150 ns.
 [Recording visibility reports](docs/research.md#reusing-visible-buffers-for-counter-writes)
-took 13–19% less CPU time on software Vulkan. The gameplay figures
-above predate these CPU tests.
+took 13–19% less CPU time on software Vulkan. In a separate test,
+[checking for a pending report](docs/research.md#looking-up-pending-visibility-reports)
+in a batch of 512 ordered writes fell from 231 ns to 10 ns.
+The gameplay figures above predate these CPU tests.
 
 [Combining adjacent texture reads](docs/research.md#combining-adjacent-texture-reads)
 reduced the number of gather instructions in 28 captured shaders from

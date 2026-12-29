@@ -112,6 +112,8 @@ pub(crate) struct Occlusion {
     /// When a batch targets just one buffer, unrelated bindings can
     /// skip the scan of individual 16-byte reports.
     single_destination: Option<vk::Buffer>,
+    /// One buffer with increasing, disjoint count/timestamp pairs.
+    ordered: bool,
     destinations: crate::fast_map::FastSet<u64>,
     ended: u32,
     /// Each slot's plan entries and sums used so far (both reset with the
@@ -160,6 +162,7 @@ impl Occlusion {
             reset_from: None,
             pending: Vec::new(),
             single_destination: None,
+            ordered: false,
             destinations: Default::default(),
             ended: 0,
             plan_next: [0; crate::renderer::SLOTS],
@@ -302,14 +305,27 @@ impl Occlusion {
 
     /// A partial transfer can overwrite either the count or timestamp.
     pub(crate) fn pending_overlaps(&self, buffer: vk::Buffer, offset: u64, length: u64) -> bool {
+        if length == 0 {
+            return false;
+        }
         let end = offset.saturating_add(length);
-        length != 0
-            && self.single_destination.is_none_or(|only| only == buffer)
-            && self.pending.iter().any(|report| {
-                report.buffer == buffer
-                    && report.offset < end
-                    && offset < report.offset.saturating_add(16)
-            })
+        let overlaps =
+            |report: &Pending| report.offset < end && offset < report.offset.saturating_add(16);
+        if let Some(only) = self.single_destination {
+            if only != buffer {
+                return false;
+            }
+            if self.ordered && self.pending.len() >= 16 {
+                // If the last report starting before end misses,
+                // all earlier reports end too soon as well.
+                let count = self.pending.partition_point(|r| r.offset < end);
+                return count != 0 && overlaps(&self.pending[count - 1]);
+            }
+            return self.pending.iter().any(overlaps);
+        }
+        self.pending
+            .iter()
+            .any(|r| r.buffer == buffer && overlaps(r))
     }
 
     /// Whether a segment can begin inside a rendering pass: the slot has
@@ -368,13 +384,20 @@ impl Occlusion {
         // A dispatch cannot order writes by invocation number. Every
         // destination is a separate, aligned 16-byte block or we use
         // the ordered transfers for the entire batch.
-        self.destinations.clear();
-        let direct = !self.pending.is_empty()
-            && self.pending.iter().all(|report| {
-                report
-                    .destination
-                    .is_some_and(|at| self.destinations.insert(at))
-            });
+        let direct = if self.ordered {
+            // All addresses are relative to the same live allocation.
+            self.pending
+                .iter()
+                .all(|report| report.destination.is_some())
+        } else {
+            self.destinations.clear();
+            !self.pending.is_empty()
+                && self.pending.iter().all(|report| {
+                    report
+                        .destination
+                        .is_some_and(|at| self.destinations.insert(at))
+                })
+        };
         let count = self.pending.len() as u32 + 1;
         let first = slot as u32 * PLANS + self.plan_next[slot];
         self.plan_next[slot] += count;
@@ -572,6 +595,7 @@ impl Occlusion {
         let direct_reports = if direct { self.pending.len() } else { 0 };
         self.pending.clear();
         self.single_destination = None;
+        self.ordered = false;
         self.reset_from = None;
         self.batch_from = self.ended;
         direct_reports
@@ -770,10 +794,16 @@ impl Renderer {
         } else {
             None
         };
-        if occlusion.pending.is_empty() {
+        if let Some(last) = occlusion.pending.last() {
+            if occlusion.single_destination != Some(buffer) {
+                occlusion.single_destination = None;
+                occlusion.ordered = false;
+            } else if offset < last.offset.saturating_add(16) {
+                occlusion.ordered = false;
+            }
+        } else {
             occlusion.single_destination = Some(buffer);
-        } else if occlusion.single_destination != Some(buffer) {
-            occlusion.single_destination = None;
+            occlusion.ordered = true;
         }
         occlusion.pending.push(Pending {
             destination,
@@ -1027,6 +1057,86 @@ fn sum_program() -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pending_lookup_matches_byte_ranges_across_batch_changes() {
+        let Ok(gpu) = crate::vulkan::Gpu::new() else {
+            return;
+        };
+        if !gpu.buffer_device_address {
+            return;
+        }
+        let mut renderer = crate::renderer::Renderer::new(gpu).unwrap();
+        let (one, _) = renderer.resident_buffer(1, 1024).unwrap();
+        let (two, _) = renderer.resident_buffer(2, 1024).unwrap();
+        renderer.samples_reset().unwrap();
+        let mut reports = Vec::new();
+        for (buffer, offset) in
+            (1..=30)
+                .map(|i| (one, i * 32))
+                .chain([(one, 20), (one, 64), (two, 0)])
+        {
+            renderer.samples_report(buffer, offset, offset).unwrap();
+            reports.push((buffer, offset));
+            let queries = renderer.occlusion.as_ref().unwrap();
+            for target in [one, two] {
+                for at in 0_u64..1024 {
+                    for len in [0, 1, 4, 8, 16, 33, 1024, u64::MAX] {
+                        let expected = reports.iter().any(|&(b, start)| {
+                            b == target && at.max(start) < at.saturating_add(len).min(start + 16)
+                        });
+                        assert_eq!(queries.pending_overlaps(target, at, len), expected);
+                    }
+                }
+            }
+        }
+        renderer.flush().unwrap();
+        assert!(!renderer.occlusion.as_ref().unwrap().pending_at(one, 64));
+        renderer.samples_report(two, 32, 42).unwrap();
+        assert!(renderer.occlusion.as_ref().unwrap().ordered);
+        renderer.flush().unwrap();
+    }
+
+    #[test]
+    #[ignore = "manual Vulkan report lookup benchmark"]
+    fn pending_lookup_cost() {
+        use std::hint::black_box;
+        let gpu = crate::vulkan::Gpu::new().unwrap();
+        assert!(gpu.buffer_device_address);
+        let mut renderer = crate::renderer::Renderer::new(gpu).unwrap();
+        let (buffer, _) = renderer.resident_buffer(1, 512 * 32).unwrap();
+        for n in [8, 128, 512] {
+            for stride in [1, 47] {
+                renderer.samples_reset().unwrap();
+                for i in 0..n {
+                    renderer
+                        .samples_report(buffer, (i * stride % n) * 32, i)
+                        .unwrap();
+                }
+                let queries = renderer.occlusion.as_ref().unwrap();
+                assert_eq!(queries.pending.len() as u64, n);
+                let offsets: Vec<_> = (0..8192)
+                    .map(|i| (i * 53 % n) * 32 + 8 + (i / n % 2) * 8)
+                    .collect();
+                let mut times = [0; 11];
+                for time in &mut times {
+                    let start = std::time::Instant::now();
+                    let hits = offsets
+                        .iter()
+                        .filter(|&&at| black_box(queries).pending_overlaps(buffer, at, 8))
+                        .count();
+                    *time = start.elapsed().as_nanos();
+                    assert_eq!(hits, offsets.len() / 2);
+                }
+                times.sort_unstable();
+                eprintln!(
+                    "lookup {n} {stride} {:.3}",
+                    times[5] as f64 / offsets.len() as f64
+                );
+                renderer.flush().unwrap();
+            }
+        }
+    }
+
     #[test]
     fn pending_reports_precede_overlapping_fills_and_uploads() {
         let Ok(gpu) = crate::vulkan::Gpu::new() else {

@@ -4011,6 +4011,34 @@ than 1% for both pending and completed reports. The recording timings
 exclude draws and GPU waits. Neither benchmark measures gameplay FPS
 or reproduces the Radeon fault.
 
+### Looking up pending visibility reports
+
+When a batch writes disjoint 16-byte reports in increasing order in one
+buffer, a binary search finds the last report starting before the end
+of a read. If that report ends before the read begins, every earlier
+one does too. Echora scans batches below 16 entries and falls back to
+scanning on a repeated, overlapping, out-of-order or mixed-buffer write.
+Ordered batches also skip hashing destination addresses at resolve.
+Every address must still qualify for a direct store.
+
+We ran the [lookup benchmark](development.md#testing-visibility-counter-order)
+against `8ce8d67` on Lavapipe, pinned to one CPU for 12 pairs with
+alternating run order. Each sample took the median of 11 passes over
+8,192 eight-byte reads. Half read timestamps and half read the adjacent
+gap. Times are median nanoseconds per lookup.
+
+| Reports | Ordered before | Ordered after | Stride 47 before | Stride 47 after |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 4.27 | 4.18 | 4.06 | 4.08 |
+| 128 | 58.39 | 7.76 | 65.29 | 64.99 |
+| 512 | 231.28 | 10.07 | 266.07 | 237.43 |
+
+A regression test compares every byte position in two buffers against
+direct interval intersection as a batch grows and loses ordering. It
+also checks empty and overflowing ranges and reuse after submission.
+The distribution of batch sizes in gameplay and the effect on frame
+time remain unmeasured.
+
 ### Binding resident visibility counters
 
 The room profile recorded 460,609 sample conditions. When a host-visible
