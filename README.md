@@ -17,6 +17,31 @@ the village. **Expect slowdowns, rendering errors and occasional hangs or
 crashes.** A full playthrough is still unverified. Please hold off on
 reporting gameplay bugs for now.
 
+The opening movie reaches 60 pictures per second. Gameplay is still
+well short of the 60 FPS goal. These are the [last completed Radeon
+measurements](docs/research.md#shared-uniform-descriptor-bounds) on a
+Ryzen 7 5800X3D and Radeon RX 9070 XT at 1280 × 720.
+
+| Saved route | Average FPS | 95th percentile frame time | 60 FPS target |
+| --- | ---: | ---: | ---: |
+| Starting room after the cutscene | 23.59 | 46.16 ms | 16.67 ms |
+| Kokiri Forest ladder | 21.93 | 64.70 ms | 16.67 ms |
+
+The forest’s first 100 frames averaged 15.63 FPS. The remaining 700
+averaged 23.26 FPS. The [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
+uses a copy of each save.
+
+**Radeon stability** remains unresolved. Two later [room runs](docs/research.md#room-device-loss-during-loading)
+lost the device during loading. Since then, software Vulkan tests have
+verified fixes for [texture bindings](docs/research.md#first-writes-to-bindless-texture-slots)
+and [visibility counters](docs/research.md#ordering-counter-reports-before-buffer-writes).
+[Recording counter reports](docs/research.md#recording-repeated-visibility-reports)
+also got faster in isolation. Gameplay measurements for these changes
+are pending.
+
+<details>
+<summary>Earlier benchmarks, rendering fixes and Radeon diagnostics</summary>
+
 The opening movie reaches 60 pictures per second. A recent
 [opening forest test](docs/research.md#opening-forest-cross-check)
 averaged 28.5 FPS before the player gains control. On a longer
@@ -27,13 +52,13 @@ profile feedback.
 I'm working toward sustained 60 FPS in gameplay, or 16.67 ms per frame.
 Here’s how two saved routes have changed on the same PC.
 
-| Gameplay at 1280 × 720 | Early FPS | Recent FPS | Gain |
+| Gameplay at 1280 × 720 | Early FPS | Repeat average FPS | Gain |
 | --- | ---: | ---: | ---: |
 | [Starting room after the cutscene](docs/research.md#movement-in-the-starting-room) | 20.83 | [23.29](docs/research.md#checking-global-shader-accesses) | +2.46 |
 | [Kokiri Forest ladder after the autosave](docs/research.md#kokiri-forest-ladder-after-the-autosave) | 20.69 | [22.20](docs/research.md#checking-global-shader-accesses) | +1.51 |
 
 The room test includes movement and time standing still. The early run
-used a larger command budget and skipped 21 draws, now fixed. Each recent
+used a larger command budget and skipped 21 draws, now fixed. Each repeat
 figure averages two repeats after a first pass on each route.
 The early forest figure also averages two runs.
 The first forest pass averaged 16.98 FPS while the driver cache filled.
@@ -218,6 +243,8 @@ during the timed windows.
 See the
 [frame trace](docs/research.md#guest-and-replay-overlap) for how much
 time guest code and GPU replay spend running together.
+
+</details>
 
 Water, fog and ground cover still differ from the console. Echora translates
 34,264 of 34,275 captured GPU programs. It skips and reports draws that

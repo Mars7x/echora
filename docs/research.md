@@ -3498,6 +3498,34 @@ requires ordered transfers. The result establishes command ordering
 in this test. Its effects on gameplay and Radeon stability remain
 unmeasured.
 
+### Recording repeated visibility reports
+
+The forest run on `05a7705` tracked 816,484 samples-passed reports
+across 800 frames. Each aligned report replaces at most one previous
+record. Echora now replaces it directly, appends consecutive writes to
+the end of the sorted range list and skips updating the combined index
+when its next reader must rebuild it anyway. Unaligned reports still
+invalidate every record they overlap.
+
+The [manual benchmark](development.md#testing-visibility-counter-order)
+records 512 reset and report pairs per batch, with destinations 32 bytes
+apart. Each step advances by the listed number of slots modulo 512.
+Every timestamp was checked after completion. Values are nanoseconds
+per pair on Lavapipe, taking the median of 41 batches and then the
+median across eight paired runs with alternating build order.
+
+| Step | Previous | Revised |
+| ---: | ---: | ---: |
+| 1 | 131 | 95 |
+| 47 | 163.5 | 133 |
+| 511 | 173 | 144 |
+
+This times the runtime calls on a single pool. It excludes command
+decoding, draws, submission, waits and readback. A separate regression
+checks updates before and after index invalidation, adjacent writes,
+replacement at the same address and a partial overwrite of two reports.
+The effect on gameplay remains unmeasured.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

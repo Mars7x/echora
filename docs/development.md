@@ -174,6 +174,17 @@ of a count and an upload crossing the last four bytes of a timestamp.
 Adjacent writes must leave the counter pending. See the
 [ordering regression](research.md#ordering-counter-reports-before-buffer-writes).
 
+To measure [counter recording](research.md#recording-repeated-visibility-reports)
+on a Vulkan device, run the manual test below. It checks the timestamps
+after each batch, outside the timer. Use the same driver for comparisons.
+
+```sh
+ECHORA_GPU=1 cargo test --offline --locked \
+  --config 'profile.test.package.echora-runtime.opt-level=3' \
+  --config 'profile.test.package.echora-gpu.opt-level=3' \
+  -p echora-runtime --lib sample_report_cost -- --ignored --nocapture
+```
+
 ## Testing packed GPU buffers
 
 On Linux, run the two DMA tests on a Vulkan device with access to

@@ -699,8 +699,8 @@ pub struct Backend {
     dirty_removals: u64,
     /// Every resident pool's `gpu_dirty` ranges, merged and sorted, as of
     /// `dirty_removals`: `gpu_writes_pending` searches it instead of every
-    /// pool. A range added to a pool is added here too; it is rebuilt only
-    /// after ranges shrink (rebuilding per GPU write slowed spd200 ~27%).
+    /// pool. New writes update a current index. A stale index is rebuilt
+    /// on demand after ranges shrink (rebuilding per GPU write slowed spd200 ~27%).
     dirty_index: std::cell::RefCell<(u64, Vec<std::ops::Range<u64>>)>,
     /// A program storing through the page table was recorded since the
     /// last wait for it: its stores land in guest memory or a resident
@@ -12063,7 +12063,6 @@ impl Nvn {
         let backend = self.gpu.as_mut().unwrap();
         let base = guest - offset;
         let pool = backend.resident.get_mut(&base).unwrap();
-        pool.forget_reports(guest..guest + 16);
         let track = pool.host_visible
             && !backend.addressed_mirrors.contains(&base)
             && guest.is_multiple_of(16);
@@ -12079,16 +12078,26 @@ impl Nvn {
                 .renderer
                 .tracked_sample_report(buffer, offset, timestamp)?
             {
-                if pool.reports.len() >= 65536 {
+                // An aligned report can overlap only the entry at its
+                // own address. Replace that entry in one lookup.
+                if pool.reports.len() >= 65536 && !pool.reports.contains_key(&guest) {
                     pool.reports.clear();
                 }
                 pool.reports.insert(guest, (id, timestamp));
+            } else {
+                pool.reports.remove(&guest);
             }
         } else {
+            pool.forget_reports(guest..guest + 16);
             backend.renderer.samples_report(buffer, offset, timestamp)?;
         }
         add_range(&mut pool.gpu_dirty, guest..guest + 16);
-        add_range(&mut backend.dirty_index.get_mut().1, guest..guest + 16);
+        // A removal makes the combined index stale. Its next reader
+        // rebuilds from every pool, including this report.
+        let (stamp, ranges) = backend.dirty_index.get_mut();
+        if *stamp == backend.dirty_removals {
+            add_range(ranges, guest..guest + 16);
+        }
         backend.gpu_writes += 1;
         backend.stat(group, 1);
         backend.samples_reports.insert(address);
@@ -15123,6 +15132,18 @@ fn ranges_overlap(ranges: &[std::ops::Range<u64>], range: &std::ops::Range<u64>)
 }
 
 fn add_range(ranges: &mut Vec<std::ops::Range<u64>>, range: std::ops::Range<u64>) {
+    // Sequential counter records commonly append with a gap for
+    // the comparison word, or extend the last interval.
+    if let Some(last) = ranges.last_mut()
+        && range.start >= last.end
+    {
+        if range.start == last.end {
+            last.end = range.end;
+        } else {
+            ranges.push(range);
+        }
+        return;
+    }
     // The list is sorted and disjoint. Search for the first touching
     // range, or the position where a new range belongs.
     let low = ranges.partition_point(|existing| existing.end < range.start);
@@ -23917,6 +23938,98 @@ mod replay_input_wait_tests {
             .state
             .insert("GpuAddress".into(), args([address, 0, 0, 0]));
         Some((nvn, memory, base, address))
+    }
+
+    #[test]
+    fn reports_replace_aligned_entries_and_refresh_the_dirty_index() {
+        let Some((mut nvn, mut memory, base, address)) = counter_fixture(0x22) else {
+            return;
+        };
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let pending = |nvn: &Nvn, offset| {
+            let start = base + offset;
+            nvn.gpu
+                .as_ref()
+                .unwrap()
+                .resident_writes_pending(&(start..start + 16))
+        };
+        nvn.gpu_samples_reset().unwrap();
+        assert!(nvn.gpu_samples_report(&mut core, address, 1).unwrap());
+        assert!(pending(&nvn, 0));
+        assert!(nvn.gpu_samples_report(&mut core, address, 2).unwrap());
+        assert!(nvn.gpu_samples_report(&mut core, address + 32, 3).unwrap());
+        assert!(pending(&nvn, 32));
+        assert!(!pending(&nvn, 16));
+        nvn.resolve_resident(&mut core, None).unwrap();
+        assert_eq!(core.memory.read_u64(base + 8).unwrap(), 2);
+        assert_eq!(core.memory.read_u64(base + 40).unwrap(), 3);
+        // The previous resolve invalidated the combined index. Rebuild it
+        // only after recording two adjacent writes and a partial overwrite.
+        for (offset, stamp) in [(64, 4), (80, 5), (72, 6)] {
+            assert!(
+                nvn.gpu_samples_report(&mut core, address + offset, stamp)
+                    .unwrap()
+            );
+        }
+        assert!(!pending(&nvn, 0));
+        assert!(!pending(&nvn, 32));
+        assert!(pending(&nvn, 64));
+        assert!(pending(&nvn, 80));
+        let pool = &nvn.gpu.as_ref().unwrap().resident[&base];
+        assert!(!pool.reports.contains_key(&(base + 64)));
+        assert!(!pool.reports.contains_key(&(base + 80)));
+        nvn.resolve_resident(&mut core, None).unwrap();
+        assert_eq!(core.memory.read_u64(base + 80).unwrap(), 6);
+        assert_eq!(core.memory.read_u64(base + 88).unwrap(), 5);
+    }
+
+    #[test]
+    #[ignore = "manual sample report recording benchmark"]
+    fn sample_report_cost() {
+        let (mut nvn, memory, base, address) = counter_fixture(0x22).unwrap();
+        let mut cpu = Cpu::default();
+        let mut view = memory.view();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::View(&mut view),
+            counter: None,
+        };
+        for stride in [1u64, 47, 511] {
+            let mut times = Vec::new();
+            for pass in 0..41 {
+                let started = std::time::Instant::now();
+                for i in 0..512 {
+                    nvn.gpu_samples_reset().unwrap();
+                    let offset = ((i * stride) % 512) * 32;
+                    assert!(
+                        nvn.gpu_samples_report(&mut core, address + offset, 1000 * pass + i)
+                            .unwrap()
+                    );
+                }
+                times.push(started.elapsed().as_nanos() / 512);
+                assert!(
+                    nvn.gpu
+                        .as_ref()
+                        .unwrap()
+                        .resident_writes_pending(&(base..base + 16))
+                );
+                nvn.resolve_resident(&mut core, None).unwrap();
+                for i in 0..512 {
+                    let offset = ((i * stride) % 512) * 32;
+                    assert_eq!(
+                        core.memory.read_u64(base + offset + 8).unwrap(),
+                        1000 * pass + i
+                    );
+                }
+            }
+            times.sort_unstable();
+            eprintln!("stride {stride}: {} ns per reset and report", times[20]);
+        }
     }
 
     #[test]
