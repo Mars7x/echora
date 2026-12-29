@@ -1313,7 +1313,8 @@ struct PoolRanges {
     epoch: Option<u64>,
     entries: Vec<PoolRange>,
     page_pools: Vec<PagePool>,
-    private_sizes: FastMap<u64, u64>,
+    /// Largest live mirror at each base used by private GPU pages.
+    resident_extents: FastMap<u64, u64>,
     private_aliases: usize,
 }
 
@@ -8547,20 +8548,32 @@ impl Nvn {
         // Resident buffers are keyed by storage base. Choose their size
         // before emitting any device addresses, including virtual aliases.
         // Changing the common size also invalidates carried page mappings.
-        index.private_sizes.clear();
+        index.resident_extents.clear();
         index.private_aliases = 0;
         for pool in &index.page_pools {
             if pool.flags & 6 == 0 {
-                let size = index.private_sizes.entry(pool.base).or_default();
+                let size = index.resident_extents.entry(pool.base).or_default();
                 *size = (*size).max(pool.backing_size);
             }
         }
         for pool in &mut index.page_pools {
             if pool.flags & 6 == 0 {
-                let size = index.private_sizes[&pool.base];
+                let size = index.resident_extents[&pool.base];
                 if size > pool.backing_size {
                     pool.backing_size = size;
                     index.private_aliases += 1;
+                }
+            }
+        }
+        // Host-visible pools can also use a resident buffer for reports
+        // and indirect arguments. Reserve room for them without extending
+        // any private mapping or its initial upload.
+        if !index.resident_extents.is_empty() {
+            for (&address, &known) in &self.memory_pools {
+                if let Some(pool) = self.pool_allocation(address, known)
+                    && let Some(extent) = index.resident_extents.get_mut(&pool.storage)
+                {
+                    *extent = (*extent).max(pool.size);
                 }
             }
         }

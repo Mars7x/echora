@@ -182,7 +182,7 @@ fn carry_page_mappings(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PoolShareVersion {
     Unshared,
-    Resident(u64),
+    Resident { address: u64, extent: u64 },
     Imported(usize),
 }
 
@@ -10152,9 +10152,17 @@ impl Nvn {
             return PoolShareVersion::Unshared;
         };
         if flags & 6 == 0 {
-            return PoolShareVersion::Resident(
-                backend.renderer.resident_address(base).unwrap_or(0),
-            );
+            // Adding a larger alias must resize the buffer before carrying
+            // a private page forward, even if its own bounds did not change.
+            return PoolShareVersion::Resident {
+                address: backend.renderer.resident_address(base).unwrap_or(0),
+                extent: self
+                    .indexed_pool_ranges()
+                    .resident_extents
+                    .get(&base)
+                    .copied()
+                    .unwrap_or(0),
+            };
         }
         backend
             .pool_shares
@@ -11722,29 +11730,60 @@ impl Nvn {
         if uncached && !gpu_newer && !overwritten {
             self.resolve_resident(core, Some(guest..guest + length))?;
         }
+        let extent = self
+            .indexed_pool_ranges()
+            .resident_extents
+            .get(&base)
+            .copied();
         let backend = self.gpu.as_mut().unwrap();
         // A shader can address the whole final page of a private pool
         // through its device address. Keep the guest bounds exact while
         // providing storage for every byte advertised by map_pool_pages.
-        let capacity = if flags & 6 == 0 {
-            size.checked_next_multiple_of(echora_shader_abi::PAGE_SIZE)
+        let capacity = if flags & 6 == 0 || extent.is_some() {
+            size.max(extent.unwrap_or(0))
+                .checked_next_multiple_of(echora_shader_abi::PAGE_SIZE)
                 .ok_or("resident pool page rounding overflows")?
         } else {
             size
         };
-        let (buffer, created) = backend.renderer.resident_buffer(base, capacity)?;
+        if flags & 6 == 0 && extent.is_some_and(|bytes| bytes > size) {
+            backend.stat("stat: private bindings reserving a larger alias", 1);
+        }
+        let mut extended = false;
+        let (buffer, created) = if extent.is_some() && backend.resident.contains_key(&base) {
+            (backend.renderer.reserve_resident(base, capacity)?, false)
+        } else {
+            backend.renderer.resident_buffer(base, capacity)?
+        };
         if created {
             backend.addressed_mirrors.remove(&base);
+        }
+        // A larger alias using the same reservation must keep GPU writes
+        // to the existing prefix. Only the new tail needs an initial copy.
+        if !created
+            && extent.is_some()
+            && let Some(pool) = backend.resident.get_mut(&base)
+        {
+            if pool.size < size {
+                extended = true;
+                add_range(&mut pool.guest_dirty, base + pool.size..base + size);
+                pool.size = size;
+            }
+            pool.host_visible |= flags & 6 != 0;
+            pool.uncached |= uncached;
         }
         let refresh = created
             || backend
                 .resident
                 .get(&base)
-                .is_none_or(|pool| pool.size != size);
-        if refresh && capacity > size {
+                .is_none_or(|pool| pool.size != size && extent.is_none());
+        if (refresh || extended)
+            && capacity > size
+            && !size.is_multiple_of(echora_shader_abi::PAGE_SIZE)
+        {
             // A shorter replacement may reuse the previous pool's last
             // page. Keep the final guest bytes intact at unaligned ends.
-            let padding = capacity - size;
+            let padding = size.next_multiple_of(echora_shader_abi::PAGE_SIZE) - size;
             backend
                 .renderer
                 .upload_resident_with(base, size, padding, |_, bytes| bytes.fill(0))?;
@@ -19918,6 +19957,87 @@ mod pool_tests {
         let live = backend.renderer.resident_address(resident).unwrap();
         // Inspect addresses only. Never dispatch through a retired buffer.
         assert_eq!(&entries[..3], &[live, live, live + PAGE_SIZE]);
+    }
+
+    #[test]
+    fn larger_host_mirror_keeps_private_page_addresses_live() {
+        let Ok(Some(backend)) = Backend::create(None) else {
+            return;
+        };
+        if !backend.renderer.gpu.buffer_device_address {
+            return;
+        }
+        use echora_guest::memory::{Memory, READ, STATE_NORMAL, WRITE};
+        use echora_shader_abi::PAGE_SIZE;
+        let mut nvn = Nvn {
+            gpu: Some(backend),
+            gpu_checked: true,
+            ..Nvn::default()
+        };
+        let mut memory = Memory::new(1 << 39);
+        let base = 0x10_0000;
+        memory
+            .map(
+                base,
+                2 * PAGE_SIZE,
+                READ | WRITE,
+                STATE_NORMAL,
+                "aliased storage",
+            )
+            .unwrap();
+        let gpu = 0x10_0000_0000;
+        let mut cpu = echora_guest::cpu::Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: Some(0),
+        };
+        for (id, size, flags) in [(1, PAGE_SIZE, 0x21), (2, 2 * PAGE_SIZE, 0x24)] {
+            nvn.memory_pools.insert(
+                id,
+                Some(crate::nvn::PoolAllocation {
+                    storage: base,
+                    size,
+                    gpu: Some(gpu + (id - 1) * 2 * PAGE_SIZE),
+                    flags,
+                }),
+            );
+            nvn.pool_epoch += 1;
+            if id == 1 {
+                nvn.page_table(&mut guest).unwrap();
+                nvn.gpu
+                    .as_mut()
+                    .unwrap()
+                    .renderer
+                    .upload_resident(base, 0, &[0x5a; 4])
+                    .unwrap();
+            }
+        }
+        nvn.page_table(&mut guest).unwrap();
+        let before = nvn
+            .gpu
+            .as_ref()
+            .unwrap()
+            .renderer
+            .resident_address(base)
+            .unwrap();
+        // Only the larger pool covers this report. Inspect the table without
+        // executing shaders through potentially stale device addresses.
+        let (_, offset) = nvn
+            .resident_pool_binding_for(&mut guest, base + PAGE_SIZE, 16, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(offset, PAGE_SIZE);
+        nvn.page_table(&mut guest).unwrap();
+        let renderer = &nvn.gpu.as_ref().unwrap().renderer;
+        assert_eq!(renderer.page_table_entries()[0], before);
+        assert_eq!(renderer.page_table_entries()[1], 0);
+        assert_eq!(renderer.resident_address(base), Some(before));
+        renderer.check_page_table().unwrap();
+        let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
+        let token = renderer.read_resident(base, 0, 4).unwrap();
+        renderer.flush().unwrap();
+        assert_eq!(renderer.take_reads(&[token])[&token], [0x5a; 4]);
     }
 
     #[test]

@@ -75,6 +75,11 @@ reduced time per submission by 12% in a forest comparison with matching
 memory range counts. The two forest runs with this placement averaged
 22.37 FPS. The room reached 23.59 FPS. Overall frame rates changed little.
 
+The latest [Radeon runs](docs/research.md#private-pages-and-larger-host-visible-mirrors)
+measured **22.42 FPS in the forest** and **23.87 FPS in the post-cutscene
+room** with diagnostics off. The first 100 forest frames averaged
+16.03 FPS and the next 700 averaged 23.77 FPS.
+
 [Textures inside a single virtual mapping](docs/research.md#textures-inside-a-single-virtual-mapping)
 now skip a temporary allocation. Both Radeon routes together avoided
 385,613 allocations. With page checks and frame capture enabled, the
@@ -145,7 +150,10 @@ recorded one forest submission while buffers were held.
 as well. The room load recorded one submission while replaced textures
 were held. [Fence polling](docs/research.md#collecting-readbacks-in-submission-order)
 now collects deferred reads in submission order, even when the GPU
-finishes several batches during a poll. The cause of the Radeon faults
+finishes several batches during a poll. A [Radeon regression test](docs/research.md#private-pages-and-larger-host-visible-mirrors)
+also caught a stale page address when a larger CPU-visible pool shared
+storage with a private pool. Echora now preserves the private data
+when growing that buffer. The cause of the earlier Radeon faults
 remains open. The
 [page table check](docs/development.md#checking-gpu-page-mappings)
 can stop a diagnostic run if a new table points outside known allocations.

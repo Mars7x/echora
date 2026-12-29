@@ -217,6 +217,14 @@ entries. The counters `stat: shorter pool aliases covered` and
 these cases. The timer `stat: present us processing new pools` replaces
 `stat: present us scanning pools` and includes file offset resolution.
 
+For a private pool sharing storage with a larger CPU-visible pool, run
+`ECHORA_GPU=1 ECHORA_CHECK_PAGE_TABLE=1 cargo test -p echora-runtime --lib larger_host_mirror`
+on a Vulkan device supporting buffer addresses. The test compares
+the live buffer address with the cached entry after a report binding.
+In a gameplay report, `stat: private bindings reserving a larger alias`
+counts private bindings that need extra capacity. The counter
+`stat: resident mirrors extended` counts actual buffer growth.
+
 ## Buffer lifetime during command preparation
 
 A draw or dispatch can resolve an input before a later binding replaces

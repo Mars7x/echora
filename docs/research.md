@@ -3062,6 +3062,65 @@ stale submissions or sync timeouts. The 2,400 thumbnails showed no
 blackouts or tile flashes under the existing tests. The saves retained
 their checksums. Every interval still exceeded 16.67 ms.
 
+### Repeated forest pool finalization
+
+A temporary trace over forest presents 3,800–4,599 recorded 770
+finalizations of the same 10.65 MiB CPU-cached pool. Each had a
+matching initialization at the same storage address in the same
+present. The guest submission counter advanced between finalization
+and initialization in 193 cases. The counter also advanced between
+619 of the 770 initializations and their following finalizations,
+including the last release at 4,600.
+
+The run reached 22.591 FPS and the benchmark reported 5.760 seconds
+waiting for replay before pool finalization. An identical guest
+address does not establish that the underlying pages are still the
+same or that queued work no longer needs them. We kept the wait and
+removed the tracing before the next tests.
+
+### Private pages and larger host-visible mirrors
+
+A separate Radeon test found a stale GPU address without dispatching
+a shader through it. Two memory pools start at the same guest address.
+The first maps one private page. A report in the second page of a
+larger CPU-visible pool needs a device buffer too. Previously that
+binding replaced the private buffer while the cached table still
+pointed to its old address. A check at table construction could pass
+before the later replacement.
+
+The runtime now reserves enough room for both uses when a private
+page needs a buffer. Increasing the required capacity invalidates the
+old mapping. The renderer resolves pending reports, orders the copy
+after earlier writes and copies the old buffer into the larger one
+before retiring it. Only the private range contributes private pages.
+The regression test also adds the second pool after the first table
+build, checks that the adjacent page stays unmapped and reads back
+four bytes written before growth.
+
+We ran the saved routes with page checks and asynchronous 160×90
+capture, then reversed the order with both options off.
+
+| Route | Checks and capture | FPS | p95 ms | Guest thread 85 ms/frame | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | On | 21.573 | 66.587 | 27.874 | 30.450 |
+| Room | On | 23.309 | 47.520 | 25.014 | 21.367 |
+| Room | Off | 23.867 | 47.684 | 24.252 | 19.354 |
+| Forest | Off | 22.415 | 62.816 | 26.153 | 28.696 |
+
+All 910 forest and 1,604 room tables passed. None of the 2,400
+thumbnails met the blackout or tile flash thresholds. All four runs
+completed without device loss, skipped GPU work, stale submissions or
+sync timeouts. Both saves retained their checksums. Neither route
+recorded a private binding reserving a larger alias or an extension
+of a live mirror during measurement. The regression test establishes
+the address error and its fix, but the earlier Radeon device losses
+remain unexplained.
+
+The ordinary forest run measured 16.028 FPS on approach and 23.768
+over the remaining 700 intervals. Guest execution and replay overlap.
+Each took longer per frame than the 16.67 ms budget on both routes.
+No measured interval met that budget.
+
 ### Where the image memory went
 
 A diagnostic build of `d8c343fe` sampled the two saved routes every ten

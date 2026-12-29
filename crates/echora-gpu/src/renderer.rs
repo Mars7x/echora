@@ -1861,6 +1861,26 @@ impl Renderer {
         Ok((buffer, true))
     }
 
+    /// Extend a live mirror without losing writes made through its old
+    /// device address. A smaller alias can keep using the existing prefix.
+    pub fn reserve_resident(&mut self, key: u64, bytes: u64) -> Result<vk::Buffer, String> {
+        let &(old, _, held) = self.resident.get(&key).ok_or("no live resident mirror")?;
+        if held >= bytes {
+            return Ok(old);
+        }
+        let commands = self.commands()?;
+        self.end_condition();
+        self.occlusion_resolve(commands);
+        // Unlike staging uploads the source can contain shader writes.
+        self.memory_barrier()?;
+        // The old allocation retires with this recording slot. No submission
+        // intervenes before the transfer, which reads the old allocation.
+        let (new, _) = self.resident_buffer(key, bytes)?;
+        self.copy_to_resident(key, 0, old, 0, held)?;
+        self.stat("stat: resident mirrors extended", 1);
+        Ok(new)
+    }
+
     fn retire_image(&mut self, image: Target) {
         if self.binding_retirements.active {
             self.binding_retirements.images.push(image);
@@ -2587,7 +2607,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Record a copy of `length` ring bytes at `offset` of `source` into
+    /// Record a copy of `length` ring or resident bytes at `offset` of `source` into
     /// resident buffer `key` at `at`, ordered after earlier work.
     fn copy_to_resident(
         &mut self,
