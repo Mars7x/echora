@@ -1553,6 +1553,49 @@ impl Backend {
         Ok(())
     }
 
+    // A mirror created after a GPU write missed the original broadcast.
+    // Copy uniquely owned spans and leave writeback with the producer.
+    fn import_pending_writes(
+        &mut self,
+        base: u64,
+        uploads: &mut Vec<std::ops::Range<u64>>,
+    ) -> Result<(), String> {
+        let mut copies = Vec::new();
+        for pool in self.resident.values() {
+            if pool.base == base || pool.gpu_dirty.is_empty() {
+                continue;
+            }
+            for range in uploads.iter() {
+                for piece in ranges_within(&pool.gpu_dirty, range.clone()) {
+                    copies.push((piece, pool.base));
+                }
+            }
+        }
+        copies.sort_unstable_by_key(|(piece, _)| piece.start);
+        let mut previous_end = 0;
+        for (i, (piece, source)) in copies.iter().enumerate() {
+            // Without a unique writer, retain the existing guest path.
+            let overlaps_previous = previous_end > piece.start;
+            previous_end = previous_end.max(piece.end);
+            if overlaps_previous
+                || copies
+                    .get(i + 1)
+                    .is_some_and(|(next, _)| next.start < piece.end)
+            {
+                continue;
+            }
+            self.renderer.copy_resident_bytes(
+                *source,
+                piece.start - source,
+                base,
+                piece.start - base,
+                piece.end - piece.start,
+            )?;
+            remove_range(uploads, piece.clone());
+        }
+        Ok(())
+    }
+
     /// A compute grid has three u32 words. Assemble it in one of its
     /// writers only if every byte has exactly one source. Validate the
     /// entire plan before recording any transfers.
@@ -12242,19 +12285,20 @@ impl Nvn {
         } else {
             guest..guest + length
         };
-        let uploads = ranges_within(&pool.guest_dirty, bound.clone());
+        let mut uploads = ranges_within(&pool.guest_dirty, bound.clone());
         if !uploads.is_empty() {
-            remove_range(&mut pool.guest_dirty, bound);
+            for range in &uploads {
+                pool.forget_reports(range.clone());
+            }
+            remove_range(&mut pool.guest_dirty, bound.clone());
+            if backend.aliased_mirrors.contains(&base) && backend.resident_writes_pending(&bound) {
+                backend.import_pending_writes(base, &mut uploads)?;
+            }
         }
         for range in uploads {
             let length = range.end - range.start;
             let backend = self.gpu.as_mut().unwrap();
             backend.stat("stat: dispatch storage bytes", length);
-            backend
-                .resident
-                .get_mut(&base)
-                .unwrap()
-                .forget_reports(range.clone());
             // Guest bytes go straight into the staging ring.
             backend.renderer.upload_resident_with(
                 base,
@@ -24830,6 +24874,48 @@ mod replay_input_wait_tests {
             .state
             .insert("GpuAddress".into(), args([address, 0, 0, 0]));
         Some((nvn, memory, base, address))
+    }
+
+    #[test]
+    fn late_alias_reads_pending_report_between_guest_uploads() {
+        let Some((mut nvn, mut memory, base, address)) = counter_fixture(0x24) else {
+            return;
+        };
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let guest = base + 8192;
+        core.memory.write_u32(guest, 7).unwrap();
+        core.memory.write_u32(guest + 60, 9).unwrap();
+        let writer = guest + 16;
+        nvn.bind_resident_allocation(&mut core, writer, 16, true, (writer, 32, 0x24))
+            .unwrap();
+        nvn.gpu_samples_reset().unwrap();
+        assert!(
+            nvn.gpu_samples_report(&mut core, address + 8192 + 16, 42)
+                .unwrap()
+        );
+        let (_, offset) = nvn
+            .resident_pool_binding(&mut core, guest, 64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(offset, guest - base);
+        let backend = nvn.gpu.as_mut().unwrap();
+        assert_eq!(backend.renderer.completed_serial(), 0);
+        assert_eq!(core.memory.read_u64(writer + 8).unwrap(), 0);
+        assert!(backend.resident[&base].gpu_dirty.is_empty());
+        assert_eq!(backend.resident[&writer].gpu_dirty, [writer..writer + 16]);
+        let token = backend.renderer.read_resident(base, offset, 64).unwrap();
+        nvn.resolve_resident(&mut core, Some(guest..guest + 64))
+            .unwrap();
+        let copy = nvn.gpu.as_mut().unwrap().renderer.take_reads(&[token]);
+        assert_eq!(&copy[&token][24..32], &42u64.to_le_bytes());
+        assert_eq!(&copy[&token][..4], &7u32.to_le_bytes());
+        assert_eq!(&copy[&token][60..], &9u32.to_le_bytes());
+        assert_eq!(core.memory.read_u64(writer + 8).unwrap(), 42);
     }
 
     #[test]

@@ -130,6 +130,9 @@ matches the current table.
 now use the buffer that supplied the counts. When separate buffers
 supply different words of a complete dispatch grid, Echora can combine
 them on the GPU without waiting for a CPU readback.
+When a second buffer starts sharing memory after a visibility report,
+Echora copies the pending report on the GPU and uploads only the
+surrounding guest data.
 [Indirect compute dispatches](docs/research.md#checking-workgroup-counts)
 now use one fewer barrier when preparing a grid. Direct mesh draws and
 dispatches check workgroup counts against the GPU's limits.

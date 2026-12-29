@@ -517,6 +517,12 @@ for overlapping counter writes and `cargo test -p echora-gpu --lib resident_copi
 for copy bounds and pending source and destination reports. These tests
 can skip without a GPU backend.
 
+Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib late_alias` to check
+a buffer created after a pending report. The test reads a 64-byte buffer
+and checks timestamp 42 between guest words 7 and 9. It also checks that
+the original buffer still owns writeback and binding completes without
+waiting for a submission.
+
 In gameplay reports, `stat: indirect grids gathered on GPU` counts
 complete grids assembled by GPU copies. The separate counter
 `stat: indirect arguments gathered across mirrors` records fallbacks

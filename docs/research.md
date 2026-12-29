@@ -4043,6 +4043,14 @@ too. The runtime now records a GPU copy to each overlapping mirror and
 keeps a single owner for writeback. It checks for possible aliases on
 allocation and growth, so unrelated reports can stay batched.
 
+A buffer created after the report missed that copy. On software Vulkan,
+a new 64-byte binding read timestamp zero from guest memory even though
+a smaller buffer already held timestamp 42. Before staging guest data,
+Echora now checks overlapping buffers for pending GPU writes. It copies
+each uncontested span directly between buffers and removes it from the
+upload list. The original writer retains responsibility for CPU writeback.
+Spans with competing writers keep the previous guest upload behavior.
+
 The [regression](development.md#testing-indirect-counts) reads the
 selected four-byte mesh count and twelve-byte compute grid back from
 Vulkan buffers. It verifies 3 and (3, 3, 3), then (5, 3, 3) when the
