@@ -1371,6 +1371,7 @@ dependencies = [
  "ab_glyph",
  "anyhow",
  "astc-decode",
+ "bytemuck",
  "crc32fast",
  "ctt-astcenc",
  "echora-audio",

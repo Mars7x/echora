@@ -7567,21 +7567,29 @@ impl Nvn {
                 // written into the buffer when the command runs.
                 if rest == "UpdateUniformBuffer" {
                     let (offset, size) = (command.x[3], command.x[4]);
-                    let guest = self
-                        .gpu_to_guest(command.x[1] + offset, size)
-                        .map_err(stop)?;
-                    let bytes: Vec<u8> = command
+                    let address = command.x[1]
+                        .checked_add(offset)
+                        .ok_or_else(|| stop("uniform update address overflow".into()))?;
+                    let guest = self.gpu_to_guest(address, size).map_err(stop)?;
+                    // Captured words already have guest byte order on little-endian
+                    // hosts. Exclude any padding in the final word.
+                    #[cfg(target_endian = "little")]
+                    let words = &command.captured;
+                    #[cfg(target_endian = "big")]
+                    let words = &command
                         .captured
                         .iter()
-                        .flat_map(|word| word.to_le_bytes())
-                        .take(size as usize)
-                        .collect();
+                        .map(|w| w.to_le())
+                        .collect::<Vec<_>>();
+                    let bytes = bytemuck::cast_slice::<u64, u8>(words)
+                        .get(..size as usize)
+                        .ok_or_else(|| stop("truncated uniform update".into()))?;
                     self.wait_for_queue_reads(
                         "stat: queued read waits before uniform update",
                         guest..guest + size,
                     )
                     .map_err(stop)?;
-                    core.memory.write(guest, &bytes)?;
+                    core.memory.write(guest, bytes)?;
                     self.gpu_invalidate(guest..guest + size, None);
                     return Ok(());
                 }
@@ -10438,13 +10446,15 @@ fn capture(command: &mut Command, core: &Guest) -> Result<(), Trap> {
                     ),
                 });
             }
-            let mut bytes = vec![0u8; size.next_multiple_of(8) as usize];
+            let mut words = vec![0u64; size.div_ceil(8) as usize];
+            let bytes = bytemuck::cast_slice_mut(&mut words);
             core.memory
                 .read(command.x[5], &mut bytes[..size as usize])?;
-            command.captured = bytes
-                .chunks(8)
-                .map(|word| u64::from_le_bytes(word.try_into().unwrap_or_default()))
-                .collect();
+            #[cfg(target_endian = "big")]
+            for word in &mut words {
+                *word = u64::from_le(*word);
+            }
+            command.captured = words;
         }
         // Push{Graphics,Compute}Constants(cmd, int table, int offset, int
         // bytes, const void* data): the words now (the driver clamps to the
@@ -14366,6 +14376,98 @@ mod tests {
         );
         register(&mut nvn, &mut guest, 1);
         assert!(nvn.descriptor_history.is_empty());
+    }
+
+    #[test]
+    fn uniform_update_preserves_recorded_bytes_and_destination_edges() {
+        check_uniform_updates(false);
+    }
+
+    #[test]
+    #[ignore = "manual uniform update benchmark"]
+    fn uniform_update_cost() {
+        check_uniform_updates(true);
+    }
+
+    fn check_uniform_updates(benchmark: bool) {
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let base = 0x10000;
+        memory
+            .map(base, 0x40000, READ | WRITE, STATE_NORMAL, "uniform updates")
+            .unwrap();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut nvn = Nvn {
+            gpu_checked: true,
+            ..Default::default()
+        };
+        let gpu = 0x80000;
+        let source = base + 3;
+        let dest = base + 0x20000;
+        nvn.memory_pools.insert(
+            1,
+            Some(PoolAllocation {
+                storage: dest,
+                size: 0x20000,
+                gpu: Some(gpu),
+                flags: 4,
+            }),
+        );
+        for size in [0, 1, 7, 8, 9, 256, 4095, 16384, 65536] {
+            let mut update = Command {
+                name: "nvnCommandBufferUpdateUniformBuffer",
+                x: [0, gpu, 0x20000, 5, size, source, 0, 0],
+                v: [0; 8],
+                captured: Vec::new(),
+                states: Default::default(),
+            };
+            let size = size as usize;
+            let bytes: Vec<u8> = (0..size).map(|i| (i * 13 + 7) as u8).collect();
+            core.memory.write(source, &bytes).unwrap();
+            if benchmark && size >= 256 {
+                let count = (1 << 22) / size;
+                let start = std::time::Instant::now();
+                for _ in 0..count {
+                    update.captured = Vec::new();
+                    capture(&mut update, &core).unwrap();
+                    nvn.execute_command(&update, &mut core).unwrap();
+                }
+                println!(
+                    "update {size} ns {}",
+                    start.elapsed().as_nanos() / count as u128
+                );
+            }
+            capture(&mut update, &core).unwrap();
+            let padded: Vec<u8> = update
+                .captured
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            assert_eq!(&padded[..size], bytes);
+            assert_eq!(&padded[size..], vec![0; size.next_multiple_of(8) - size]);
+            core.memory.write(source, &vec![0; size]).unwrap();
+            core.memory.write(dest + 4, &vec![0x55; size + 2]).unwrap();
+            nvn.execute_command(&update, &mut core).unwrap();
+            let mut result = vec![0; size + 2];
+            core.memory.read(dest + 4, &mut result).unwrap();
+            assert_eq!(result[0], 0x55);
+            assert_eq!(&result[1..=size], bytes);
+            assert_eq!(result[size + 1], 0x55);
+            if size == 9 {
+                // Reject a missing final word before writing even the prefix.
+                core.memory.write(dest + 5, &[0x55; 9]).unwrap();
+                let tail = update.captured.pop().unwrap();
+                assert!(nvn.execute_command(&update, &mut core).is_err());
+                assert!(core.memory.equals(dest + 5, &[0x55; 9]).unwrap());
+                update.captured.push(tail);
+                update.x[1] = u64::MAX;
+                assert!(nvn.execute_command(&update, &mut core).is_err());
+            }
+        }
     }
 
     #[test]

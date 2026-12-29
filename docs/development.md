@@ -218,6 +218,19 @@ Run `cargo test -p echora-runtime --lib replay_resumes_mixed_bindings`
 with and without `ECHORA_NVN_PROFILE=1` to check both execution paths
 with a two-command budget.
 
+## Testing uniform updates
+
+Run `cargo test -p echora-runtime --lib uniform_update` to check the
+recorded words, padding and write boundaries. Use a Vulkan device for
+`a_queued_uniform_update_waits_for_an_aliased_read_only`. That test can
+skip without the required GPU features.
+
+To reproduce the [CPU measurements](research.md#capturing-uniform-updates),
+replace `replay_binding_cost` in the preceding benchmark command with
+`uniform_update_cost`. Each line reports the size in bytes and the
+mean elapsed nanoseconds per capture and replay over about 4 MiB.
+The test uses checked guest memory with the GPU backend disabled.
+
 ## Testing indirect counts
 
 Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib indirect_arguments_follow`

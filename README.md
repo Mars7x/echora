@@ -39,8 +39,10 @@ linked this failure to the Radeon crashes. Both saved routes still
 need hardware testing.
 
 [Replaying texture and buffer bindings](docs/research.md#single-slot-binding-replay)
-took 16.6% less CPU time in a test of 65,536 mixed commands. The
-gameplay figures above predate this change.
+took 16.6% less CPU time in a test of 65,536 mixed commands.
+[Recording and replaying a 16 KiB uniform update](docs/research.md#capturing-uniform-updates)
+fell from 8.32 to 1.71 µs in a separate CPU test. The gameplay figures
+above predate both changes.
 
 <details>
 <summary>Earlier benchmarks, rendering fixes and Radeon diagnostics</summary>

@@ -1986,6 +1986,33 @@ per-run medians fell from 1.194 to 0.996 ms per batch, with the revised
 path faster in every pair. The benchmark excludes draws and GPU waits.
 Gameplay FPS remains unmeasured on this build.
 
+### Capturing uniform updates
+
+One forest profile recorded 64,732 `UpdateUniformBuffer` calls.
+Each command saved its data as little-endian words. Recording used
+a temporary byte vector and replay rebuilt the bytes one at a time.
+Echora now reads directly into zero-padded words. On little-endian
+hosts replay borrows the requested bytes from those words. The
+existing queue read wait still precedes the write and overlapping GPU
+copies are still invalidated afterward.
+
+The [CPU benchmark](development.md#testing-uniform-updates) captures
+and executes each command using the same unaligned guest addresses.
+The table gives median ns per update across 21 alternating pairs.
+The revised build took less time in every pair at each size.
+
+| Bytes | Previous ns | Revised ns |
+| ---: | ---: | ---: |
+| 256 | 264 | 124 |
+| 4,095 | 2,630 | 912 |
+| 16,384 | 8,324 | 1,713 |
+| 65,536 | 32,174 | 5,641 |
+
+The test changes the source after recording and checks both neighbors
+of the destination. It also checks zero-length updates, the last word’s
+padding, truncated captures and address overflow. The benchmark omits
+GPU waits and does not establish the distribution of sizes in gameplay.
+
 ### Packing texture scaling flags directly
 
 Graphics and compute shaders read up to 128 texture scaling flags
