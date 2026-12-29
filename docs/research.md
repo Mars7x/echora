@@ -4927,6 +4927,33 @@ drawing and the wait for the reports. A separate experiment removing
 duplicate condition checks gave mixed timings and was dropped. Gameplay
 FPS and Radeon stability remain unverified for this change.
 
+### Texture handle evaluation
+
+Echora follows the inputs of bindless texture handles backwards when
+it translates a shader. It removes unrelated expressions and renumbers
+the remaining ones in dependency order. Both sides of a selection
+remain available, and only the selected side reads memory at draw time.
+The smallest plans now initialize 16 cache entries instead of 128.
+Plans with more than 128 live expressions still allocate a larger cache.
+
+The [CPU benchmark](development.md#timing-texture-handle-evaluation)
+inserts unused assignments into a six-instruction shader. Median times
+below come from 12 paired runs with alternating order on CPUs 4–7.
+Every pair improved at each size.
+
+| Overwritten assignments | Before, ns per evaluation | After, ns per evaluation |
+| ---: | ---: | ---: |
+| 0 | 39.9 | 27.5 |
+| 96 | 39.9 | 27.2 |
+| 192 | 91.8 | 27.2 |
+| 480 | 123.7 | 26.9 |
+
+The last two cases previously needed a heap allocation on every
+evaluation. The test excludes shader compilation, guest memory
+synchronization and drawing. The distribution of these plan sizes
+on the saved routes is unknown, so the results do not establish
+a gameplay FPS gain.
+
 ### Waiting for GPU submissions
 
 In a [transfer test](development.md#timing-submission-flushes) on

@@ -127,6 +127,20 @@ The three rows give median nanoseconds per list with unchanged bindings,
 an unrelated pending write and a changing ninth handle. The regression
 test also checks missing handles, duplicates and overlapping writes.
 
+### Timing texture handle evaluation
+
+```sh
+cargo test --locked --offline --config 'profile.test.package.echora-shader.opt-level=3' -p echora-shader --lib handle_evaluation_cost -- --ignored --nocapture
+```
+
+Each line gives the number of overwritten register assignments and
+elapsed nanoseconds for 65,536 evaluations. The shader loads one
+texture handle from a storage buffer using a changing material index.
+The test compiles each plan once, discards one warm-up batch and
+checks the sum of the reported handles after each timed batch.
+Divide the median of eight batches by 65,536 for nanoseconds per
+evaluation. See the [paired results](research.md#texture-handle-evaluation).
+
 ### Timing submission flushes
 
 Run on the same driver with validation disabled for timing.

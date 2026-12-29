@@ -50,36 +50,67 @@ enum Expr {
     Select(Id, Id, Id),
 }
 
-/// Only constants reachable from a handle can cause a CPU read.
-/// The compiler appends operands before their users. Propagate bank
-/// masks once in that order, including both arms of a selection and
-/// every input to a global load's address.
-fn handle_banks(expressions: &[Expr], handles: &[Id]) -> u32 {
-    if handles.is_empty() {
-        return 0;
-    }
-    let mut masks = Vec::with_capacity(expressions.len());
-    for &expr in expressions {
-        let mask = match expr {
-            Expr::Constant { bank, .. } => 1u32.checked_shl(u32::from(bank)).unwrap_or(0),
-            Expr::Literal(_) | Expr::LocalId(_) | Expr::GroupId(_) => 0,
-            Expr::Not(a) | Expr::ShiftLeft(a, _) => masks[a],
-            Expr::Add(a, b) | Expr::Multiply(a, b) | Expr::And(a, b) | Expr::NotEqual(a, b) => {
-                masks[a] | masks[b]
+impl Expr {
+    fn operands(&mut self, mut visit: impl FnMut(&mut Id)) {
+        match self {
+            Self::Literal(_) | Self::Constant { .. } | Self::LocalId(_) | Self::GroupId(_) => {}
+            Self::Not(a) | Self::ShiftLeft(a, _) => visit(a),
+            Self::Add(a, b) | Self::Multiply(a, b) | Self::And(a, b) | Self::NotEqual(a, b) => {
+                [a, b].into_iter().for_each(visit);
             }
-            Expr::Select(cond, a, b) => masks[cond] | masks[a] | masks[b],
-            Expr::Load {
+            Self::Select(cond, a, b) => [cond, a, b].into_iter().for_each(visit),
+            Self::Load {
                 base: [a, b],
                 offset: [lo, hi],
                 ..
             }
-            | Expr::MultiplyAddWide {
+            | Self::MultiplyAddWide {
                 a, b, c: [lo, hi], ..
-            } => masks[a] | masks[b] | masks[lo] | masks[hi],
-        };
-        masks.push(mask);
+            } => [a, b, lo, hi].into_iter().for_each(visit),
+        }
     }
-    handles.iter().fold(0, |mask, &id| mask | masks[id])
+}
+
+/// Keep the per-draw cache proportional to the inputs of sampled handles.
+/// Operands precede their users, so one reverse walk reaches both branches
+/// of each selection and every word used to compute a load address.
+fn compact_handles(expressions: &mut Vec<Expr>, handles: &mut [Id]) -> u32 {
+    if handles.is_empty() {
+        expressions.clear();
+        return 0;
+    }
+    let mut mapped = vec![None; expressions.len()];
+    for &id in handles.iter() {
+        mapped[id] = Some(0);
+    }
+    let mut banks = 0;
+    for (id, expr) in expressions.iter_mut().enumerate().rev() {
+        if mapped[id].is_some() {
+            if let Expr::Constant { bank, .. } = *expr {
+                banks |= 1u32.checked_shl(u32::from(bank)).unwrap_or(0);
+            }
+            expr.operands(|input| mapped[*input] = Some(0));
+        }
+    }
+    // Assign dense IDs in dependency order. No handle is evaluated here,
+    // so unavailable inputs on unselected paths remain unread.
+    for (next, id) in mapped.iter_mut().flatten().enumerate() {
+        *id = next;
+    }
+    let mut ids = mapped.iter();
+    expressions.retain_mut(|expr| {
+        if ids.next().expect("one mapping per expression").is_none() {
+            return false;
+        }
+        expr.operands(|input| {
+            *input = mapped[*input].expect("live expression depends on a live input")
+        });
+        true
+    });
+    for id in handles {
+        *id = mapped[*id].expect("all handles are live");
+    }
+    banks
 }
 
 /// Expressions for handles read in a straight-line shader prefix, with
@@ -114,7 +145,7 @@ impl HandleReads {
                 break;
             }
         }
-        let constant_banks = handle_banks(&compiler.expressions, &compiler.handles);
+        let constant_banks = compact_handles(&mut compiler.expressions, &mut compiler.handles);
         Self {
             expressions: compiler.expressions,
             handles: compiler.handles,
@@ -139,13 +170,23 @@ impl HandleReads {
         mut read: impl FnMut(Input) -> Option<u32>,
         mut handle: impl FnMut(u32),
     ) {
-        let mut local = [None; 128];
+        let mut small;
+        let mut local;
         let mut allocated;
-        let evaluated = if self.expressions.len() <= local.len() {
-            &mut local[..self.expressions.len()]
-        } else {
-            allocated = vec![None; self.expressions.len()];
-            &mut allocated
+        let evaluated: &mut [_] = match self.expressions.len() {
+            0 => return,
+            1..=16 => {
+                small = [None; 16];
+                &mut small
+            }
+            17..=128 => {
+                local = [None; 128];
+                &mut local
+            }
+            n => {
+                allocated = vec![None; n];
+                &mut allocated
+            }
         };
         for &id in &self.handles {
             if let Some(word) = self.word(id, &mut read, evaluated) {
@@ -1267,20 +1308,67 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn overwritten_inputs_do_not_force_a_handle_bank_read() {
+    fn with_overwrites(count: usize) -> Vec<Instruction> {
         let mut code = program().to_vec();
-        code.insert(
-            1,
-            op(Op::Mov {
-                d: Reg(0),
-                src: Src::Const { bank: 5, offset: 8 },
-                lanes: 15,
+        code.splice(
+            1..1,
+            (0..count).map(|i| {
+                op(Op::Mov {
+                    d: Reg(0),
+                    src: Src::Const {
+                        bank: 5,
+                        offset: (i * 4) as u16,
+                    },
+                    lanes: 15,
+                })
             }),
         );
-        let plan = HandleReads::compile(&code);
+        code
+    }
+
+    #[test]
+    #[ignore = "manual texture handle benchmark"]
+    fn handle_evaluation_cost() {
+        use std::hint::black_box;
+        for count in [0, 96, 192, 480] {
+            let plan = HandleReads::compile(&with_overwrites(count));
+            for pass in 0..9 {
+                let start = std::time::Instant::now();
+                let mut sum = 0u64;
+                for i in 0..65536u32 {
+                    black_box(&plan).evaluate(
+                        |input| match input {
+                            Input::Constant { bank: 0, .. } => Some(0),
+                            Input::Constant { bank: 3, .. } => Some(i),
+                            Input::GlobalWord {
+                                address,
+                                word: 1,
+                                words: 2,
+                            } => Some(address as u32),
+                            _ => None,
+                        },
+                        |handle| sum += u64::from(handle),
+                    );
+                }
+                let elapsed = start.elapsed();
+                assert_eq!(sum, 16 * 65535 * 65536u64 / 2);
+                if pass != 0 {
+                    eprintln!("handle {count} {}", elapsed.as_nanos());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overwritten_inputs_do_not_force_a_handle_bank_read() {
+        let plan = HandleReads::compile(&with_overwrites(480));
+        assert_eq!(
+            plan.expressions.len(),
+            HandleReads::compile(&program()).expressions.len()
+        );
         assert!(
-            plan.expressions
+            !plan
+                .expressions
                 .iter()
                 .any(|e| matches!(e, Expr::Constant { bank: 5, .. }))
         );
@@ -1288,6 +1376,60 @@ mod tests {
         assert!(plan.may_read_bank(0));
         assert!(plan.may_read_bank(3));
         assert!(plan.may_read_bank(32));
+    }
+
+    #[test]
+    fn compact_handles_keep_lazy_reads_and_duplicate_outputs() {
+        for count in [0, 16, 128] {
+            let mut expressions = vec![
+                Expr::Literal(42),
+                Expr::Constant { bank: 1, offset: 0 },
+                Expr::Literal(99),
+                Expr::Constant { bank: 2, offset: 4 },
+                Expr::Constant { bank: 3, offset: 8 },
+                Expr::Select(1, 3, 4),
+                Expr::Add(5, 5),
+            ];
+            let mut handles = vec![6, 5, 6];
+            for i in 0..count {
+                handles.push(expressions.len());
+                expressions.push(Expr::Literal(i));
+            }
+            let constant_banks = compact_handles(&mut expressions, &mut handles);
+            assert_eq!(expressions.len(), 5 + count as usize);
+            let plan = HandleReads {
+                expressions,
+                handles,
+                constant_banks,
+            };
+            for choice in [0, 1] {
+                let mut reads = Vec::new();
+                let mut results = Vec::new();
+                plan.evaluate(
+                    |input| {
+                        let Input::Constant { bank, .. } = input else {
+                            panic!()
+                        };
+                        reads.push(bank);
+                        match bank {
+                            1 => Some(choice),
+                            2 => Some(7),
+                            3 => None,
+                            _ => panic!(),
+                        }
+                    },
+                    |word| results.push(word),
+                );
+                assert_eq!(reads, [1, if choice == 1 { 2 } else { 3 }]);
+                let mut expected = if choice == 1 {
+                    vec![14, 7, 14]
+                } else {
+                    Vec::new()
+                };
+                expected.extend(0..count);
+                assert_eq!(results, expected);
+            }
+        }
     }
 
     #[test]
@@ -1311,11 +1453,12 @@ mod tests {
             },
             Expr::Select(7, 9, 0),
         ]);
-        assert_eq!(handle_banks(&expressions, &[]), 0);
-        assert_eq!(handle_banks(&expressions, &[8]), 0x0f);
-        assert_eq!(handle_banks(&expressions, &[9]), 0x7f);
-        assert_eq!(handle_banks(&expressions, &[10]), 0xff);
-        assert_eq!(handle_banks(&expressions, &[8, 7]), 0x8f);
+        let banks = |ids: &[Id]| compact_handles(&mut expressions.clone(), &mut ids.to_vec());
+        assert_eq!(banks(&[]), 0);
+        assert_eq!(banks(&[8]), 0x0f);
+        assert_eq!(banks(&[9]), 0x7f);
+        assert_eq!(banks(&[10]), 0xff);
+        assert_eq!(banks(&[8, 7]), 0x8f);
     }
 
     #[test]
