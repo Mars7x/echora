@@ -1267,6 +1267,32 @@ fell within the control range, passed replay checks and missed the
 The runner with hints had SHA-256
 `511b499c06a0ef27a1a8f112328894023b14fa84f4937524bffe69e4cc13f90b`.
 
+### Reusing the guest memory index
+
+All 13 generations in the [forest trace](#repeated-guest-memory-lookups)
+contained the same 4,518 guest-to-file mappings in the same lookup order.
+Echora now compares guest address, length, file and offset in the
+original lookup order before rebuilding the index. A change to any tuple or
+to alias priority triggers a rebuild. Every generation clears cached
+write results. The index contains no GPU handles and does not change
+the wait before finalizing a pool.
+
+An optimized CPU harness replayed all 400,000 queries and checked the
+ordered answers byte for byte against the saved results. All matched.
+The table shows medians across eight paired runs in alternating order.
+Each run timed 51 passes for the 12 refreshes after the first build
+and 25 passes for the entire trace, including the initial build.
+
+| Work | Previous | Revised |
+| --- | ---: | ---: |
+| 12 refreshes with identical mappings | 1,994.90 µs | 38.36 µs |
+| Queries including all index updates | 10.94 ns/query | 6.18 ns/query |
+
+The harness supplied mappings from arrays. It excludes live pool
+enumeration, GPU work and waits. The extra ordered copy uses about
+141 KiB of tuple data at this size. The timing does not predict FPS
+or the cost when mappings change on every update.
+
 ### Replay chunk size at the ladder
 
 The replay thread gives other NVN callers a chance to run between

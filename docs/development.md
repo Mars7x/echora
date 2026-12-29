@@ -216,6 +216,11 @@ files. The two DMA tests above exercise actual imports separately.
 
 ## Checking GPU page mappings
 
+Run `cargo test -p echora-runtime --lib shared_span` to check the
+[guest memory index](research.md#reusing-the-guest-memory-index).
+The refresh test checks alias priority, cache invalidation, changes to
+file offsets and removal of the last mapping. It runs without a GPU.
+
 Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib page_table_patch_matches`
 on a Vulkan device with buffer device addresses. This compares a patch
 with a fresh build after adding an [overlapping pool](research.md#overlapping-pools-in-incremental-page-tables).

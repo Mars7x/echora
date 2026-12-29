@@ -41,8 +41,9 @@ in shader buffers and GPU page table reads.
 preserve the mapping order of a full rebuild when pools overlap.
 [Recording counter reports](docs/research.md#recording-repeated-visibility-reports)
 and [copying completed reports back](docs/research.md#copying-completed-reports-back)
-got faster in isolated tests. Gameplay measurements for these changes
-are pending.
+got faster in isolated tests. [Reusing unchanged guest memory mappings](docs/research.md#reusing-the-guest-memory-index)
+cut the time to replay 400,000 recorded forest lookups from 4.38 to
+2.47 ms, including index updates. Gameplay measurements are pending.
 
 <details>
 <summary>Earlier benchmarks, rendering fixes and Radeon diagnostics</summary>

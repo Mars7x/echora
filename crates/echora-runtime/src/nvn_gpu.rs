@@ -925,6 +925,9 @@ struct InputWrite {
 /// order when several spans cover a request.
 struct GuestFileIndex {
     generation: usize,
+    /// Original order breaks ties between aliases. Compare it before
+    /// sorting thousands of spans again after pool recreation.
+    mappings: Vec<(u64, u64, i32, u64)>,
     spans: Vec<GuestFileSpan>,
     buckets: super::SpanBuckets,
     // Remember search positions for nearby requests within this generation.
@@ -951,7 +954,10 @@ impl Default for GuestFileIndex {
 
 impl GuestFileIndex {
     fn new(generation: usize, mappings: impl Iterator<Item = (u64, u64, i32, u64)>) -> Self {
+        let mappings: Vec<_> = mappings.collect();
         let mut spans: Vec<_> = mappings
+            .iter()
+            .copied()
             .enumerate()
             .filter_map(|(order, (guest, length, file, offset))| {
                 Some(GuestFileSpan {
@@ -974,11 +980,29 @@ impl GuestFileIndex {
         buckets.rebuild(&spans, |span| span.guest);
         Self {
             generation,
+            mappings,
             spans,
             buckets,
             hints: Default::default(),
             input_writes: Box::new(std::array::from_fn(|_| None)),
             walks: Default::default(),
+        }
+    }
+
+    fn refresh(
+        &mut self,
+        generation: usize,
+        mappings: impl Iterator<Item = (u64, u64, i32, u64)> + Clone,
+    ) {
+        if self.mappings.iter().copied().eq(mappings.clone()) {
+            // Only the guest-to-file translation is unchanged. The
+            // allocation and the writes to those bytes may be new.
+            self.generation = generation;
+            self.input_writes.fill_with(|| None);
+        } else {
+            let walks = self.walks.get();
+            *self = Self::new(generation, mappings);
+            self.walks.set(walks);
         }
     }
 
@@ -11638,9 +11662,7 @@ impl Nvn {
                     .iter()
                     .map(move |&(at, length, file, offset)| (base + at, length, file, offset))
             });
-            let walks = index.walks.get();
-            *index = GuestFileIndex::new(backend.share_generation, whole.chain(pieces));
-            index.walks.set(walks);
+            index.refresh(backend.share_generation, whole.chain(pieces));
         }
         Some(index)
     }
@@ -21912,6 +21934,34 @@ mod pool_tests {
         );
         assert_eq!(index.range(0x13ff, 0x400), None);
         assert_eq!(index.range(u64::MAX, 8), None);
+    }
+
+    #[test]
+    fn shared_span_refresh_preserves_only_identical_translations() {
+        let a = (0x1000, 0x100, 3, 0x8000);
+        let b = (0x1000, 0x80, 4, 0x9000);
+        let mut index = GuestFileIndex::new(1, [a, b].into_iter());
+        let original = index.spans.as_ptr();
+        index.input_writes[7] = Some(super::InputWrite {
+            guest: 0x1000..0x1010,
+            revision: 2,
+            completed: 3,
+            serial: Some(4),
+        });
+        assert_eq!(index.overlapping(0x1000..0x1010).count(), 2);
+        index.refresh(2, [a, b].into_iter());
+        assert_eq!(index.generation, 2);
+        assert_eq!(index.spans.as_ptr(), original);
+        assert!(index.input_writes.iter().all(Option::is_none));
+        assert_eq!(index.range(0x1000, 4).unwrap().file, 3);
+        index.refresh(3, [b, a].into_iter());
+        assert_eq!(index.range(0x1000, 4).unwrap().file, 4);
+        index.refresh(4, [(0x1000, 0x80, 4, 0xa000)].into_iter());
+        assert_eq!(index.range(0x1000, 4).unwrap().start, 0xa000);
+        assert!(index.range(0x1080, 4).is_none());
+        index.refresh(5, std::iter::empty());
+        assert!(index.range(0x1000, 4).is_none());
+        assert_eq!(index.walks.get(), [1, 2]);
     }
 
     #[test]
