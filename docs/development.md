@@ -58,6 +58,21 @@ default:
 ECHORA_TEST_NUP=/path/to/game.nup cargo test --workspace --release -- --include-ignored
 ```
 
+### Timing indexed draws
+
+Use the same Vulkan driver for both builds. Run without validation
+layers for timings, then check the pixels with validation enabled.
+
+```sh
+cargo test --offline --locked --release -p echora-gpu --lib indexed_draw_recording_cost -- --ignored --nocapture
+VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation cargo test --offline --locked -p echora-gpu --lib a_triangle_draws_with_a_uniform_color
+```
+
+The benchmark discards one warm-up batch and prints ten measurements
+in nanoseconds per draw. Each batch starts with one untimed draw, times
+1,024 more and flushes after the timer stops. Compare the medians across
+alternating runs. See the [recording results](research.md#repeated-indexed-draws).
+
 ## Notes
 
 - The translation is built against the clone's sources and links to the

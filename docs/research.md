@@ -1881,6 +1881,28 @@ sync timeouts. Both saves retained their checksums. All 3,200 measured
 intervals exceeded 16.67 ms. Runner SHA-256 was
 `c5f9f9cf02bd38af99c6c0d4681301c808fb575f02371592c8a72ed4e9096679`.
 
+### Repeated indexed draws
+
+The forest capture counted 783,987 draws with indices read in place.
+It did not count how often consecutive draws used the same binding.
+Echora now skips a Vulkan index bind when the buffer, byte offset and
+index type all match. It also compares the rescaling and shader ABI
+push constants separately. Changing programs invalidates both constant
+ranges. Starting a new command buffer invalidates all three values.
+Each draw still records its page table dependencies.
+
+The [indexed draw benchmark](development.md#timing-indexed-draws)
+repeats the same four-index strip. Over 20 pairs of release builds on
+Lavapipe, alternating which ran first, the median of the per-run medians
+fell from 5,300 to 5,093.5 ns per draw. The updated build was faster in
+19 pairs. This measures a favorable case for reuse. Changing vertex
+fetch addresses or index offsets can reduce the savings in gameplay.
+
+The rendering test checks the pixels and counts one index bind and
+one push per range across the first three draws. It checks a fresh
+submission, changes each part of the index binding independently,
+changes the page table and switches programs.
+
 ### Sharing uniform uploads within one draw
 
 A diagnostic forest run counted 4,281,738 requests for 9,701,666,356

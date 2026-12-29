@@ -190,6 +190,10 @@ pub(crate) struct GraphicsState {
     raster: Option<RasterState>,
     blends: Vec<Blend>,
     pool_set: Option<vk::DescriptorSet>,
+    // These graphics push ranges are independent of compute pushes.
+    rescaling: Option<[u8; RESCALING_BYTES as usize]>,
+    abi: Option<[u8; echora_shader_abi::PUSH_CONSTANTS_SIZE as usize]>,
+    index: Option<((vk::Buffer, u64), vk::IndexType)>,
     // Dynamic vertex input remains set across shader object bindings.
     vertex_input: Option<VertexInput>,
     /// At least one draw in this submission may write mapped guest memory.
@@ -240,11 +244,14 @@ impl GraphicsState {
         self.blends.clear();
         self.guest_writes = false;
         self.vertex_input = None;
+        self.index = None;
         self.reset_program_bindings();
     }
 
     fn reset_program_bindings(&mut self) {
         self.pool_set = None;
+        self.rescaling = None;
+        self.abi = None;
     }
 }
 
@@ -1891,7 +1898,12 @@ impl Renderer {
                 self.graphics.pool_set = Some(pool);
                 self.stat("stat: graphics texture pool binds", 1);
             }
-            if let Some(constants) = &rescaling {
+            if let Some(constants) = &rescaling
+                && self.graphics.rescaling.as_ref() != Some(constants)
+            {
+                self.graphics.rescaling = rescaling;
+                #[cfg(test)]
+                self.stat("stat: graphics rescaling pushes", 1);
                 // Both stage ranges include this prefix.
                 device.cmd_push_constants(
                     commands,
@@ -1901,7 +1913,12 @@ impl Renderer {
                     constants,
                 );
             }
-            if let Some(block) = &abi {
+            if let Some(block) = &abi
+                && self.graphics.abi.as_ref() != Some(block)
+            {
+                self.graphics.abi = abi;
+                #[cfg(test)]
+                self.stat("stat: graphics ABI pushes", 1);
                 let start = if rescaling.is_some() {
                     RESCALING_BYTES
                 } else {
@@ -2081,7 +2098,13 @@ impl Renderer {
                     }
                 }
             } else if let Some(((buffer, offset), kind)) = index {
-                device.cmd_bind_index_buffer(commands, buffer, offset, kind);
+                // Index binding survives non-indexed draws and shader changes.
+                if self.graphics.index != index {
+                    device.cmd_bind_index_buffer(commands, buffer, offset, kind);
+                    self.graphics.index = index;
+                    #[cfg(test)]
+                    self.stat("stat: graphics index binds", 1);
+                }
                 device.cmd_draw_indexed(
                     commands,
                     draw.count,
@@ -2310,7 +2333,18 @@ pub(crate) mod tests {
 
     #[test]
     fn a_triangle_draws_with_a_uniform_color() {
+        triangle(false);
+    }
+
+    #[test]
+    #[ignore = "manual indexed draw recording benchmark"]
+    fn indexed_draw_recording_cost() {
+        triangle(true);
+    }
+
+    fn triangle(benchmark: bool) {
         let Ok(gpu) = Gpu::new() else {
+            assert!(!benchmark, "benchmark requires Vulkan");
             return; // No device (CI).
         };
         let mut renderer = Renderer::new(gpu).unwrap();
@@ -2451,6 +2485,32 @@ pub(crate) mod tests {
             page_table: Default::default(),
             vertex_fetch: Vec::new(),
         };
+        let indices = renderer
+            .host_buffer(32, vk::BufferUsageFlags::INDEX_BUFFER)
+            .unwrap();
+        indices.write(0, &[0, 0, 1, 0, 2, 0, 3, 0]);
+        draw.indices = Indices::Shared {
+            buffer: indices.buffer,
+            offset: 0,
+            kind: vk::IndexType::UINT16,
+        };
+        if benchmark {
+            for pass in 0..11 {
+                renderer.draw(&draw).unwrap();
+                let start = std::time::Instant::now();
+                for _ in 0..1024 {
+                    renderer.draw(&draw).unwrap();
+                }
+                let elapsed = start.elapsed();
+                renderer.flush().unwrap();
+                if pass > 0 {
+                    println!("record ns/draw {}", elapsed.as_nanos() / 1024);
+                }
+            }
+            indices.destroy(&renderer.gpu.device);
+            renderer.destroy_program(program).unwrap();
+            return;
+        }
         renderer.draw(&draw).unwrap();
         let allocated = renderer.descriptor_usage();
         renderer.draw(&draw).unwrap();
@@ -2469,6 +2529,9 @@ pub(crate) mod tests {
             assert_eq!(stats["stat: graphics texture pool binds"], 1);
         }
         assert_eq!(stats["stat: graphics vertex input sets"], 1);
+        assert_eq!(stats["stat: graphics index binds"], 1);
+        assert_eq!(stats["stat: graphics rescaling pushes"], 1);
+        assert_eq!(stats["stat: graphics ABI pushes"], 1);
         let texels = renderer.read_target(7).unwrap();
         // The red-only write reaches the first column, retaining green.
         assert_eq!(texels[0], [1.0, 1.0, 0.0, 1.0]);
@@ -2486,9 +2549,37 @@ pub(crate) mod tests {
             assert_eq!(stats["stat: graphics texture pool binds"], 1);
         }
         assert_eq!(stats["stat: graphics vertex input sets"], 1);
+        assert_eq!(stats["stat: graphics index binds"], 1);
+        assert_eq!(stats["stat: graphics rescaling pushes"], 1);
+        assert_eq!(stats["stat: graphics ABI pushes"], 1);
         let texels = renderer.read_target(7).unwrap();
         assert_eq!(texels[0], [0.0, 1.0, 0.0, 1.0]);
 
+        // The same bytes at offset 16 form a degenerate 16-bit strip
+        // and a full 32-bit strip. Then change only the buffer.
+        indices.write(16, words_as_bytes(&[0, 1, 2, 3]));
+        let other = renderer
+            .host_buffer(32, vk::BufferUsageFlags::INDEX_BUFFER)
+            .unwrap();
+        other.write(16, &[0; 16]);
+        for (buffer, offset, kind) in [
+            (indices.buffer, 0, vk::IndexType::UINT16),
+            (indices.buffer, 16, vk::IndexType::UINT16),
+            (indices.buffer, 16, vk::IndexType::UINT32),
+            (other.buffer, 16, vk::IndexType::UINT32),
+        ] {
+            draw.indices = Indices::Shared {
+                buffer,
+                offset,
+                kind,
+            };
+            renderer.draw(&draw).unwrap();
+        }
+        assert_eq!(renderer.take_stats()["stat: graphics index binds"], 4);
+        renderer.flush().unwrap();
+        other.destroy(&renderer.gpu.device);
+        draw.indices = Indices::None;
+        indices.destroy(&renderer.gpu.device);
         draw.blends = &blend;
         draw.uniforms = &blue;
         renderer.draw(&draw).unwrap();
@@ -2523,6 +2614,8 @@ pub(crate) mod tests {
         renderer.draw(&draw).unwrap();
         let stats = renderer.take_stats();
         assert_eq!(stats["stat: graphics vertex input sets"], 2);
+        assert_eq!(stats["stat: graphics ABI pushes"], 2);
+        assert_eq!(stats["stat: graphics rescaling pushes"], 1);
 
         let serial = renderer.recorded_serial();
         renderer.guest_barrier(0x12).unwrap();
@@ -2536,6 +2629,8 @@ pub(crate) mod tests {
         renderer.draw(&draw).unwrap();
         let stats = renderer.take_stats();
         assert!(!stats.contains_key("stat: graphics vertex input sets"));
+        assert_eq!(stats["stat: graphics ABI pushes"], 1);
+        assert_eq!(stats["stat: graphics rescaling pushes"], 1);
         draw.program = &program;
 
         let texels = renderer.read_target(7).unwrap();

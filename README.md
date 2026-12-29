@@ -32,7 +32,17 @@ averaged 23.26 FPS. The [benchmark script](docs/development.md#repeatable-gamepl
 uses a copy of each save.
 
 **Radeon stability** remains unresolved. Two later [room runs](docs/research.md#room-device-loss-during-loading)
-lost the device during loading. Since then, software Vulkan tests have
+lost the device during loading. Subsequent fixes have passed software
+Vulkan tests. We still need to check both saved routes on the Radeon.
+
+[Reusing unchanged index bindings and shader constants](docs/research.md#repeated-indexed-draws)
+cut the CPU time to record a repeated draw from 5.30 to 5.09 µs in a
+software Vulkan test. The table above predates this change.
+
+<details>
+<summary>Earlier benchmarks, rendering fixes and Radeon diagnostics</summary>
+
+Software Vulkan tests have
 verified fixes for [texture bindings](docs/research.md#first-writes-to-bindless-texture-slots),
 [counter writes](docs/research.md#ordering-counter-reports-before-buffer-writes)
 and [stale visibility reports](docs/research.md#visibility-reports-used-by-shaders)
@@ -51,10 +61,6 @@ cut the time to replay 400,000 recorded forest lookups from 4.38 to
 2.47 ms, including index updates. [Pool release](docs/research.md#releasing-imported-buffer-ranges)
 now keeps the surviving imports in place. The [GPU address index](docs/research.md#sorting-updated-gpu-pool-ranges)
 reuses the previous sort order when rebuilding from changed pools.
-Gameplay measurements are pending.
-
-<details>
-<summary>Earlier benchmarks, rendering fixes and Radeon diagnostics</summary>
 
 The opening movie reaches 60 pictures per second. A recent
 [opening forest test](docs/research.md#opening-forest-cross-check)
