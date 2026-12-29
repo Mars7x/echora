@@ -200,6 +200,24 @@ moving scene with image capture disabled.
 | `ECHORA_PC_STACKS=LO-HI` | Record up to 16 frames per sample for guest PCs in the hexadecimal range `LO <= PC < HI`. The report lists the 32 most frequent chains in `pc_stacks`. The first two entries are the sampled PC and link register, followed by saved return addresses. |
 | `ECHORA_PC_SAMPLES_FROM=N` | Sample guest PCs and stacks only from presented frame N on. Every sixteenth host boundary contributes 16 hits. These counts do not measure elapsed time. |
 
+## Timing queued bindings
+
+Run this with command logging, frame capture, timelines and NVN
+profiling disabled to measure ordinary replay.
+
+```sh
+cargo test --offline --locked --config 'profile.test.package.echora-runtime.opt-level=3' \
+  --config 'profile.test.package.echora-gpu.opt-level=3' -p echora-runtime --lib \
+  replay_binding_cost -- --ignored --nocapture
+```
+
+The benchmark discards three warmups and prints ten timings in ns for
+a complete batch. It checks the last texture, buffer and scissor values.
+See [the comparison](research.md#single-slot-binding-replay).
+Run `cargo test -p echora-runtime --lib replay_resumes_mixed_bindings`
+with and without `ECHORA_NVN_PROFILE=1` to check both execution paths
+with a two-command budget.
+
 ## Testing indirect counts
 
 Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib indirect_arguments_follow`

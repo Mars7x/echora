@@ -1467,6 +1467,25 @@ impl BindingArgs {
     }
 }
 
+/// These commands only replace one slot. Unlike array bindings, they
+/// never depend on guest memory or captured data.
+enum SlotBinding {
+    Texture,
+    Uniform,
+    Storage,
+}
+
+impl SlotBinding {
+    fn decode(rest: &str) -> Option<Self> {
+        match rest {
+            "BindTexture" => Some(Self::Texture),
+            "BindUniformBuffer" => Some(Self::Uniform),
+            "BindStorageBuffer" => Some(Self::Storage),
+            _ => None,
+        }
+    }
+}
+
 /// Per stage and slot, the handle (x3) and the two trailing arguments
 /// shown in draw dumps. Keep a single copy even for array binds.
 pub type TextureBindings = StageBindings<[u64; 3]>;
@@ -6076,6 +6095,22 @@ impl Nvn {
                 } => {
                     let submission = *submission;
                     self.replayed_submission = submission;
+                    let descriptor_epoch = *descriptor_epoch;
+                    let command = &commands[*next];
+                    let rest = without_prefix(command.name, "nvnCommandBuffer");
+                    // Copy just the arguments before releasing the queue borrow.
+                    // Keep the normal per-command budget and descriptor epoch.
+                    let direct = direct && !crate::timeline::on();
+                    if direct && let Some(binding) = SlotBinding::decode(rest) {
+                        let args = BindingArgs::from_command(command);
+                        *next += 1;
+                        self.select_descriptors(
+                            descriptor_epoch.max(self.render.descriptors_after_wait),
+                        );
+                        self.bind_slot(binding, args, observe.unpooled_log);
+                        progressed = true;
+                        continue;
+                    }
                     // Keep a single reference while replaying this list,
                     // including across calls that mutate NVN state.
                     if replayed_list
@@ -6084,9 +6119,7 @@ impl Nvn {
                     {
                         replayed_list = Some(commands.clone());
                     }
-                    let descriptor_epoch = *descriptor_epoch;
                     let command = &replayed_list.as_ref().unwrap()[*next];
-                    let rest = without_prefix(&command.name, "nvnCommandBuffer");
                     if rest == "WaitEvent" {
                         if !self.event_wait_holds(command, core)? {
                             if !force {
@@ -6173,8 +6206,8 @@ impl Nvn {
                     self.select_descriptors(
                         descriptor_epoch.max(self.render.descriptors_after_wait),
                     );
-                    if direct && !crate::timeline::on() {
-                        self.run_command(command, rest, core)?;
+                    if direct {
+                        self.run_other(command, core)?;
                     } else {
                         self.execute(command, core)?;
                     }
@@ -6334,17 +6367,22 @@ impl Nvn {
                 &command.x[1..8]
             );
         }
-        self.run_command(
-            command,
-            without_prefix(command.name, "nvnCommandBuffer"),
-            core,
-        )
+        let rest = without_prefix(command.name, "nvnCommandBuffer");
+        if let Some(binding) = SlotBinding::decode(rest) {
+            self.bind_slot(
+                binding,
+                BindingArgs::from_command(command),
+                switches.unpooled_log,
+            );
+            return Ok(());
+        }
+        self.run_other(command, core)
     }
 
     #[inline]
-    fn run_command(&mut self, command: &Command, rest: &str, core: &mut Guest) -> Result<(), Trap> {
+    fn run_other(&mut self, command: &Command, core: &mut Guest) -> Result<(), Trap> {
         // A guest memory fault names the command that made it.
-        self.execute_known(command, rest, core)
+        self.execute_other(command, core)
             .map_err(|trap| match trap {
                 Trap::MemoryFault { address, access } => Trap::UnsupportedService {
                     pc: core.cpu.pc,
@@ -6414,11 +6452,23 @@ impl Nvn {
         }
     }
 
-    fn bind_buffer(&mut self, operation: &str, uniform: bool, bind: BindingArgs) {
+    #[inline]
+    fn bind_slot(&mut self, binding: SlotBinding, args: BindingArgs, log: bool) {
+        match binding {
+            SlotBinding::Texture => {
+                let [_, stage, slot, handle, a, b] = args.x;
+                self.bind_texture(stage, slot, [handle, a, b]);
+            }
+            SlotBinding::Uniform => self.bind_buffer("BindUniformBuffer", true, args, log),
+            SlotBinding::Storage => self.bind_buffer("BindStorageBuffer", false, args, log),
+        }
+    }
+
+    fn bind_buffer(&mut self, operation: &str, uniform: bool, bind: BindingArgs, log: bool) {
         let [_, stage, slot, address, size, _] = bind.x;
         // ECHORA_UNPOOLED_LOG logs the first use of each unpooled address.
         if address != 0
-            && command_switches().unpooled_log
+            && log
             && self.pool_for(address).is_none()
             && self.unpooled_seen.insert(address)
         {
@@ -6442,36 +6492,17 @@ impl Nvn {
     }
 
     fn execute_command(&mut self, command: &Command, core: &mut Guest) -> Result<(), Trap> {
-        self.execute_known(
-            command,
-            without_prefix(command.name, "nvnCommandBuffer"),
-            core,
-        )
-    }
-
-    #[inline]
-    fn execute_known(
-        &mut self,
-        command: &Command,
-        rest: &str,
-        core: &mut Guest,
-    ) -> Result<(), Trap> {
-        // Most replayed commands replace one slot. No other work is
-        // needed before the next command, so keep that path short.
-        match rest {
-            "BindTexture" => self.bind_texture(
-                command.x[1],
-                command.x[2],
-                [command.x[3], command.x[4], command.x[5]],
-            ),
-            "BindUniformBuffer" | "BindStorageBuffer" => self.bind_buffer(
-                rest,
-                rest == "BindUniformBuffer",
+        let rest = without_prefix(command.name, "nvnCommandBuffer");
+        if let Some(binding) = SlotBinding::decode(rest) {
+            self.bind_slot(
+                binding,
                 BindingArgs::from_command(command),
-            ),
-            _ => return self.execute_other(command, core),
+                command_switches().unpooled_log,
+            );
+            Ok(())
+        } else {
+            self.execute_other(command, core)
         }
-        Ok(())
     }
 
     // Draw-heavy passes can reject thousands of commands for the same
@@ -7198,7 +7229,12 @@ impl Nvn {
                             let bind = BindingArgs {
                                 x: [command.x[0], command.x[1], slot, value[0], value[1], 0],
                             };
-                            self.bind_buffer(rest, single == "BindUniformBuffer", bind);
+                            self.bind_buffer(
+                                rest,
+                                single == "BindUniformBuffer",
+                                bind,
+                                command_switches().unpooled_log,
+                            );
                             continue;
                         }
                         if single == "BindTexture" {
@@ -14948,6 +14984,66 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual queue replay benchmark"]
+    fn replay_binding_cost() {
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut nvn = Nvn::default();
+        let lists: Vec<std::sync::Arc<Vec<Command>>> = (0..512)
+            .map(|list| {
+                std::sync::Arc::new(
+                    (0..128)
+                        .map(|i| Command {
+                            name: match i % 8 {
+                                0 | 3 | 5 => "nvnCommandBufferBindTexture",
+                                1 | 2 | 6 => "nvnCommandBufferBindUniformBuffer",
+                                4 => "nvnCommandBufferBindStorageBuffer",
+                                _ => "nvnCommandBufferSetScissor",
+                            },
+                            x: [0, list % 6, i / 8, list * 128 + i, 16, 0, 0, 0],
+                            v: [0; 8],
+                            captured: Vec::new(),
+                            states: Default::default(),
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        for pass in 0..13 {
+            let work = nvn.pending.entry(1).or_default();
+            for (i, commands) in lists.iter().enumerate() {
+                work.push_back(QueueItem::List {
+                    commands: commands.clone(),
+                    next: 0,
+                    descriptor_epoch: i as u64 / 16,
+                    submission: i as u64 + 1,
+                });
+            }
+            let start = std::time::Instant::now();
+            loop {
+                nvn.replay_budget = Some(ReplayBudget::new(96, false));
+                nvn.pump_queues(&mut guest).unwrap();
+                if !nvn.replay_paused() {
+                    break;
+                }
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(nvn.render.scissor, Some([1, 15, 65535, 16]));
+            assert_eq!(nvn.render.bound_textures.get(1, 15), Some(&[65533, 16, 0]));
+            assert_eq!(nvn.render.bound_uniforms.get(1, 15).unwrap().x[3], 65534);
+            assert_eq!(nvn.render.bound_storage.get(1, 15).unwrap().x[3], 65532);
+            if pass > 2 {
+                println!("replay ns {}", elapsed.as_nanos());
+            }
+        }
+    }
+
+    #[test]
     fn replay_resumes_mixed_bindings_and_scissor_in_order_across_budgets() {
         let mut cpu = Cpu::default();
         let mut memory = Memory::new(1 << 39);
@@ -14968,7 +15064,7 @@ mod tests {
         .enumerate()
         .map(|(i, name)| Command {
             name,
-            x: [0, 1, 2, 30 + i as u64, 4, 0, 0, 0],
+            x: [0, 1, 2, 30 + i as u64, 4, 5, 6, 7],
             v: [0; 8],
             captured: Vec::new(),
             states: Default::default(),
@@ -14991,13 +15087,20 @@ mod tests {
         ] {
             nvn.replay_budget = Some(ReplayBudget::new(2, false));
             nvn.pump_queues(&mut guest).unwrap();
-            assert_eq!(nvn.render.bound_textures.get(1, 2), Some(&[handle, 4, 0]));
+            assert_eq!(nvn.render.bound_textures.get(1, 2), Some(&[handle, 4, 5]));
             assert_eq!(nvn.render.scissor, scissor);
             assert_eq!(nvn.replay_paused(), paused);
             assert_eq!(nvn.render.descriptor_epoch, Some(7));
-            assert!(nvn.render.bound_uniforms.get(1, 2).is_some());
+            assert_eq!(
+                nvn.render.bound_uniforms.get(1, 2).unwrap().x,
+                [0, 1, 2, 31, 4, 5]
+            );
             assert_eq!(nvn.render.bound_storage.get(1, 2).is_none(), paused);
         }
+        assert_eq!(
+            nvn.render.bound_storage.get(1, 2).unwrap().x,
+            [0, 1, 2, 34, 4, 5]
+        );
         assert_eq!(nvn.stage_binds[&1], 2);
         assert!(nvn.pending.is_empty());
     }

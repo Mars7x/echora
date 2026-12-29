@@ -38,12 +38,16 @@ during a draw, Echora now preserves that draw’s data. We haven’t
 linked this failure to the Radeon crashes. Both saved routes still
 need hardware testing.
 
-[Reusing unchanged index bindings and shader constants](docs/research.md#repeated-indexed-draws)
-cut the CPU time to record a repeated draw from 5.30 to 5.09 µs in a
-software Vulkan test. The table above predates this change.
+[Replaying texture and buffer bindings](docs/research.md#single-slot-binding-replay)
+took 16.6% less CPU time in a test of 65,536 mixed commands. The
+gameplay figures above predate this change.
 
 <details>
 <summary>Earlier benchmarks, rendering fixes and Radeon diagnostics</summary>
+
+[Reusing unchanged index bindings and shader constants](docs/research.md#repeated-indexed-draws)
+cut the CPU time to record a repeated draw from 5.30 to 5.09 µs in a
+software Vulkan test.
 
 Software Vulkan tests have
 verified fixes for [texture bindings](docs/research.md#first-writes-to-bindless-texture-slots),

@@ -1965,6 +1965,27 @@ submitted stale lists or timed out on sync. We removed the extra queue
 path and kept the regression test for resuming mixed bindings across
 two-command budgets.
 
+### Single-slot binding replay
+
+Two saved Radeon profiles ending at presents 4,600 and 5,600 counted
+8,930,682 of 20,876,736 timed forest commands and 13,623,815 of
+32,121,178 room commands binding one texture, uniform buffer or storage
+buffer. These commands use six integer arguments at most. Replay now
+copies the arguments directly from the queue and applies the binding
+before taking a reference to the full list or checking for input waits.
+Each command still consumes its own budget unit and selects the current
+descriptor epoch. Array binds, profiling and frame capture retain their
+usual processing. Memory pool finalization still waits for replay.
+
+The [queue benchmark](development.md#timing-queued-bindings) runs
+512 lists of 128 commands with 96 commands per piece. Each group of
+eight contains three texture bindings, three uniform bindings, one
+storage binding and one scissor. This deliberately exercises bindings
+more often than gameplay. In 20 alternating pairs, the median of the
+per-run medians fell from 1.194 to 0.996 ms per batch, with the revised
+path faster in every pair. The benchmark excludes draws and GPU waits.
+Gameplay FPS remains unmeasured on this build.
+
 ### Packing texture scaling flags directly
 
 Graphics and compute shaders read up to 128 texture scaling flags
