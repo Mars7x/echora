@@ -5857,6 +5857,35 @@ All runs reported zero skipped GPU operations, stale submissions and
 sync timeouts. Both checkpoint manifests passed. We retained the
 installed build.
 
+### Direct register access in windows without calls
+
+Host samples from the installed build placed the busiest foreground
+window at about 2% on both routes. It made no Core calls, so it still
+used register locals under [direct-call-regs](#direct-register-access-in-calling-windows).
+We tried accessing general registers directly in all windows of the
+first 48 foreground regions. Stack pointer and flag handling stayed
+the same. Source comparison found changes only in 335 of 338 windows
+without calls. Those 335 windows had 4,683 general register loads in
+their entry code before optimization.
+
+We collected fresh profiles on both routes for the 39 affected regions
+and checked all 39 were represented in the 2,539-function profile.
+The 335 linked functions shrank from 27,444,223 to 26,090,304 bytes.
+The busiest one shrank from 63,425 to 49,648 bytes. The host runner
+matched the installed binary.
+
+| Route | Register access | FPS | p95 ms | Foreground instructions/µs | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | All windows | 33.048 | 43.261 | 238.38 | 23.138 |
+| Forest | Calling windows | 33.197 | 44.897 | 239.73 | 22.716 |
+| Room | Calling windows | 35.095 | 33.800 | 264.16 | 15.038 |
+| Room | All windows | 35.335 | 33.643 | 270.40 | 14.852 |
+
+Mean FPS and foreground throughput improved in the room and declined
+in the forest. We kept the existing calling-window rule. Every frame
+missed the 16.67 ms budget. All four runs passed the GPU checks and
+both original checkpoint manifests verified.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
