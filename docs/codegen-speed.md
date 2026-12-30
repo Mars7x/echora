@@ -2580,6 +2580,28 @@ corresponding threads from a fresh profile if the scheduler changes.
    without instrumentation. Compare full windows, including loading
    stalls, and check for skipped GPU work and synchronization errors.
 
+Keep a mapping from each batch to its own merged profile. A later
+batch contains only its newly instrumented regions. Before rebuilding
+a batch, check that its profile names at least one window per region.
+This Bash check expects `profile` to name the merged file and `regions`
+to contain comma-separated lowercase hexadecimal IDs without `0x`.
+It uses Rust v0 symbol names and checks coverage only. Changed code
+can still invalidate the counters for a function with the same name.
+
+```bash
+set -eu
+names=$(mktemp)
+trap 'rm -f "$names"' EXIT
+"$(rustc --print target-libdir)/../bin/llvm-profdata" show --all-functions "$profile" >"$names"
+for id in ${regions//,/ }; do
+    crate="gen_r_$id"
+    LC_ALL=C grep -Eq "_${#crate}${crate}[0-9]+run_window_" "$names" || {
+        echo "Missing window profile for $id" >&2
+        exit 1
+    }
+done
+```
+
 Keep the profiles and translation artifacts local. A clean build loses
 this tuning. The [first eleven-region experiment](research.md#feedback-on-selected-guest-regions)
 shows why a faster individual thread can leave gameplay unchanged.
