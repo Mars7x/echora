@@ -36,7 +36,7 @@ struct Record {
 }
 
 enum Event {
-    Input(Box<[u8]>),
+    Input(std::sync::Arc<[u8]>),
     Output {
         capacity: usize,
         bytes: Box<[u8]>,
@@ -71,6 +71,23 @@ impl History {
         self.record = Record::default();
     }
 
+    /// Candidate for a checked guest read. Keep the packet alive across
+    /// history changes, including a dictionary mismatch or a decoder restart.
+    pub(super) fn expected_input(&self, stream: u64, first: bool) -> Option<&std::sync::Arc<[u8]>> {
+        let index = match self.mode {
+            Mode::Ready if first => 0,
+            Mode::Reading {
+                stream: active,
+                next,
+            } if !first && active == stream => next,
+            _ => return None,
+        };
+        match self.record.events.get(index)? {
+            Event::Input(bytes) => Some(bytes),
+            Event::Output { .. } => None,
+        }
+    }
+
     fn new_frame(&mut self, stream: u64, size: u32, dictionary: Option<Vec<u8>>, input: &[u8]) {
         // A second stream uses its own decoder. It cannot displace an
         // active read because that decoder may still need the prefix.
@@ -81,7 +98,9 @@ impl History {
             return;
         }
         if matches!(self.mode, Mode::Ready)
-            && matches!(self.record.events.first(), Some(Event::Input(previous)) if &**previous == input)
+            && self
+                .expected_input(stream, true)
+                .is_some_and(|previous| std::ptr::eq(&**previous, input) || &**previous == input)
             && self.record.dictionary == dictionary
         {
             self.mode = Mode::Reading { stream, next: 1 };
@@ -181,7 +200,9 @@ impl History {
         } = self.mode
             && active == stream
         {
-            if matches!(self.record.events.get(next),Some(Event::Input(known)) if &**known == bytes)
+            if self
+                .expected_input(stream, false)
+                .is_some_and(|known| std::ptr::eq(&**known, bytes) || &**known == bytes)
             {
                 self.mode = Mode::Reading {
                     stream,

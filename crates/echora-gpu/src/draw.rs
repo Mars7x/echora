@@ -231,7 +231,6 @@ struct DrawScratch {
 
 enum BufferBinding {
     Uniform {
-        stage: usize,
         binding: u32,
     },
     Storage {
@@ -738,10 +737,10 @@ pub struct Draw<'a> {
     /// Storage buffers shared with the GPU in place instead (see
     /// `Renderer::import_file`): buffer, offset and length.
     pub storage_in_place: &'a crate::FastMap<(usize, u32), (vk::Buffer, u64, u64)>,
-    /// Uniform buffer bindings the GPU reads in place, as (buffer, offset,
-    /// length): guest memory that GPU work recorded before the draw writes
-    /// (the offset a multiple of `uniform_offset_alignment` and the
-    /// length a positive multiple of 16 covering whole vectors).
+    /// GPU-written guest uniforms as (buffer, offset, length). Whole vectors
+    /// bind directly at `uniform_offset_alignment`. For a partial final vector
+    /// the buffer must support TRANSFER_SRC and the range must cover whole
+    /// words. The GPU copies only those words into a padded ring allocation.
     pub uniforms_in_place: &'a crate::FastMap<(usize, u32), (vk::Buffer, u64, u64)>,
     pub fixed: Fixed,
     pub blends: &'a [Blend],
@@ -914,10 +913,9 @@ impl Renderer {
                 descriptors.push((*descriptor, stage_flags(stage.stage)));
                 let binding = descriptor.binding;
                 match descriptor.kind() {
-                    DescriptorKind::UniformBuffer => buffer_bindings.push(BufferBinding::Uniform {
-                        stage: index,
-                        binding,
-                    }),
+                    DescriptorKind::UniformBuffer => {
+                        buffer_bindings.push(BufferBinding::Uniform { binding })
+                    }
                     DescriptorKind::StorageBuffer => buffer_bindings.push(BufferBinding::Storage {
                         stage: index,
                         binding,
@@ -1408,6 +1406,38 @@ impl Renderer {
         self.with_bindings(|renderer| renderer.draw_with_raster_scale(draw, None))
     }
 
+    /// The draw has reserved its ring space. Never expose the source's
+    /// unbound tail to a vector load, or wait for its producer on the CPU.
+    fn copy_partial_uniform(
+        &mut self,
+        source: vk::Buffer,
+        offset: u64,
+        length: u64,
+    ) -> Result<(vk::Buffer, u64, u64), String> {
+        self.prepare_report_inputs(std::iter::once((source, offset, length)))?;
+        let range = descriptor_buffer_range(length as usize);
+        let (ring, at) = self.ring_upload_with(range, 256, |bytes| {
+            bytes[length as usize..].fill(0);
+            Ok(())
+        })?;
+        self.memory_barrier()?;
+        let commands = self.commands()?;
+        let copy = vk::BufferCopy {
+            src_offset: offset,
+            dst_offset: at,
+            size: length,
+        };
+        // SAFETY: the held source supports transfers. The fresh destination
+        // is disjoint, covers the full descriptor and lives through submission.
+        unsafe {
+            self.device()
+                .cmd_copy_buffer(commands, source, ring, &[copy])
+        };
+        self.memory_barrier()?;
+        self.stat("stat: padded GPU uniform copies", 1);
+        Ok((ring, at, range))
+    }
+
     fn draw_with_raster_scale(
         &mut self,
         draw: &Draw,
@@ -1595,6 +1625,15 @@ impl Renderer {
                     DescriptorKind::UniformBuffer => {
                         let plan = match draw.uniforms_in_place.get(&key) {
                             Some(&(buffer, offset, length)) => {
+                                if length == 0 || length > 64 << 10 || !length.is_multiple_of(4) {
+                                    return Err(format!("invalid shared uniform length {length}"));
+                                }
+                                if !length.is_multiple_of(16) {
+                                    if !offset.is_multiple_of(4) {
+                                        return Err("unaligned uniform transfer".into());
+                                    }
+                                    bytes += descriptor_buffer_range(length as usize) + 256;
+                                }
                                 BufferPlan::InPlace(buffer, offset, length)
                             }
                             None => match draw.uniforms.get(&key) {
@@ -1655,18 +1694,14 @@ impl Renderer {
         debug_assert_eq!(program.buffer_bindings.len(), plans.len());
         for (destination, plan) in program.buffer_bindings.iter().zip(plans.drain(..)) {
             let (binding, source) = match *destination {
-                BufferBinding::Uniform {
-                    stage: stage_index,
-                    binding,
-                } => {
+                BufferBinding::Uniform { binding } => {
                     let (buffer, offset, range) = match (plan, draw.read_guest) {
                         (BufferPlan::InPlace(buffer, offset, length), _) => {
-                            if length == 0 || !length.is_multiple_of(16) {
-                                return Err(format!(
-                                    "incomplete shared uniform vector for stage {stage_index} binding {binding}"
-                                ));
+                            if length.is_multiple_of(16) {
+                                (buffer, offset, length)
+                            } else {
+                                self.copy_partial_uniform(buffer, offset, length)?
                             }
-                            (buffer, offset, length)
                         }
                         (BufferPlan::Bytes(bytes), _) => self.ring_upload_padded(bytes)?,
                         (BufferPlan::Guest(guest, length), Some(read)) => {
@@ -2954,6 +2989,38 @@ pub(crate) mod tests {
         renderer.draw(&draw).unwrap();
         let texels = renderer.read_target(7).unwrap();
         assert_eq!(texels[0], [1.0, 1.0, 0.0, 1.0]);
+
+        renderer
+            .clear_color(7, None, vk::ClearColorValue { float32: [0.0; 4] })
+            .unwrap();
+        // A GPU producer writes red and blue, but only red is bound.
+        // A direct vector load or an oversized transfer would show blue.
+        let source = renderer
+            .host_buffer(
+                16,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .unwrap();
+        let commands = renderer.commands().unwrap();
+        // SAFETY: recording outside a pass into the live 16-byte source.
+        unsafe {
+            renderer
+                .device()
+                .cmd_fill_buffer(commands, source.buffer, 0, 16, 1.0f32.to_bits())
+        };
+        let shared = crate::FastMap::from_iter([((1, 0), (source.buffer, 0, 4))]);
+        let previous = draw.uniforms_in_place;
+        draw.uniforms_in_place = &shared;
+        draw.read_guest = Some(&|_, _| panic!("GPU uniform read on CPU"));
+        renderer.take_stats();
+        let serial = renderer.recorded_serial();
+        renderer.draw(&draw).unwrap();
+        assert_eq!(renderer.recorded_serial(), serial);
+        assert_eq!(renderer.take_stats()["stat: padded GPU uniform copies"], 1);
+        assert_eq!(renderer.read_target(7).unwrap()[0], [1.0, 1.0, 0.0, 1.0]);
+        draw.uniforms_in_place = previous;
+        draw.read_guest = Some(&read_guest);
+        source.destroy(&renderer.gpu.device);
 
         renderer.take_stats();
         renderer.draw(&draw).unwrap();

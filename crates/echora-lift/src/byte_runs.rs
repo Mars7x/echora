@@ -446,9 +446,262 @@ impl Run {
     }
 }
 
+/// Some byte comparisons select the sign and update the accumulator with
+/// two branches per pair. Both arms must rejoin before the next test.
+/// A pair leaves the continuation bit in the left byte register.
+#[derive(Clone, Copy)]
+struct BranchedPair {
+    a: Load,
+    b: Load,
+    result: u8,
+    sign: u8,
+    nonzero: u8,
+    exit: u64,
+}
+
+fn branched_pair(blocks: &Blocks<'_>, pc: u64) -> Option<BranchedPair> {
+    // A window boundary can split a straight-line sequence. Look up each
+    // instruction through its containing block, excluding spin heads.
+    let at = |address: u64| {
+        // Only the entry page has passed the window execute check.
+        let page = echora_guest::memory::PAGE_SIZE;
+        if address / page != pc / page {
+            return None;
+        }
+        let (&start, block) = blocks.range(..=address).next_back()?;
+        let i = block.instructions.get(((address - start) / 4) as usize)?;
+        (i.pc == address).then_some(&i.instruction)
+    };
+    let op = |n: u64| at(pc.checked_add(n * 4)?);
+    let a = load(op(0)?)?;
+    let b = load(op(1)?)?;
+    let zero = AddSubImmediate {
+        rd: 31,
+        rn: a.reg,
+        bits: 32,
+        immediate: 0,
+        subtract: true,
+        flags: true,
+    };
+    if *op(2)? != zero || !cmp(op(4)?, a.reg, b.reg) {
+        return None;
+    }
+    let Select {
+        rd: result,
+        rn,
+        rm: 31,
+        bits: 32,
+        operation: 0,
+        condition: 1,
+    } = *op(3)?
+    else {
+        return None;
+    };
+    let BranchCond {
+        condition: 3,
+        target: negative,
+    } = *op(5)?
+    else {
+        return None;
+    };
+    let MoveWide {
+        rd: sign,
+        bits: 32,
+        op: WideOp::Zero,
+        immediate: 1,
+        shift: 0,
+    } = *op(6)?
+    else {
+        return None;
+    };
+    let Select {
+        rd: nonzero,
+        rn: 31,
+        rm: 31,
+        bits: 32,
+        operation: 1,
+        condition: 0,
+    } = *op(8)?
+    else {
+        return None;
+    };
+    let BranchCond {
+        condition: 1,
+        target: assign,
+    } = *op(11)?
+    else {
+        return None;
+    };
+    let exit = match *op(12)? {
+        TestBranch {
+            rt,
+            bit: 0,
+            nonzero: false,
+            target,
+        }
+        | CompareBranch {
+            rt,
+            nonzero: false,
+            target,
+            ..
+        } if rt == a.reg => target,
+        _ => return None,
+    };
+    let select = Select {
+        rd: a.reg,
+        rn: 31,
+        rm: nonzero,
+        bits: 32,
+        operation: 0,
+        condition: 1,
+    };
+    let minus_one = MoveWide {
+        rd: sign,
+        bits: 32,
+        op: WideOp::Not,
+        immediate: 0,
+        shift: 0,
+    };
+    let copy_sign = LogicalShifted {
+        rd: result,
+        rn: 31,
+        rm: sign,
+        bits: 32,
+        op: LogicalOp::Orr,
+        invert: false,
+        shift: 0,
+        amount: 0,
+    };
+    let jump = |target| Branch {
+        target,
+        link: false,
+    };
+    if result != rn
+        || *op(7)? != zero
+        || !cmp(op(9)?, a.reg, b.reg)
+        || *op(10)? != select
+        || *at(negative)? != minus_one
+        || *at(negative.checked_add(4)?)? != jump(pc + 7 * 4)
+        || *at(assign)? != copy_sign
+        || *at(assign.checked_add(4)?)? != jump(pc + 12 * 4)
+    {
+        return None;
+    }
+    // All five destinations are overwritten along the continuing path
+    // except the low word of the accumulator. Neither pointer may change.
+    let mut written = [a.reg, b.reg, result, sign, nonzero];
+    written.sort_unstable();
+    if written[4] == 31
+        || written.windows(2).any(|w| w[0] == w[1])
+        || written.contains(&a.base)
+        || written.contains(&b.base)
+    {
+        return None;
+    }
+    Some(BranchedPair {
+        a,
+        b,
+        result,
+        sign,
+        nonzero,
+        exit,
+    })
+}
+
+/// Keep both outgoing arms resumable. Stop immediately before the final
+/// guard, which may have a single-predecessor fallthrough inlined into it.
+fn branched_word(blocks: &Blocks<'_>, pc: u64, inlined: &BTreeSet<u64>) -> Option<String> {
+    use echora_guest::memory::PAGE_SIZE;
+    let first = branched_pair(blocks, pc)?;
+    let BranchedPair {
+        a,
+        b,
+        result,
+        sign,
+        nonzero,
+        exit,
+    } = first;
+    let guard = pc.checked_add((8 * 13 - 1) * 4)?;
+    if inlined.contains(&pc)
+        || inlined.contains(&guard)
+        || inlined.contains(&exit)
+        || !blocks.contains_key(&guard)
+        || !blocks.contains_key(&exit)
+    {
+        return None;
+    }
+    for lane in 1..8 {
+        let other = branched_pair(blocks, pc + lane * 13 * 4)?;
+        let adjacent = |base: Load, next: Load| {
+            base.base == next.base
+                && base.reg == next.reg
+                && base.offset.checked_add(lane as i64) == Some(next.offset)
+        };
+        if !adjacent(a, other.a)
+            || !adjacent(b, other.b)
+            || other.exit != exit
+            || other.result != result
+            || other.sign != sign
+            || other.nonzero != nonzero
+        {
+            return None;
+        }
+    }
+    // Every continuing pair takes 13 steps. A less-than result takes one
+    // extra branch, and a mismatch takes two steps to copy the sign. The
+    // eighth guard is always executed by the original code (max 106 here).
+    Some(format!(
+        r#"                let left = m.cpu.regs[{}].wrapping_add({:#x}u64);
+                let right = m.cpu.regs[{}].wrapping_add({:#x}u64);
+                if cfg!(target_arch = "x86_64") && ((left & {mask}) <= {last}) & ((right & {mask}) <= {last}) && m.stop.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(m.steps) >= 106 {{
+                    let x = m.memory.load_u64(left);
+                    let y = m.memory.load_u64(right);
+                    let ended = x.wrapping_sub(0x0101010101010101) & !x & 0x8080808080808080;
+                    let shift = ((x ^ y) | ended | (1 << 56)).trailing_zeros() & !7;
+                    let lane = (shift >> 3) as u64;
+                    let a = (x >> shift) & 255;
+                    let b = (y >> shift) & 255;
+                    m.steps += (lane + 1) * 13 + (a < b) as u64 + 2 * (a != b) as u64 - (lane == 7) as u64;
+                    m.cpu.regs[{sign}] = if a < b {{ 0xffffffff }} else {{ 1 }};
+                    m.cpu.regs[{result}] = if a != b {{ m.cpu.regs[{sign}] }} else if a == 0 {{ 0 }} else {{ m.cpu.regs[{result}] & 0xffffffff }};
+                    m.cpu.regs[{nonzero}] = (a != 0) as u64;
+                    m.cpu.regs[{}] = ((a != 0) & (a == b)) as u64;
+                    m.cpu.regs[{}] = b;
+                    let _ = m.cpu.add_sub(a, b, true, 32, true);
+                    next_pc = if lane == 7 {{ {guard:#x} }} else {{ {exit:#x} }};
+                }} else {{
+"#,
+        a.base,
+        a.offset as u64,
+        b.base,
+        b.offset as u64,
+        a.reg,
+        b.reg,
+        mask = PAGE_SIZE - 1,
+        last = PAGE_SIZE - 8
+    ))
+}
+
 pub(super) fn runs<'a>(
     blocks: impl Iterator<Item = &'a BasicBlock>,
     spin_heads: &BTreeSet<u64>,
+) -> BTreeMap<u64, Run> {
+    collect_runs(blocks, spin_heads, None)
+}
+
+pub(super) fn window_runs<'a>(
+    blocks: impl Iterator<Item = &'a BasicBlock>,
+    spin_heads: &BTreeSet<u64>,
+    inlined: &BTreeSet<u64>,
+    branched: &mut BTreeMap<u64, String>,
+) -> BTreeMap<u64, Run> {
+    collect_runs(blocks, spin_heads, Some((inlined, branched)))
+}
+
+fn collect_runs<'a>(
+    blocks: impl Iterator<Item = &'a BasicBlock>,
+    spin_heads: &BTreeSet<u64>,
+    mut windows: Option<(&BTreeSet<u64>, &mut BTreeMap<u64, String>)>,
 ) -> BTreeMap<u64, Run> {
     let mut out = BTreeMap::new();
     if !FUSED_ON.get() || !traced_pcs().is_empty() {
@@ -476,6 +729,11 @@ pub(super) fn runs<'a>(
         .collect();
     starts.sort_unstable();
     for pc in starts {
+        if let Some((inlined, branched)) = &mut windows
+            && let Some(body) = branched_word(&map, pc, inlined)
+        {
+            branched.insert(pc, body);
+        }
         if seen.is_none_or(|end| pc >= end)
             && let Some(run) = Run::from(&map, pc)
         {

@@ -79,10 +79,12 @@ with open("synthetic report.json", "w") as f:
             "stat: replay deferred mapped uniform reads": 1817,
             "stat: replay thread us": 34_500_000,
             "stat: replay thread pieces": 279_328,
-            "stat: CPU reads waiting for shared clears": 12,
+            "stat: CPU reads waiting for shared transfers": 12,
             "stat: shared buffer clears": 800,
+            "stat: shared uniform updates": 1_234,
             "stat: shared buffer bytes cleared": 3200,
             "stat: replay deferred buffer clears": 1_100,
+            "stat: replay deferred uniform updates": 1_203,
             "stat: CPU writes waiting for queued reads": 1_024,
             "stat: CPU writes waiting for queued reads us": 1_752_148,
             "stat: queued read waits before uniform update": 1_000,
@@ -98,10 +100,12 @@ with open("synthetic report.json", "w") as f:
             "stat: texture pool waits for retired views": 8,
             "stat: shared spans held at submissions": 195_600,
             "stat: replay thread us waiting for the lock": 911_000,
+            "stat: replay thread ns waiting for inputs": 1_875_000_000,
             "stat: flush ns waiting for the other slot": 1_803_452_056,
             "stat: slot reuse ns submitter": 0,
             "stat: slot reuse ns fence": 1_690_000_000,
             "stat: replay finished us for nvnMemoryPoolFinalize": 0,
+            "stat: pool wait preemptions": 12000,
             "stat: texture pool rewrite wait ns": 236_750_000,
             "stat: texture pool waits for older spare": 123,
             "stat: texture pool flushes for rewritten entries": 7,
@@ -157,9 +161,11 @@ grep -Fxq 'Programs from binary 1,001 in 0.125 s' output
 grep -Fxq 'Programs from SPIR-V 0 in 0.000 s' output
 grep -Fxq 'Replay pieces 279,328' output
 grep -Fxq 'CPU writes waiting for queued GPU reads 1,024 in 1.752 s' output
-grep -Fxq 'CPU reads waiting for shared clears 12' output
+grep -Fxq 'CPU reads waiting for shared transfers 12' output
+grep -Fxq 'Shared uniform updates 1,234' output
 grep -Fxq 'Shared buffer clears 800, bytes 3,200' output
 grep -Fxq 'Deferred buffer clears 1,100' output
+grep -Fxq 'Deferred uniform updates 1,203' output
 grep -Fxq 'Queued read waits before uniform update 1,000' output
 grep -Fxq 'Queued read waits before counter report 24' output
 grep -Fxq 'GPU submissions 2,000' output
@@ -168,6 +174,7 @@ grep -Fxq 'Loading images retained by later texture pool users 345, waits 3' out
 grep -Fxq 'Images retained by later texture pool users 1,200, waits 8' output
 grep -Fxq 'Shared memory ranges 97.8 per submission' output
 grep -Fxq 'Replay lock wait 0.911 s over the measured window' output
+grep -Fxq 'Replay input wait 1.875 s over the measured window' output
 grep -Fxq 'GPU replay 34.500 s over the measured window' output
 grep -Fxq 'GPU replay 21.562 ms/frame (60 Hz budget 16.667 ms)' output
 grep -Fxq 'Draw phase binding textures 1.000 ms/frame' output
@@ -176,6 +183,7 @@ grep -Fxq 'Submission slot reuse 1.803 s over the measured window' output
 grep -Fxq 'Slot reuse breakdown 0.000 s submitter, 1.690 s fence, 0.113 s other' output
 grep -Fxq 'Texture lookups covered by one virtual mapping 123,456' output
 grep -Fxq 'Shared span searches 8,300,000, draw input write checks reused 6,400,000' output
+grep -Fxq 'Memory pool wait preemptions 12,000' output
 grep -Fxq 'Memory pool wait 0.000 s over the measured window' output
 grep -Fxq 'Texture addresses resolved 1,024, repeat resolutions avoided 3,072' output
 grep -Fxq 'Texture pool rewrite waits 0.237 s (7 active, 123 older spare)' output

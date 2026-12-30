@@ -353,7 +353,7 @@ moving scene with image capture disabled.
 | `ECHORA_PRESENT_RATE=N` | Every N presents, print the count and the rate over those N. |
 | `ECHORA_AUDIO_STATS=file` | Every 100 ms, write the host audio counts: samples the game submitted, the device played, silence played for want of samples, samples dropped as a stall's backlog or beyond the one-second bound, and samples queued. Queued samples are the delay the host adds between the game's mixing and the speaker; it should stay within a device period plus 10 ms. |
 | `ECHORA_PRESENT_INTERVALS=1` | Include every guest present's timestamp in microseconds from the first present under `nvn.present_timestamps_us` in the run report. Use this for frame-time percentiles and counts of frames over budget. |
-| `ECHORA_TIMELINE=file` | Write each thread's guest runs, lock waits, NVN calls and replay pieces over a few presents. Draw-input waits identify uniforms or conditional counters and whether the GPU writer's range was known. |
+| `ECHORA_TIMELINE=file` | Write each thread's guest runs, lock waits, NVN calls and replay pieces over a few presents. Address waits record `park_ADDRESS_KIND_PC` on entry and `wake_THREAD` on a successful signal, both on the waiting thread. Draw-input waits identify uniforms or conditional counters and whether the GPU writer's range was known. |
 | `ECHORA_GPU_TIME=1` | Compare time covered by GPU submission intervals with wall time and CPU fence waits. Include per-phase draw recording timings in the run report. |
 | `ECHORA_GPU_TIME=items` | Rank draw and dispatch timestamp intervals. Shader labels survive submissions during draw preparation without enabling verbose command logging. Intervals can overlap and include waits for earlier commands. Each item is also charged the time from the previous item's end to its own, which does not overlap and sums to the submission's time. |
 | `ECHORA_GPU_TIME_REPORT=file` | With `ECHORA_GPU_TIME=items`, write those totals every few seconds by draw shaders and targets or dispatch program, with the presents covered; recorded layout transitions (`transition`), full barriers (`memory_barrier`) and each submission's end (`submit: ...`) have keys of their own, and `after items` is what remains after a submission's last item. At `ECHORA_PROFILE_FROM`, the file report excludes earlier items even if their timestamps arrive later. See [the counter check](research.md#timing-draws-across-submissions). |
@@ -361,6 +361,7 @@ moving scene with image capture disabled.
 | `ECHORA_PROFILE_FROM=N` | Reset runtime and GPU statistics at present N to measure a specific part of a run. In parallel runs this includes CPU decoder hooks and [command list publications](research.md#counting-lists-within-the-measured-window) in `nvn.calls`. Guest PC counts, call stacks and the sampling interval restart together. The list cache and present timestamps carry over. |
 | `ECHORA_PROFILE_CORE_QUERY=1` | In parallel runs, report each guest thread’s GetCurrentProcessorNumber calls, preemption requests pending at entry, scheduler handoffs, worker parks and machine-lock time in nanoseconds under `thread_model.scheduler.processor_queries`. `ECHORA_PROFILE_FROM` restarts these counts. |
 | `ECHORA_ZSTD_CACHE=0` | Decode repeated streams from scratch. By default one completed sequence of matching inputs and outputs can be reused. |
+| `ECHORA_REUSE_IMPORTS=0` | On Linux, discard GPU imports when pools are released. Leaves guest page reuse unchanged. |
 | `ECHORA_REUSE_PAGES=0` | On Linux, return the storage for every unmapped buffer, including repeated dense mappings. |
 | `ECHORA_PROFILE_ZSTD=1` | Report host decoder call counts, requested input bytes and elapsed time by guest thread and size under `thread_model.scheduler.zstd_profile`. Frame and wrapper calls are grouped by output capacity, and streaming calls by input size. Each bucket is rounded up to the next power of two. `ECHORA_PROFILE_FROM` restarts the measurements. |
 | `ECHORA_NVN_PROFILE=1` | Time NVN calls and replay commands. In `nvn.replay_microseconds` each command name maps to its call count and total elapsed microseconds. The total now includes fractions accumulated across calls. Profiling changes command publication and adds overhead. |
@@ -382,6 +383,11 @@ and a checksum of the result and flags. The test computes the expected
 totals with the interpreter before timing 2,048 passes over 256 pairs.
 Compare the same row across builds with identical compiler settings.
 Run the regular `byte_runs` tests too for individual exits and slicing.
+
+Use `branched_byte_cost` for the [eight-byte form with separate sign
+branches](codegen-speed.md#byte-comparisons-with-separate-sign-branches).
+It times window dispatch across a window boundary. Run the ordinary
+`byte_runs` tests to check both the branch targets and the register state.
 
 For the [three-byte comparison](research.md#three-byte-comparisons),
 replace `byte_comparison_cost` with `three_byte_cost`. The plain comparison
@@ -423,6 +429,17 @@ cargo test --offline --locked -p echora-runtime --test wait_timeouts --test sync
 The processor query benchmark has no outstanding timers. Use the
 deadline tests to check long slices and the serial path.
 
+## Timing scheduler yields
+
+Use the [buffer benchmark](#timing-concurrent-buffer-calls) command
+with the filter `scheduler_yield_cost`. It measures the scheduling
+boundary of a SleepThread(-1) call on one host worker. Each call
+advances the instruction count by one wake-check interval. The first
+case has one runnable thread and the second alternates two. Each
+reports the median nanoseconds per call over nine batches of 20,000
+after one warmup. Run `idle_yields_share_the_wake_scan_and_resume_once`
+to check two waits that complete together.
+
 ## Testing worker scheduling
 
 Run `cargo test -p echora-runtime --lib worker_wakes_match` to compare
@@ -440,8 +457,88 @@ cargo test --offline --locked -p echora-runtime --lib \
   --config 'profile.test.package.echora-runtime.opt-level=3' \
   --config 'profile.test.package.echora-runtime.debug-assertions=false' \
   --config 'profile.test.package.echora-gpu.opt-level=3' \
-  worker_scheduling_cost -- --ignored --nocapture
+  worker_scheduling_cost -- --ignored --nocapture --test-threads=1
 ```
+
+The filter runs both the wakeup and [busy worker](research.md#selecting-workers-for-preemption)
+benchmarks. The latter reports the guest affinity mask in decimal.
+With `clear true` it clears each request flag before the next decision.
+For correctness run `cargo test -p echora-runtime --lib preemption_targets_only`
+with default placement and again with `ECHORA_CORE_MAP=2,2,1,0,3,4`.
+
+## Timing repeated streaming packets
+
+Run the [buffer benchmark](#timing-concurrent-buffer-calls) command
+with the filter `repeated_stream_cost`. One iteration feeds a compressed
+2,360,000-byte payload in packets of up to 1 MiB. The test checks the
+output and cursor outside the timer. It reports median nanoseconds
+over 50 iterations following five warmups. Run
+`cargo test -p echora-runtime --lib hle::tests` for the dictionary,
+changed packet, interleaved stream and inaccessible page cases.
+
+## Timing scratch mappings
+
+On Linux, choose an available logical CPU and pin the test to it.
+
+```sh
+taskset -c 4 cargo test --release --frozen -p echora-guest --lib \
+  dense_scratch_cost -- --ignored --nocapture --test-threads=1
+```
+
+The test keeps 32,768 unrelated written pages live. It maps 11,616,256
+bytes, checks the first word for zero, writes 11,339,576 bytes in chunks
+of up to 1 MiB and unmaps the buffer. Each reported time is the median
+in nanoseconds over 50 cycles after ten warmups. The write time includes
+mapping and the zero check.
+
+## Timing concurrent buffer calls
+
+Run the [buffer registry benchmark](research.md#parallel-buffer-registration)
+with the same set of CPUs available to each build.
+
+```sh
+cargo test --frozen -p echora-runtime --lib \
+  --config 'profile.test.package.echora-runtime.opt-level=3' \
+  --config 'profile.test.package.echora-runtime.debug-assertions=false' \
+  --config 'profile.test.package.echora-gpu.opt-level=3' \
+  buffer_registry_cost -- --ignored --nocapture --test-threads=1
+```
+
+Each worker sets the builder device, resets the builder, sets storage,
+initializes a buffer, checks its GPU address and finalizes it 32,768
+times. The reported nanoseconds divide elapsed time, including worker
+startup and shutdown, by the total number of iterations across workers.
+Each worker rotates through 256 addresses. All share one pool and the
+test verifies its final buffer count. No GPU is required.
+
+## Timing short command buffer recordings
+
+Use the [buffer benchmark](#timing-concurrent-buffer-calls) command
+with the filter `short_recording_cost`. One worker repeatedly replaces
+a single draw at the same control address. The script initializes the
+buffer, sets both callback properties, adds command and control memory,
+records and publishes a draw, queries both used sizes and the callback
+data, then finalizes the buffer. It reports the median time per script
+over nine batches of 8,192 iterations. The draw never reaches a GPU.
+Leave room for the cleanup thread when comparing CPU placements.
+
+Run `cargo test -p echora-runtime --lib command_buffers_record_concurrently`
+to exercise eight workers. The test checks memory use, handle reuse
+and command contents. The `publishing_at_reused_control_memory` test
+checks that replacement preserves the commands held by a prior submit.
+
+## Timing register command recording
+
+Use the [buffer benchmark](#timing-concurrent-buffer-calls) command
+with the filter `register_recording_cost`. Keep call tracing and
+command logging disabled. A single producer writes 8,192 groups
+of eight commands to one buffer. Each group binds two textures, a
+uniform, storage, a vertex buffer and a program, then sets a scissor
+and records an instanced indexed draw. The benchmark reports the
+median nanoseconds for all 65,536 commands over eleven passes after
+two warmups. It reuses capacity and excludes list publication and
+replay. Use `register_recordings_match_full_capture` to compare the
+recorded arguments and command memory use against the full path.
 
 ## Timing recorded graphics state
 
@@ -461,6 +558,24 @@ The benchmark checks the final snapshot and both argument arrays for
 every state. Run `equal_vertex_arrays_share_snapshots` to check changed
 guest bytes and captured arguments. Compare the [measurements](research.md#replaying-recorded-graphics-state)
 with the two mixed workloads below.
+
+## Checking repeated DMA-BUF imports
+
+On a Linux GPU with DMA-BUF import and access to `/dev/udmabuf`, run
+the following tests. The environment flag makes a missing device or
+unavailable import fail the test.
+
+```sh
+ECHORA_REQUIRE_PACKED_DMA=1 cargo test --frozen -p echora-gpu --lib spare_import_requires_the_same_live_pages
+ECHORA_REQUIRE_PACKED_DMA=1 ECHORA_GPU=1 cargo test --frozen -p echora-runtime --lib repeated_pool_only_reuses_imports_while_guest_pages_survive
+```
+
+The renderer test replaces the backing pages under the same file offset.
+The runtime test cycles through five pools with dense and sparse CPU
+writes and checks the GPU result through guest memory each time.
+Use the default settings for both reuse switches. The benchmark reports bytes imported and
+bytes restored across pool releases. These count mapped spans, including repeated
+uses of the same pages. They do not measure data transfer volume.
 
 ## Timing queued bindings
 
@@ -515,6 +630,20 @@ Run `cargo test -p echora-runtime --lib uniform_update` to check the
 recorded words, padding and write boundaries. Use a Vulkan device for
 `a_queued_uniform_update_waits_for_an_aliased_read_only`. That test can
 skip without the required GPU features.
+
+With timeline semaphores available, run
+`ECHORA_GPU=1 cargo test -p echora-runtime --lib uniform_update_yields`
+with inline replay disabled. A semaphore holds back a read of an alias.
+The test checks that a write touching that span only through padding
+can proceed. Extending the write by one byte must leave it queued until
+the reader finishes. Resuming replay must update exactly five bytes.
+
+For a [stress comparison](research.md#queueing-uniform-updates-behind-shared-readers)
+set `ECHORA_UNIFORMS_IN_PLACE=all` on the forest benchmark. This
+increases the chance of sharing a buffer with a pending GPU read.
+The shared update count measures transfers recorded behind active
+readers. The deferred count measures pauses. One command can pause more
+than once. Leave this override unset for ordinary gameplay measurements.
 
 To reproduce the [CPU measurements](research.md#capturing-uniform-updates),
 replace `replay_binding_cost` in the preceding benchmark command with
@@ -1084,15 +1213,27 @@ For shared uniform changes, run
 Check for `checking shared uniform vector coverage` in the output.
 The CPU-only test `descriptor_tail_cannot_switch_to_a_longer_alias`
 covers mapping precedence even on hosts without DMA-BUF import.
+The [padded GPU copy](research.md#padding-gpu-written-uniforms-without-a-cpu-wait)
+test checks the last protected byte and the first unbound byte.
+Run `cargo test -p echora-gpu --lib a_triangle_draws_with_a_uniform_color`
+to check that the transfer sees a preceding GPU fill and the shader
+reads zero in the unbound tail. The benchmark prints the number of
+padded GPU copies when the route uses this path.
 
 The shared buffer line counts clears recorded directly into imported
 guest memory and the total bytes filled. CPU reads waiting for shared
-clears count storage resolutions that require a pending transfer.
+transfers count storage resolutions that require a pending clear or
+uniform update.
 An ordinary sync wait uses its own fence for visibility. To check
 the ordering on Linux, run
 `ECHORA_GPU=1 ECHORA_CHECK_PAGE_TABLE=1 cargo test -p echora-runtime --lib shared_clear_follows -- --nocapture`.
-Look for `checking shared clear on imported guest memory` to distinguish
-a hardware run from a test that returned early.
+Look for `checked captured uniform update on imported guest memory`
+to confirm the hardware test reached both the clear and update checks.
+
+Replay input wait measures wall time the replay thread spends waiting
+for GPU inputs outside the NVN lock. It excludes lock acquisition,
+other workers and work inside replay. The counter updates when the
+worker reacquires the lock. These waits can overlap guest execution.
 
 The queued GPU read line reports how many CPU writes waited for an
 earlier submission to finish reading the same file bytes, followed by

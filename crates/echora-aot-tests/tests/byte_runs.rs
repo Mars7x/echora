@@ -45,7 +45,8 @@ fn reference(mut pc: u64, state: &mut State) -> Vec<(u64, [u64; 31], u8)> {
                 (
                     true,
                     Instruction::BranchCond { target, .. }
-                    | Instruction::CompareBranch { target, .. },
+                    | Instruction::CompareBranch { target, .. }
+                    | Instruction::TestBranch { target, .. },
                 ) => target,
                 _ => pc + 4,
             },
@@ -69,9 +70,19 @@ fn exercise(
     m.core.max_steps = budget;
     m.core.host_check_at = slice;
     m.core.rearm();
+    if trace[0].0 == lifted::BRANCHED {
+        // Simulate entering after a preceding block armed the stop word.
+        // A cold entry always takes the original first block.
+        m.core
+            .stop
+            .store(budget.min(slice), std::sync::atomic::Ordering::Relaxed);
+    }
     loop {
         let trap = match dispatch(&mut m.core) {
-            Ok(()) => continue,
+            Ok(()) => {
+                assert!(m.core.steps < trace.len() as u64, "comparison did not exit");
+                continue;
+            }
             Err(trap) => trap,
         };
         m.core.settle_block_trap();
@@ -80,9 +91,22 @@ fn exercise(
         let finished = matches!(trap, Trap::SupervisorCall { number: 7 });
         let position = (steps - u64::from(finished)) as usize;
         let cpu = &m.core.cpu;
+        let (pc, regs, nzcv) = trace[position];
+        // The ordinary fused B.LO path omits a comparison whose flags
+        // both sign arms overwrite. Check all flags observable on resume,
+        // including the final pair's flags at the supervisor call.
+        let dead_flags = trace[0].0 == lifted::BRANCHED
+            && trace[position..].iter().find_map(|&(at, ..)| {
+                let op = decode(WORDS[((at - BASE) / 4) as usize], at);
+                let effect = echora_lift::defuse::effects(&op);
+                (effect.reads.nzcv || effect.writes.nzcv).then_some(!effect.reads.nzcv)
+            }) == Some(true);
+        if !dead_flags {
+            assert_eq!(cpu.nzcv, nzcv, "flags at {pc:#x}, steps {steps}");
+        }
         assert_eq!(
-            (cpu.pc, cpu.regs, cpu.nzcv),
-            trace[position],
+            (cpu.pc, cpu.regs),
+            (pc, regs),
             "entry {:#x}, steps {steps}, budget {budget}, slice {slice}, {trap:?}",
             trace[0].0
         );
@@ -162,6 +186,7 @@ fn matches_each_exit_and_sliced_execution() {
             0..=3 => 4,
             4..=7 => 8,
             8 => 3,
+            _ if entry == lifted::BRANCHED => 8,
             _ => unreachable!(),
         };
         for position in 0..width {
@@ -230,7 +255,19 @@ fn three_byte_cost() {
     time_comparison(ENTRIES[8], 3);
 }
 
+#[test]
+#[ignore = "manual branched comparison timing"]
+fn branched_byte_cost() {
+    time_comparison(lifted::BRANCHED, 8);
+}
+
 fn time_comparison(entry: u64, width: usize) {
+    let dispatch = if entry == lifted::BRANCHED {
+        windows::install();
+        windows::dispatch as Dispatch
+    } else {
+        structured::dispatch
+    };
     use std::hint::black_box;
     structured::install();
     let code = WORDS
@@ -303,7 +340,7 @@ fn time_comparison(entry: u64, width: usize) {
                 core.cpu.regs[5] = 1;
                 core.cpu.regs[10] = 0;
                 loop {
-                    match structured::dispatch(core) {
+                    match dispatch(core) {
                         Ok(()) => continue,
                         Err(Trap::SupervisorCall { number: 7 }) => break,
                         Err(other) => panic!("{other:?}"),
@@ -321,5 +358,55 @@ fn time_comparison(entry: u64, width: usize) {
             elapsed.as_nanos() as f64 / (PASSES as f64 * addresses.len() as f64),
             core.steps
         );
+    }
+}
+
+#[test]
+fn branched_comparison_requires_identical_arms_and_one_code_page() {
+    use echora_lift::codegen::{CodeRegion, EmitOptions, discover, emit_rust_split_with};
+
+    // Move the whole position-independent fixture so a code page boundary
+    // can split the pairs or just the out-of-line sign assignments.
+    let start = ((lifted::BRANCHED - BASE) / 4) as usize;
+    let fused = |base: u64, words: &[u32]| {
+        let region = CodeRegion {
+            name: "comparison".into(),
+            base,
+            bytes: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        };
+        let code = discover(&[region], &[base], words.len()).unwrap();
+        let (_, regions) = emit_rust_split_with(
+            &code,
+            16,
+            EmitOptions {
+                window_memory: true,
+                fused_flags: true,
+                untagged_blocks: true,
+                split_ticks: true,
+                ..EmitOptions::default()
+            },
+        );
+        regions
+            .iter()
+            .any(|(_, source)| source.contains("lane + 1) * 13"))
+    };
+    let original = &WORDS[start..];
+    assert!(fused(lifted::BRANCHED, original));
+    assert!(!fused(BASE + 0xf00, original));
+    assert!(!fused(BASE + 0xe40, original));
+    for (index, mask) in [
+        (0, 2 << 5),            // the left load clobbers its own pointer
+        (5, 1),                 // reversed sign
+        (13 + 1, 1 << 10),      // nonadjacent byte
+        (3 * 13 + 10, 1),       // different continuation register
+        (7 * 13 + 12, 1 << 24), // last guard reversed
+        (8 * 13 + 2, 1 << 5),   // negative arm selects -2
+        (8 * 13 + 3, 1),        // sign arm rejoins at a different instruction
+        (8 * 13 + 5, 1),        // mismatch skips the continuation test
+        (8 * 13 + 4, 1 << 16),  // mismatch copies a different register
+    ] {
+        let mut changed = original.to_vec();
+        changed[index] ^= mask;
+        assert!(!fused(lifted::BRANCHED, &changed), "accepted word {index}");
     }
 }

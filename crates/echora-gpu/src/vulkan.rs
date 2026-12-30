@@ -788,7 +788,9 @@ impl Gpu {
                     + echora_shader_abi::texture_pool::SAMPLER_DESCRIPTORS
                     + 1;
                 let sets = properties12.max_update_after_bind_descriptors_in_all_pools / PER_SET;
-                sets.saturating_sub(1).min(2) as usize
+                // A fourth version lets a third rewrite in one batch proceed
+                // without flushing. Rotation allocates it only under pressure.
+                sets.saturating_sub(1).min(3) as usize
             },
             cooperative_matrix,
             host_import,

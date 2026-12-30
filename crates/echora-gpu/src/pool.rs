@@ -1391,11 +1391,13 @@ mod tests {
         bind(&mut renderer, 2, TextureSource::Target(7), linear);
         renderer.flush().unwrap();
         rotate(&mut renderer);
-        // Leave one copy behind while the other two exchange roles.
-        if renderer.texture_pool_spare_limit == 2 {
+        // Keep earlier versions busy to exercise every available spare.
+        if renderer.texture_pool_spare_limit >= 2 {
             renderer.commands().unwrap();
-            renderer.record_texture_pool_use();
-            rotate(&mut renderer);
+            for _ in 1..renderer.texture_pool_spare_limit {
+                renderer.record_texture_pool_use();
+                rotate(&mut renderer);
+            }
             renderer.record_texture_pool_use();
         }
         bind(&mut renderer, 1, TextureSource::Target(7), linear);

@@ -592,6 +592,19 @@ enum AddressedFile {
     Multiple,
 }
 
+/// Only one exact, standalone import can outlive its pool. It disappears
+/// from all address lookups on release. A new pool must present the same
+/// live page identity before the buffer can be looked up again.
+#[cfg(target_os = "linux")]
+struct ImportWatch {
+    range: (i32, u64, u64),
+    pages: std::sync::Weak<()>,
+    // Non-owning handle of a fresh import made under this watch.
+    buffer: Option<vk::Buffer>,
+    // Owns the import only while it is absent from addressed.
+    spare: Option<AddressedSpan>,
+}
+
 #[derive(Clone, Copy)]
 struct AddressedSpan {
     file: i32,
@@ -817,6 +830,8 @@ pub struct Renderer {
     /// until their file range is released, never evicted while the table
     /// may use them, sorted by file offset.
     addressed: Vec<AddressedSpan>,
+    #[cfg(target_os = "linux")]
+    import_watch: Option<ImportWatch>,
     /// Page-table spans another joined (`address_span`): the table may
     /// still point into them until it is built whole.
     superseded: Vec<AddressedSpan>,
@@ -1551,6 +1566,8 @@ impl Renderer {
             extra_views: FastMap::default(),
             imported: FastMap::default(),
             addressed: Vec::new(),
+            #[cfg(target_os = "linux")]
+            import_watch: None,
             superseded: Vec::new(),
             #[cfg(target_os = "linux")]
             last_span_pack_serial: 0,
@@ -2728,6 +2745,34 @@ impl Renderer {
         Ok(true)
     }
 
+    /// Record a captured uniform update after earlier shared reads. Vulkan
+    /// copies the payload during recording, before the command is released.
+    pub fn update_shared_file(
+        &mut self,
+        file: i32,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<bool, String> {
+        let length = data.len() as u64;
+        if length == 0
+            || length > 64 << 10
+            || !data.as_ptr().cast::<u32>().is_aligned()
+            || (offset | length) & 3 != 0
+            || offset.checked_add(length).is_none()
+        {
+            return Ok(false);
+        }
+        let Some((buffer, at)) = self.import_file(file, offset, length)? else {
+            return Ok(false);
+        };
+        self.transfer_to_buffer(buffer, at, length, |device, commands| {
+            // SAFETY: aligned, nonempty transfer within the imported range.
+            unsafe { device.cmd_update_buffer(commands, buffer, at, data) };
+        })?;
+        self.graphics.guest_writes = true;
+        Ok(true)
+    }
+
     /// A barrier cannot order a counter whose resolve has not been
     /// recorded yet. Keep unrelated reports batched until their next use.
     fn buffer_write_commands(
@@ -2755,6 +2800,19 @@ impl Renderer {
         length: u64,
         value: u32,
     ) -> Result<(), String> {
+        self.transfer_to_buffer(buffer, at, length, |device, commands| {
+            // SAFETY: the caller supplies a live, word-aligned buffer range.
+            unsafe { device.cmd_fill_buffer(commands, buffer, at, length, value) };
+        })
+    }
+
+    fn transfer_to_buffer(
+        &mut self,
+        buffer: vk::Buffer,
+        at: u64,
+        length: u64,
+        transfer: impl FnOnce(&ash::Device, vk::CommandBuffer),
+    ) -> Result<(), String> {
         let commands = self.buffer_write_commands(buffer, at, length)?;
         let before = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
@@ -2767,7 +2825,7 @@ impl Renderer {
             let device = &self.gpu.device;
             *self
                 .stats
-                .entry("stat: barriers in fill_resident")
+                .entry("stat: barriers in buffer transfers")
                 .or_default() += 1;
             device.cmd_pipeline_barrier(
                 commands,
@@ -2778,10 +2836,10 @@ impl Renderer {
                 &[],
                 &[],
             );
-            device.cmd_fill_buffer(commands, buffer, at, length, value);
+            transfer(device, commands);
             *self
                 .stats
-                .entry("stat: barriers in fill_resident")
+                .entry("stat: barriers in buffer transfers")
                 .or_default() += 1;
             device.cmd_pipeline_barrier(
                 commands,
@@ -5517,6 +5575,13 @@ impl Renderer {
         if joined != 0 {
             self.stat("stat: page-table spans joined", joined as u64);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(watch) = &mut self.import_watch
+            && watch.range == (file, start, span)
+            && watch.spare.is_none()
+        {
+            watch.buffer = Some(buffer);
+        }
         let at = self.addressed.partition_point(|entry| entry.start <= start);
         self.addressed.insert(
             at,
@@ -5694,6 +5759,48 @@ impl Renderer {
                 .sum::<u64>()
     }
 
+    /// Register a page-aligned file range before mapping a new pool.
+    /// The caller must invalidate the identity before releasing backing
+    /// pages. Compare with a fresh token even if the descriptor and all
+    /// the offsets match. The renderer never upgrades a token.
+    #[cfg(target_os = "linux")]
+    pub fn watch_import(&mut self, file: i32, start: u64, size: u64, pages: std::sync::Weak<()>) {
+        let range = (file, start, size);
+        if let Some(mut old) = self.import_watch.take() {
+            if old.range == range && old.pages.ptr_eq(&pages) && pages.strong_count() != 0 {
+                if let Some(mut entry) = old.spare.take() {
+                    // Other owners could have established a new mapping in
+                    // the meantime. Leave it alone and retire our spare.
+                    if self.addressed_span(file, start, size).is_none() {
+                        entry.imported = self.flushes;
+                        let at = self.addressed.partition_point(|s| s.start <= start);
+                        self.addressed.insert(at, entry);
+                        self.stat("stat: dma-buf bytes reused after pool release", size);
+                    } else {
+                        self.binding_retirements
+                            .retire(&mut self.slot, (entry.buffer, entry.memory));
+                        old.buffer = None;
+                    }
+                }
+                self.import_watch = Some(old);
+                return;
+            }
+            if let Some(entry) = old.spare {
+                self.binding_retirements
+                    .retire(&mut self.slot, (entry.buffer, entry.memory));
+                self.stat("stat: discarded spare imports", 1);
+            }
+        }
+        if pages.strong_count() != 0 && size <= 16 << 20 {
+            self.import_watch = Some(ImportWatch {
+                range,
+                pages,
+                buffer: None,
+                spare: None,
+            });
+        }
+    }
+
     /// Stop sharing a backing file's range `[offset, offset + length)`:
     /// its pages may be released (a udmabuf would keep the old ones).
     pub fn release_file_range(&mut self, file: i32, offset: u64, length: u64) {
@@ -5743,6 +5850,16 @@ impl Renderer {
             }
             if entry.start < offset || end < entry.start + entry.size {
                 self.dropped_shared_span = true;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(watch) = &mut self.import_watch
+                && watch.range == (file, offset, length)
+                && watch.buffer == Some(entry.buffer)
+                && watch.pages.strong_count() != 0
+                && watch.spare.is_none()
+            {
+                watch.spare = Some(entry);
+                continue;
             }
             self.binding_retirements
                 .retire(&mut self.slot, (entry.buffer, entry.memory));
@@ -10756,6 +10873,11 @@ pub(crate) fn clip(rect: [i32; 4], bounds: [i32; 4]) -> [i32; 4] {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(entry) = self.import_watch.take().and_then(|watch| watch.spare) {
+            self.binding_retirements
+                .retire(&mut self.slot, (entry.buffer, entry.memory));
+        }
         if let Some(Some(compressor)) = self.archive_compressor.take() {
             compressor.stop();
         }
@@ -11795,6 +11917,87 @@ mod tests {
         assert!(selected[..7].iter().all(|&entry| entry));
         assert!(selected[7..16].iter().all(|&entry| !entry));
         assert_eq!(selected[16..], [true, false, true, true, true]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spare_import_requires_the_same_live_pages() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::FileExt;
+        use std::sync::Arc;
+
+        let Some(mut renderer) = renderer() else {
+            assert!(
+                std::env::var_os("ECHORA_REQUIRE_PACKED_DMA").is_none(),
+                "packed DMA test requires a Vulkan device"
+            );
+            return;
+        };
+        let page = 4096;
+        // SAFETY: a valid name and flags. Ownership goes to File below.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"echora-reuse-test".as_ptr(),
+                libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC,
+            )
+        };
+        assert!(fd >= 0);
+        // SAFETY: successful memfd_create returned a newly owned fd.
+        let backing = unsafe { std::fs::File::from_raw_fd(fd) };
+        backing.set_len(page).unwrap();
+        // SAFETY: the memfd is live and allows seals.
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) },
+            0
+        );
+        let file = backing.as_raw_fd();
+        let pages = Arc::new(());
+        renderer.watch_import(file, 0, page, Arc::downgrade(&pages));
+        let Some(address) = renderer.address_span(file, 0, page).unwrap() else {
+            assert!(std::env::var_os("ECHORA_REQUIRE_PACKED_DMA").is_none());
+            return;
+        };
+        let check = |renderer: &mut Renderer, value: u32| {
+            assert!(renderer.fill_shared_file(file, 0, 4, value).unwrap());
+            renderer.flush().unwrap();
+            let mut bytes = [0; 4];
+            backing.read_exact_at(&mut bytes, 0).unwrap();
+            assert_eq!(u32::from_le_bytes(bytes), value);
+        };
+        check(&mut renderer, 42);
+        renderer.release_file_range(file, 0, page);
+        assert!(!renderer.shares_device_range(file, 0, page, address));
+        renderer.watch_import(file, 0, page, Arc::downgrade(&pages));
+        assert!(renderer.shares_device_range(file, 0, page, address));
+        check(&mut renderer, 43);
+
+        renderer.release_file_range(file, 0, page);
+        drop(pages);
+        // SAFETY: release only our test file, after completing GPU work.
+        assert_eq!(
+            unsafe {
+                libc::fallocate(
+                    file,
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    0,
+                    page as i64,
+                )
+            },
+            0
+        );
+        let replaced = Arc::new(());
+        renderer.watch_import(file, 0, page, Arc::downgrade(&replaced));
+        assert!(!renderer.shares_device_range(file, 0, page, address));
+        let fresh = renderer.address_span(file, 0, page).unwrap().unwrap();
+        check(&mut renderer, 44);
+        let stats = renderer.take_stats();
+        assert_eq!(stats["stat: dma-buf bytes imported"], 2 * page);
+        assert_eq!(stats["stat: dma-buf bytes reused after pool release"], page);
+        assert_eq!(stats["stat: discarded spare imports"], 1);
+
+        renderer.release_file_range(file, 0, page / 2);
+        renderer.watch_import(file, 0, page, Arc::downgrade(&replaced));
+        assert!(!renderer.shares_device_range(file, 0, page, fresh));
     }
 
     #[cfg(target_os = "linux")]

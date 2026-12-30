@@ -18,31 +18,40 @@ crashes.** A full playthrough is still unverified. Please hold off on
 reporting gameplay bugs for now.
 
 The opening movie reaches 60 pictures per second. Gameplay is still
-well short of the 60 FPS goal. These are the [last completed Radeon
-measurements](docs/research.md#shared-uniform-descriptor-bounds) on a
-Ryzen 7 5800X3D and Radeon RX 9070 XT at 1280 × 720.
+well short of 60 FPS. These [headless Radeon runs](docs/research.md#padding-gpu-written-uniforms-without-a-cpu-wait)
+used a Ryzen 7 5800X3D and Radeon RX 9070 XT. Every measured interval
+exceeded 16.67 ms.
 
-| Saved route | Average FPS | 95th percentile frame time | 60 FPS target |
-| --- | ---: | ---: | ---: |
-| Starting room after the cutscene | 23.59 | 46.16 ms | 16.67 ms |
-| Kokiri Forest ladder | 21.93 | 64.70 ms | 16.67 ms |
+| Saved route | Average FPS | 95th percentile frame time |
+| --- | ---: | ---: |
+| Starting room after the cutscene | 25.69–26.06 | 44.84–46.08 ms |
+| Kokiri Forest ladder | 25.22–25.53 | 55.93–62.04 ms |
 
-The forest’s first 100 frames averaged 15.63 FPS. The remaining 700
-averaged 23.26 FPS. The [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
-uses a copy of each save.
+The [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
+uses a copy of each save. The ranges cover two runs per route with
+[host compiler feedback](docs/codegen-speed.md#profile-guided-host-builds)
+from the forest. The GPU can now copy a uniform buffer that ends
+partway through a vector and leave the remaining bytes zero. This cut
+deferred uniform reads by about 65% on the forest route. The room
+didn’t use this path.
 
-**Radeon stability** remains unresolved. Two later [room runs](docs/research.md#room-device-loss-during-loading)
+On Linux, Echora can [reuse a GPU memory import](docs/research.md#reusing-dma-buf-imports-after-pool-release)
+when the same physical pages survive a pool release. A [fourth texture descriptor set](docs/research.md#four-texture-pool-sets)
+also reduced descriptor waits, and the CPU translator now speeds up
+[more byte comparisons](docs/research.md#byte-comparisons-with-separate-sign-branches).
+
+**Radeon stability** remains unresolved. Two earlier [room runs](docs/research.md#room-device-loss-during-loading)
 lost the device during loading. Subsequent fixes have passed software
 Vulkan tests. If Vulkan runs out of [descriptor pool space](docs/research.md#replacing-a-full-descriptor-pool)
 during a draw, Echora now preserves that draw’s data. We haven’t
-linked this failure to the Radeon crashes. Both saved routes still
-need hardware testing.
+linked this failure to the Radeon crashes. Both routes completed on
+the Radeon this time.
 
 [Guest CPU handoffs](docs/research.md#passing-guest-cpu-state-to-the-scheduler)
 now swap pointers while the scheduler holds the machine lock. In a
 processor query benchmark, six workers took 377 ns per call, down
-from 461 ns. A single worker took 167 ns, up from 162 ns. The saved
-routes have no new FPS measurement yet.
+from 461 ns. A single worker took 167 ns, up from 162 ns. The gameplay
+runs above include this change alongside other optimizations.
 
 The scheduler also skips deadline lookups when the next time slice
 already ends within the timer interval. This follow-up had no measurable

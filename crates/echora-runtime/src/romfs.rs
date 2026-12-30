@@ -180,6 +180,9 @@ pub struct VirtualRomfs {
     tables_offset: u64,
     /// Files sorted by image offset.
     files: Vec<ImageFile>,
+    /// Exact reads of the mounted, read-only package. At most four 1 MiB
+    /// packets. Host directory reads must still observe changes on disk.
+    packets: std::collections::VecDeque<(u64, Vec<u8>)>,
     size: u64,
 }
 
@@ -438,12 +441,43 @@ impl VirtualRomfs {
             tables,
             tables_offset,
             files,
+            packets: Default::default(),
             size,
         })
     }
 
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Borrow repeated large storage reads until the caller has copied
+    /// them to guest memory. Small metadata reads leave the packets alone.
+    pub(crate) fn read_storage(
+        &mut self,
+        offset: u64,
+        length: usize,
+    ) -> Result<std::borrow::Cow<'_, [u8]>> {
+        use std::borrow::Cow;
+        if !matches!(self.source, FileSource::Nup(_))
+            || !(256 * 1024..=1024 * 1024).contains(&length)
+        {
+            return self.read(offset, length).map(Cow::Owned);
+        }
+        if let Some(index) = self
+            .packets
+            .iter()
+            .position(|(at, bytes)| *at == offset && bytes.len() == length)
+        {
+            return Ok(Cow::Borrowed(&self.packets[index].1));
+        }
+        let bytes = self.read(offset, length)?;
+        if self.packets.len() == 4 {
+            self.packets.pop_front();
+        }
+        self.packets.push_back((offset, bytes));
+        Ok(Cow::Borrowed(
+            &self.packets.back().expect("just inserted").1,
+        ))
     }
 
     /// Read `length` bytes at `offset`. Padding reads as zero. A read that
@@ -578,6 +612,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn package_packets_match_exact_ranges_and_evict_old_reads() {
+        let bytes: Vec<_> = (0..1_100_000u32).map(|i| (i % 251) as u8).collect();
+        let nup = nup_writer::write_temp(&nup_writer::build(
+            &[nup_writer::PackageSpec::base(vec![(
+                "romfs/raw",
+                bytes.clone(),
+            )])],
+            false,
+        ));
+        let archive = std::sync::Arc::new(echora_nup::NupArchive::open(nup.path()).unwrap());
+        let (source, listing) = NupFiles::open(archive, 0).unwrap();
+        let mut image = VirtualRomfs::build_from(FileSource::Nup(source), &listing).unwrap();
+        let length = 256 * 1024;
+        for _ in 0..2 {
+            for (start, size) in [(0, length), (1, length), (1, length + 1)] {
+                assert_eq!(
+                    image
+                        .read_storage(DATA_OFFSET + start as u64, size)
+                        .unwrap()
+                        .as_ref(),
+                    &bytes[start..start + size]
+                );
+            }
+        }
+        assert_eq!(image.packets.len(), 3);
+        assert!(image.read_storage(u64::MAX, length).is_err());
+        for size in [length - 1, 1024 * 1024 + 1] {
+            assert_eq!(
+                image.read_storage(DATA_OFFSET, size).unwrap().as_ref(),
+                &bytes[..size]
+            );
+        }
+        assert_eq!(image.packets.len(), 3);
+        for i in 2..=3 {
+            image.read_storage(DATA_OFFSET + i, length).unwrap();
+        }
+        assert_eq!(image.packets.len(), 4);
+        assert_eq!(image.packets[0].0, DATA_OFFSET + 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raw");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut local = VirtualRomfs::build(dir.path(), &listing).unwrap();
+        assert_eq!(local.read_storage(DATA_OFFSET, length).unwrap()[0], 0);
+        std::fs::write(path, vec![5; bytes.len()]).unwrap();
+        assert_eq!(local.read_storage(DATA_OFFSET, length).unwrap()[0], 5);
+        assert!(local.packets.is_empty());
     }
 
     fn read_u32(bytes: &[u8], at: u64) -> u32 {

@@ -60,8 +60,14 @@ fn element_size(bytes: u8, what: &str) -> Result<(), Trap> {
     }
 }
 
+// Callers validate the element width or supply a fixed pair width.
+fn naturally_aligned(address: u64, bytes: u8) -> bool {
+    debug_assert!(bytes.is_power_of_two());
+    address & (u64::from(bytes) - 1) == 0
+}
+
 fn aligned(address: u64, bytes: u8, what: &str) -> Result<(), Trap> {
-    if address.is_multiple_of(u64::from(bytes)) {
+    if naturally_aligned(address, bytes) {
         Ok(())
     } else {
         Err(Trap::MemoryFault {
@@ -287,7 +293,7 @@ impl GuestView {
     }
 
     fn atomic_load(&self, address: u64, bytes: u8, order: Ordering) -> u64 {
-        if !address.is_multiple_of(u64::from(bytes)) {
+        if !naturally_aligned(address, bytes) {
             let (block, shift, mask) = self.block(address, bytes, false);
             return ((block.load(order) >> shift) & mask) as u64;
         }
@@ -304,7 +310,7 @@ impl GuestView {
     }
 
     fn atomic_store(&self, address: u64, bytes: u8, value: u64, order: Ordering) {
-        if !address.is_multiple_of(u64::from(bytes)) {
+        if !naturally_aligned(address, bytes) {
             let (block, shift, mask) = self.block(address, bytes, true);
             let lane = (u128::from(value) & mask) << shift;
             let _ = block.fetch_update(order, Ordering::Relaxed, |old| {
@@ -334,7 +340,7 @@ impl GuestView {
         new: u64,
         orders: (Ordering, Ordering),
     ) -> u64 {
-        if !address.is_multiple_of(u64::from(bytes)) {
+        if !naturally_aligned(address, bytes) {
             let (block, shift, mask) = self.block(address, bytes, true);
             let mut current = block.load(Ordering::Relaxed);
             loop {
@@ -464,6 +470,20 @@ impl GuestView {
     ) -> Result<u64, Trap> {
         element_size(bytes, "LDADD")?;
         within_block(address, bytes, "atomic fetch-add")?;
+        if naturally_aligned(address, bytes) {
+            let pointer = self.access.atomic(address, true);
+            let order = orderings(acquire, release).0;
+            // SAFETY: the width and alignment are checked above. The guest
+            // mapping enforces permissions as in `atomic_cas`.
+            return Ok(unsafe {
+                match bytes {
+                    1 => AtomicU8::from_ptr(pointer).fetch_add(addend as u8, order) as u64,
+                    2 => AtomicU16::from_ptr(pointer.cast()).fetch_add(addend as u16, order) as u64,
+                    4 => AtomicU32::from_ptr(pointer.cast()).fetch_add(addend as u32, order) as u64,
+                    _ => AtomicU64::from_ptr(pointer.cast()).fetch_add(addend, order),
+                }
+            });
+        }
         Ok(
             self.atomic_update(address, bytes, orderings(acquire, release), |old| {
                 old.wrapping_add(addend)
@@ -483,6 +503,20 @@ impl GuestView {
     ) -> Result<u64, Trap> {
         element_size(bytes, "atomic")?;
         within_block(address, bytes, "atomic read-modify-write")?;
+        if matches!(op, AtomicOp::Swap) && naturally_aligned(address, bytes) {
+            let pointer = self.access.atomic(address, true);
+            let order = orderings(acquire, release).0;
+            // SAFETY: the width and alignment are checked above. The guest
+            // mapping enforces permissions as in `atomic_cas`.
+            return Ok(unsafe {
+                match bytes {
+                    1 => AtomicU8::from_ptr(pointer).swap(operand as u8, order) as u64,
+                    2 => AtomicU16::from_ptr(pointer.cast()).swap(operand as u16, order) as u64,
+                    4 => AtomicU32::from_ptr(pointer.cast()).swap(operand as u32, order) as u64,
+                    _ => AtomicU64::from_ptr(pointer.cast()).swap(operand, order),
+                }
+            });
+        }
         let bits = u32::from(bytes) * 8;
         let mask = u64::MAX >> (64 - bits);
         let signed = |value: u64| ((value << (64 - bits)) as i64) >> (64 - bits);
@@ -793,6 +827,53 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(second.load_u64(0x1010), 3);
+    }
+
+    #[test]
+    fn add_and_swap_preserve_lane_boundaries_and_truncate_operands() {
+        let memory = memory();
+        let mut view = memory.view();
+        for bytes in [1u8, 2, 4, 8] {
+            let width = usize::from(bytes);
+            let mask = u64::MAX >> (64 - bytes * 8);
+            for start in 0..=16 - width {
+                let address = 0x1000 + start as u64;
+                for (acquire, release) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let mut expected = [0xa5; 16];
+                    let lane = start..start + width;
+                    expected[lane.clone()].fill(0xff);
+                    view.write(0x1000, &expected).unwrap();
+                    let addend = 0xfedc_ba98_7654_3212u64;
+                    let old = view
+                        .fetch_add_single_thread(address, bytes, addend, acquire, release)
+                        .unwrap();
+                    assert_eq!(old, mask);
+                    let sum = (addend - 1) & mask;
+                    expected[lane.clone()].copy_from_slice(&sum.to_le_bytes()[..width]);
+                    let mut actual = [0; 16];
+                    memory.read(0x1000, &mut actual).unwrap();
+                    assert_eq!(actual, expected);
+
+                    let value = 0x0123_4567_89ab_cdefu64;
+                    let old = view
+                        .atomic_rmw_single_thread(
+                            address,
+                            bytes,
+                            AtomicOp::Swap,
+                            value,
+                            acquire,
+                            release,
+                        )
+                        .unwrap();
+                    assert_eq!(old, sum);
+                    expected[lane].copy_from_slice(&value.to_le_bytes()[..width]);
+                    memory.read(0x1000, &mut actual).unwrap();
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
     }
 
     #[test]

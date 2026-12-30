@@ -249,7 +249,7 @@ struct TargetMip {
 }
 
 /// Guest storage as seen at successive byte offsets in a texture.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TextureBacking {
     Linear((u64, std::ops::Range<u64>)),
     Virtual {
@@ -610,7 +610,7 @@ pub struct Backend {
     /// Last unbounded store and bounded writes in submission order.
     unbounded_write_serial: u64,
     queue_reads: QueueAccesses,
-    shared_clears: QueueAccesses,
+    shared_transfers: QueueAccesses,
     shared_writes: VecDeque<(u64, BoundedWrites)>,
     write_revision: u64,
     input_write_hits: std::cell::Cell<u64>,
@@ -1168,7 +1168,7 @@ impl Backend {
             uniform_writes: HashMap::default(),
             unbounded_write_serial: 0,
             queue_reads: QueueAccesses::default(),
-            shared_clears: QueueAccesses::default(),
+            shared_transfers: QueueAccesses::default(),
             shared_writes: VecDeque::new(),
             write_revision: 0,
             input_write_hits: Default::default(),
@@ -2138,19 +2138,25 @@ fn same_typed_descriptor_layout(
         })
 }
 
-/// Shader input types for the bound vertex attributes.
-fn generic_input_types(attributes: &[BTreeMap<String, super::Args>]) -> [u8; 32] {
+/// Shader input types use the NVN format name even for formats the
+/// vertex fetch decoder does not support.
+fn generic_input_types(attributes: &[ParsedAttribute]) -> [u8; 32] {
+    static TYPES: std::sync::LazyLock<[u8; 1024]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|code| {
+            let name = crate::nvn_format::info(code as u32).map_or("", |info| info.name);
+            if name.ends_with("UI") {
+                2
+            } else if name.ends_with('I') {
+                1
+            } else {
+                0
+            }
+        })
+    });
+    let table = &*TYPES;
     let mut types = [0; 32];
-    for (location, props) in attributes.iter().enumerate().take(32) {
-        let format = props.get("Format").map_or(0, |args| args.x[0]) as u32;
-        let name = crate::nvn_format::info(format).map_or("", |info| info.name);
-        types[location] = if name.ends_with("UI") {
-            2
-        } else if name.ends_with('I') {
-            1
-        } else {
-            0
-        };
+    for (slot, attribute) in types.iter_mut().zip(attributes) {
+        *slot = table.get(attribute.format as usize).copied().unwrap_or(0);
     }
     types
 }
@@ -3004,7 +3010,7 @@ impl Nvn {
         }
     }
 
-    fn shared_clear_range(&self, address: u64, to: u64, size: u64) -> Option<SharedRange> {
+    fn shared_transfer_range(&self, address: u64, to: u64, size: u64) -> Option<SharedRange> {
         if size == 0 || (address | to | size) & 3 != 0 || self.gpu_writes_pending(&(to..to + size))
         {
             return None;
@@ -3026,7 +3032,7 @@ impl Nvn {
         if self.queue_read_serial(to..to + size).is_none() {
             return Ok(false);
         }
-        let Some(span) = self.shared_clear_range(address, to, size) else {
+        let Some(span) = self.shared_transfer_range(address, to, size) else {
             return Ok(false);
         };
         let backend = self.gpu.as_mut().unwrap();
@@ -3036,6 +3042,58 @@ impl Nvn {
         {
             return Ok(false);
         }
+        self.record_shared_transfer(span);
+        let backend = self.gpu.as_mut().unwrap();
+        backend.stat("stat: shared buffer clears", 1);
+        backend.stat("stat: shared buffer bytes cleared", size);
+        Ok(true)
+    }
+
+    fn uniform_transfer(
+        &self,
+        core: &Guest,
+        address: u64,
+        to: u64,
+        size: u64,
+    ) -> Option<SharedRange> {
+        if size > 64 << 10 {
+            return None;
+        }
+        if let super::GuestMemory::Checked(memory) = &core.memory {
+            memory.check_write(to, size as usize).ok()?;
+        }
+        self.shared_transfer_range(address, to, size)
+    }
+
+    /// With no outstanding reader the CPU can store the bytes immediately.
+    /// Otherwise queue the transfer behind the reader or wait for it before
+    /// allowing the caller to write.
+    pub(super) fn queue_uniform_update(
+        &mut self,
+        core: &Guest,
+        address: u64,
+        range: std::ops::Range<u64>,
+        bytes: &[u8],
+    ) -> Result<bool, String> {
+        if self.queue_read_serial(range.clone()).is_none() {
+            return Ok(false);
+        }
+        if let Some(span) = self.uniform_transfer(core, address, range.start, bytes.len() as u64)
+            && let Some(backend) = self.gpu.as_mut()
+            && backend
+                .renderer
+                .update_shared_file(span.file, span.start, bytes)?
+        {
+            backend.stat("stat: shared uniform updates", 1);
+            self.record_shared_transfer(span);
+            return Ok(true);
+        }
+        self.wait_for_queue_reads("stat: queued read waits before uniform update", range)?;
+        Ok(false)
+    }
+
+    fn record_shared_transfer(&mut self, span: SharedRange) {
+        let backend = self.gpu.as_mut().unwrap();
         let serial = backend.renderer.recorded_serial();
         backend.record_page_table_write(serial, Some(vec![span].into()));
         // A later CPU-side queue store must also follow this transfer.
@@ -3043,12 +3101,9 @@ impl Nvn {
             .queue_reads
             .record(backend.renderer.completed_serial(), serial, &[span]);
         backend
-            .shared_clears
+            .shared_transfers
             .record(backend.renderer.completed_serial(), serial, &[span]);
         backend.gpu_writes += 1;
-        backend.stat("stat: shared buffer clears", 1);
-        backend.stat("stat: shared buffer bytes cleared", size);
-        Ok(true)
     }
 
     /// ClearBuffer over guest `range` (written or queued in guest memory):
@@ -3664,9 +3719,12 @@ impl Nvn {
             self.images.len(),
             list_count,
             captured >> 20,
-            super::read_shared(&self.recording)
+            super::read_shared(&self.command_buffers)
                 .values()
-                .map(|recording| super::lock_shared(recording).commands.len())
+                .filter_map(|buffer| super::lock_shared(buffer)
+                    .recording
+                    .as_ref()
+                    .map(|recording| recording.commands.len()))
                 .sum::<usize>(),
         );
         if let Some(backend) = self.gpu.as_ref() {
@@ -4342,16 +4400,33 @@ impl Nvn {
             .ok_or_else(|| format!("bound program has no stage of type {wanted}"))
     }
 
-    fn bound_program(&mut self, core: &Guest) -> Result<Arc<BoundProgram>, String> {
-        // The same programs as the last draw, within a present and with no
-        // flush of guest memory since (program code is revalidated once a
-        // present, as textures are): its stages again.
-        let attributes = self
-            .render
-            .state
-            .get("BindVertexAttribState")
-            .map(|command| command.states.clone())
-            .unwrap_or_default();
+    fn vertex_layout(&mut self) -> Arc<ParsedVertexState> {
+        if let Some(parsed) = &self.render.vertex_layout {
+            return parsed.clone();
+        }
+        let empty = StateSnapshots::default();
+        let states = |key: &str| {
+            self.render
+                .state
+                .get(key)
+                .map_or(&empty, |bind| &bind.states)
+        };
+        let parsed = self.vertex_state_memo.lookup(
+            states("BindVertexAttribState"),
+            states("BindVertexStreamState"),
+        );
+        self.render.vertex_layout = Some(parsed.clone());
+        parsed
+    }
+
+    fn bound_program(
+        &mut self,
+        core: &Guest,
+        parsed: &ParsedVertexState,
+    ) -> Result<Arc<BoundProgram>, String> {
+        // Keep the program cache tied to the exact attribute snapshot.
+        // Stream addresses and strides do not specialize the program.
+        let attributes = &parsed.snapshots.0;
         let stamp = (self.presented_frames, self.flush_epoch);
         if self.program_memo.0 != stamp {
             self.program_memo = (stamp, HashMap::default());
@@ -4367,14 +4442,20 @@ impl Nvn {
         {
             return Ok(bound.clone());
         }
-        let bound = Arc::new(self.resolve_bound_program(core)?);
+        let bound = Arc::new(self.resolve_bound_program(core, parsed)?);
         if let Some(key) = key {
-            self.program_memo.1.insert(key, (attributes, bound.clone()));
+            self.program_memo
+                .1
+                .insert(key, (attributes.clone(), bound.clone()));
         }
         Ok(bound)
     }
 
-    fn resolve_bound_program(&mut self, core: &Guest) -> Result<BoundProgram, String> {
+    fn resolve_bound_program(
+        &mut self,
+        core: &Guest,
+        parsed: &ParsedVertexState,
+    ) -> Result<BoundProgram, String> {
         let entry = |bit| {
             let program = self
                 .render
@@ -4384,13 +4465,8 @@ impl Nvn {
         };
         let entries = [entry(0)?, entry(1)?];
         let addresses = entries.map(|stage| stage.x[0]);
-        let types = self
-            .render
-            .state
-            .get("BindVertexAttribState")
-            .map_or([0; 32], |bind| generic_input_types(&bind.states));
         let vertex_layout = GraphicsStageLayout {
-            generic_inputs: types,
+            generic_inputs: generic_input_types(&parsed.attributes),
             ..Default::default()
         };
         let (vertex, vertex_key) =
@@ -4429,17 +4505,14 @@ impl Nvn {
             ));
         }
         let mut formats = [0; 32];
-        if let Some(state) = self.render.state.get("BindVertexAttribState") {
-            for constant in &vertex.spec_constants {
-                if let echora_shader_abi::SpecMeaning::VertexFormat(location) = constant.meaning {
-                    let location = usize::from(location);
-                    formats[location] = state
-                        .states
-                        .get(location)
-                        .and_then(|props| props.get("Format"))
-                        .and_then(|value| vertex_format(value.x[0] as u32))
-                        .map_or(0, |format| format.encode() as u16);
-                }
+        for constant in &vertex.spec_constants {
+            if let echora_shader_abi::SpecMeaning::VertexFormat(location) = constant.meaning {
+                let location = usize::from(location);
+                formats[location] = parsed
+                    .attributes
+                    .get(location)
+                    .and_then(|attribute| attribute.encoded)
+                    .unwrap_or(0);
             }
         }
         let mut program = BoundProgram::new(
@@ -6165,7 +6238,10 @@ impl Nvn {
                 self.resolve_storage(core, Some(range.clone()))?;
             }
         }
-        Ok((self.texture_source(core, texture)?, storage))
+        // Resolving pending writes can invalidate texels, but cannot remap
+        // the pool. Borrow this lookup only for the current sample.
+        let source = self.texture_source_with_backing(core, texture, storage.as_ref())?;
+        Ok((source, storage))
     }
 
     fn texture_object_backing(&self, texture: u64) -> Option<TextureBacking> {
@@ -6187,8 +6263,18 @@ impl Nvn {
         Ok(())
     }
 
+    #[cfg(test)]
     fn texture_source(&mut self, core: &Guest, texture: u64) -> Result<TextureSource, String> {
-        let source = self.texture_source_resolved(core, texture)?;
+        self.texture_source_with_backing(core, texture, None)
+    }
+
+    fn texture_source_with_backing(
+        &mut self,
+        core: &Guest,
+        texture: u64,
+        backing: Option<&TextureBacking>,
+    ) -> Result<TextureSource, String> {
+        let source = self.texture_source_resolved(core, texture, backing)?;
         if let TextureSource::Target(key) | TextureSource::TargetView { key, .. } = &source {
             let backend = self.gpu.as_mut().unwrap();
             if let Some(age) = backend.retired_since.get_mut(key) {
@@ -6203,6 +6289,7 @@ impl Nvn {
         &mut self,
         core: &Guest,
         texture: u64,
+        backing: Option<&TextureBacking>,
     ) -> Result<TextureSource, String> {
         self.refresh_target_index();
         // The render target this texture is (its format and size, at its
@@ -6252,7 +6339,7 @@ impl Nvn {
         if let Some(target) = self.target_sharing_storage(texture, true) {
             return Ok(TextureSource::Target(target));
         }
-        self.guest_texture(core, texture)
+        self.guest_texture_with_backing(core, texture, backing)
     }
 
     /// Start new render targets with their guest memory's contents, so
@@ -6323,6 +6410,15 @@ impl Nvn {
 
     /// The upload of a texture's guest memory, cached while it holds.
     fn guest_texture(&mut self, core: &Guest, texture: u64) -> Result<TextureSource, String> {
+        self.guest_texture_with_backing(core, texture, None)
+    }
+
+    fn guest_texture_with_backing(
+        &mut self,
+        core: &Guest,
+        texture: u64,
+        resolved: Option<&TextureBacking>,
+    ) -> Result<TextureSource, String> {
         // Flushed pieces of a cached upload: unchanged bytes keep it.
         if let Some(ranges) = self.gpu.as_mut().unwrap().dirty.remove(&texture) {
             // The CPU wrote the storage: a copy's rows no longer stand for it.
@@ -6438,12 +6534,20 @@ impl Nvn {
                 )
             })
             .ok_or("texture storage size overflows")?;
-        let backing = self.texture_backing_of(object, storage_size)?;
+        // The upload may have rounded the builder's layer count. Only
+        // reuse an exact span, including any holes in a virtual mapping.
+        let storage = match resolved {
+            Some(previous) if previous.size() == storage_size => {
+                std::borrow::Cow::Borrowed(previous)
+            }
+            _ => std::borrow::Cow::Owned(self.texture_backing_of(object, storage_size)?),
+        };
+        let backing = storage.as_ref();
         let base = backing.pieces().first().map_or(0, |(_, range)| range.start);
         let check_started = std::time::Instant::now();
         let backend = self.gpu.as_ref().unwrap();
         let cached = backend.textures.get(&texture);
-        let mapping_changed = cached.is_some_and(|(_, _, previous)| *previous != backing);
+        let mapping_changed = cached.is_some_and(|(_, _, previous)| previous != backing);
         let shadow = backend.shadows.get(&texture);
         let shadowed = shadow.is_some();
         // Uncached memory can change without a flush, including between the
@@ -7005,7 +7109,7 @@ impl Nvn {
             backend.stat("stat: compressed ASTC uploads", 1);
             backend.stat("stat: compressed ASTC upload bytes", upload_bytes as u64);
         }
-        if matches!(&backing, TextureBacking::Virtual { .. }) {
+        if matches!(backing, TextureBacking::Virtual { .. }) {
             backend.stat("stat: texture uploads across virtual mappings", 1);
         }
         if has_large_texels(&source) {
@@ -7013,7 +7117,7 @@ impl Nvn {
         }
         backend
             .textures
-            .insert(texture, (sample, source.clone(), backing));
+            .insert(texture, (sample, source.clone(), storage.into_owned()));
         backend.cached_texture_ranges = None;
         backend.storage_hashes.insert(texture, storage_hashes);
         // The copy already wrote guest storage. Once its upload is cached,
@@ -7266,6 +7370,48 @@ impl Nvn {
                 .resident
                 .values()
                 .any(|pool| pool.uncached && !pool.gpu_dirty.is_empty())
+    }
+
+    /// An earlier submission is sufficient if the whole pool read maps
+    /// to one imported file span and no later store can touch those bytes.
+    /// A separate resident mirror needs the usual copy-back path.
+    pub(super) fn earlier_pool_writer(&self, pool: u64, offset: u64, length: u64) -> Option<u64> {
+        let backend = self.gpu.as_ref()?;
+        let done = backend.renderer.completed_serial();
+        let target = backend
+            .page_table_write_serial
+            .min(backend.observable_serial);
+        if !backend.page_table_writes
+            || target <= done
+            || backend.unbounded_write_serial > done
+            || length == 0
+            || super::debug_var_os("ECHORA_UNBOUNDED_WRITE_WAITS").is_some()
+        {
+            return None;
+        }
+        let pool = self.object(pool, "MemoryPool").ok()?;
+        let storage = pool.builder.get("Storage")?;
+        let end = offset
+            .checked_add(length)
+            .filter(|&end| end <= storage.x[1])?;
+        let limit = storage.x[0].checked_add(end)?;
+        let start = limit - length;
+        if backend
+            .resident
+            .values()
+            .any(|mirror| mirror.base < limit && start < mirror.base + mirror.size)
+        {
+            return None;
+        }
+        let address = pool.state.get("GpuAddress")?.x[0].checked_add(offset)?;
+        let span = self.shared_table_range(address, start, length)?;
+        let writer = backend.shared_write_serial(span);
+        (writer < target).then_some(writer)
+    }
+
+    pub(super) fn pool_read_disjoint(&self, pool: u64, offset: u64, length: u64) -> bool {
+        self.earlier_pool_writer(pool, offset, length)
+            .is_some_and(|writer| writer <= self.gpu_completed_serial())
     }
 
     /// Serial of the GPU submission holding everything recorded so far
@@ -9463,23 +9609,23 @@ impl Nvn {
             return Ok(DrawInputSource::Copy(serial));
         }
         let alignment = backend.renderer.uniform_offset_alignment();
-        // The shader may use a single word of its final 16-byte vector.
-        // Only the requested bytes establish GPU ownership above. The
-        // descriptor and read tracking must cover the whole vector, and
-        // any missing tail has to come from a zero-padded ring copy.
+        // Prefer a direct descriptor when the same mapping and binding
+        // cover the entire final vector. Otherwise a bounded GPU producer
+        // can feed just the used words to a zero-padded transfer.
         let used = range.end - range.start;
         let length = used.max(16).next_multiple_of(16);
-        if length != used
-            && (length > bound || self.gpu_to_guest(address, length).ok() != Some(range.start))
-        {
-            return Ok(DrawInputSource::Copy(serial));
-        }
-        let Some(span) = self
-            .shared_guest_index()
-            .and_then(|index| index.covering_range(range.start, used, length))
-        else {
+        let full = length == used
+            || (length <= bound && self.gpu_to_guest(address, length).ok() == Some(range.start));
+        let partial = mode == 1 && pending && used > 0 && used < length && used.is_multiple_of(4);
+        let Some(span) = self.shared_guest_index().and_then(|index| {
+            if full && let Some(span) = index.covering_range(range.start, used, length) {
+                return Some(span);
+            }
+            partial.then(|| index.range(range.start, used)).flatten()
+        }) else {
             return Ok(DrawInputSource::Copy(serial));
         };
+        let length = span.end - span.start;
         let Some((buffer, offset)) = self
             .gpu
             .as_mut()
@@ -9489,7 +9635,9 @@ impl Nvn {
         else {
             return Ok(DrawInputSource::Copy(serial));
         };
-        if offset.is_multiple_of(alignment) {
+        if offset.is_multiple_of(alignment)
+            && (length.is_multiple_of(16) || offset.is_multiple_of(4))
+        {
             Ok(DrawInputSource::Shared(buffer, offset, span))
         } else {
             // The import succeeded, but the draw will copy. Check the current
@@ -9557,8 +9705,8 @@ impl Nvn {
         Ok(serial)
     }
 
-    /// Let replay release the lock while an input the command will read
-    /// is pending. The command resolves its inputs when replay resumes.
+    /// Let replay release the lock while an earlier GPU access conflicts
+    /// with this command. Replay checks the range again when it resumes.
     pub(super) fn defer_replay_input_reads(
         &mut self,
         core: &Guest,
@@ -9566,21 +9714,49 @@ impl Nvn {
     ) -> Result<Option<ReplayInputWait>, String> {
         let condition = command.name == "nvnCommandBufferSetRenderEnableConditional";
         let clear = command.name == "nvnCommandBufferClearBuffer";
-        let (serial, stat) = if clear {
-            let size = command.x[2];
-            if size % 4 != 0 || size > 1 << 32 {
-                return Ok(None);
-            }
-            let Ok(to) = self.gpu_to_guest(command.x[1], size) else {
+        let update = command.name == "nvnCommandBufferUpdateUniformBuffer";
+        let (serial, stat) = if clear || update {
+            let (address, range, stat) = if update {
+                // Errors belong to normal execution, before any GPU wait.
+                if command.x[4] == 0 || command.x[4].div_ceil(8) > command.captured.len() as u64 {
+                    return Ok(None);
+                }
+                let Ok((address, range)) = self.uniform_update_range(command) else {
+                    return Ok(None);
+                };
+                (address, range, "stat: replay deferred uniform updates")
+            } else {
+                let size = command.x[2];
+                if size % 4 != 0 || size > 1 << 32 {
+                    return Ok(None);
+                }
+                let Ok(to) = self.gpu_to_guest(command.x[1], size) else {
+                    return Ok(None);
+                };
+                (
+                    command.x[1],
+                    to..to + size,
+                    "stat: replay deferred buffer clears",
+                )
+            };
+            let Some(serial) = self.queue_read_serial(range.clone()) else {
                 return Ok(None);
             };
-            let Some(serial) = self.queue_read_serial(to..to + size) else {
-                return Ok(None);
-            };
-            if self.shared_clear_range(command.x[1], to, size).is_some() {
+            if clear
+                && self
+                    .shared_transfer_range(address, range.start, command.x[2])
+                    .is_some()
+            {
                 return Ok(None);
             }
-            // Leave the clear at the queue head until its last reader retires.
+            if update
+                && self
+                    .uniform_transfer(core, address, range.start, command.x[4])
+                    .is_some()
+            {
+                return Ok(None);
+            }
+            // Leave the store at the queue head until its last reader retires.
             // Already submitted work without a timeline signal falls back
             // to the synchronous check in execute_command.
             self.gpu
@@ -9588,7 +9764,7 @@ impl Nvn {
                 .unwrap()
                 .renderer
                 .track_submission_wait(serial);
-            (serial, "stat: replay deferred buffer clears")
+            (serial, stat)
         } else if condition {
             if super::debug_var_os("ECHORA_OCCLUSION_ASSUME_VISIBLE").is_some() {
                 return Ok(None);
@@ -9622,7 +9798,8 @@ impl Nvn {
             let program = if command.name.contains("DrawMeshTasks") {
                 self.bound_mesh_program(core)
             } else {
-                self.bound_program(core)
+                let parsed = self.vertex_layout();
+                self.bound_program(core, &parsed)
             };
             let Ok(program) = program else {
                 return Ok(None);
@@ -9644,7 +9821,9 @@ impl Nvn {
         let Some(submission) = backend.renderer.submission_wait(serial)? else {
             return Ok(None);
         };
-        let timeline_kind = if clear {
+        let timeline_kind = if update {
+            "replay-uniform-update-wait"
+        } else if clear {
             "replay-clear-wait"
         } else {
             match (condition, backend.has_pending_bounded_write(serial)) {
@@ -9823,21 +10002,22 @@ impl Nvn {
         core: &mut Guest,
         range: Option<std::ops::Range<u64>>,
     ) -> Result<(), String> {
-        // Clears already invalidated textures and updated resident mirrors
-        // in queue order. Wait only through the last overlapping transfer.
+        // Shared clears and uniform updates already invalidated cached data.
+        // Wait only through the last overlapping transfer.
         if let Some(backend) = self.gpu.as_ref()
-            && let Some(serial) = self.queue_access_serial(&backend.shared_clears, range.as_ref())
+            && let Some(serial) =
+                self.queue_access_serial(&backend.shared_transfers, range.as_ref())
         {
             let backend = self.gpu.as_mut().unwrap();
-            backend.stat("stat: CPU reads waiting for shared clears", 1);
+            backend.stat("stat: CPU reads waiting for shared transfers", 1);
             backend.renderer.wait_for(serial)?;
         }
         self.resolve_deferred_storage(core, range)
     }
 
     /// Resolve results needing CPU copy-back or texture invalidation.
-    /// A shared clear already invalidated its bindings and lands directly
-    /// in guest memory, so the requested fence provides its visibility.
+    /// Shared transfers land directly in guest memory. The requested
+    /// fence provides their visibility.
     pub(super) fn resolve_deferred_storage(
         &mut self,
         core: &mut Guest,
@@ -11866,6 +12046,17 @@ impl Nvn {
             backend.stat("stat: pools tried for sharing", 1);
             if let Some((file, offset)) = core.memory.shared_span(base, size) {
                 backend.stat("stat: pools shared whole", 1);
+                // A dense scratch pool may be cleared in place across
+                // unmaps. A fresh identity check under the machine lock
+                // distinguishes this from a hole punched at the same offset.
+                #[cfg(target_os = "linux")]
+                if (256 << 10..=16 << 20).contains(&size)
+                    && super::debug_var_os("ECHORA_REUSE_IMPORTS").is_none_or(|v| v != "0")
+                    && let super::GuestMemory::Checked(memory) = &core.memory
+                    && let Some(pages) = memory.watch_shared_pages(offset, size)
+                {
+                    backend.renderer.watch_import(file, offset, size, pages);
+                }
                 backend.shared_pieces.remove(&base);
                 backend.shared_pools.insert(base, (size, file, offset));
                 backend.record_pool_share(base, size);
@@ -13196,10 +13387,11 @@ impl Nvn {
         };
         let mut since = timing.then(std::time::Instant::now);
         let mesh_draw = command.name.contains("DrawMeshTasks");
+        let parsed = self.vertex_layout();
         let program = if mesh_draw {
             self.bound_mesh_program(core)?
         } else {
-            self.bound_program(core)?
+            self.bound_program(core, &parsed)?
         };
         let keys = program.keys;
         let stages = &*program.stages;
@@ -13514,10 +13706,12 @@ impl Nvn {
                                         (index, descriptor.binding),
                                         (buffer, offset, span.end - span.start),
                                     );
-                                    self.gpu
-                                        .as_mut()
-                                        .unwrap()
-                                        .stat("stat: draw uniforms read in place", 1);
+                                    if (span.end - span.start).is_multiple_of(16) {
+                                        self.gpu
+                                            .as_mut()
+                                            .unwrap()
+                                            .stat("stat: draw uniforms read in place", 1);
+                                    }
                                     continue;
                                 }
                                 DrawInputSource::Copy(serial) => Some(serial),
@@ -13913,18 +14107,6 @@ impl Nvn {
             }
             backend.stat("stat: draw uniform bytes", uniform_bytes);
         }
-        // Vertex input from the snapshot states and bound streams.
-        let empty = StateSnapshots::default();
-        let states = |key: &str| {
-            self.render
-                .state
-                .get(key)
-                .map_or(&empty, |bind| &bind.states)
-        };
-        let parsed = self.vertex_state_memo.lookup(
-            states("BindVertexAttribState"),
-            states("BindVertexStreamState"),
-        );
         let mut attributes = Vec::new();
         // Vertex pulling (a Rust-translated vertex program): the program
         // fetches its inputs through the page table from this table, and
@@ -16161,6 +16343,39 @@ mod vertex_format_tests {
     }
 
     #[test]
+    fn shader_inputs_match_recorded_formats_across_layout_changes() {
+        let mut layouts = super::VertexLayouts::default();
+        let streams = Default::default();
+        for start in (0..1024u32).step_by(32) {
+            // Include an extra location beyond the shader's input limit.
+            let bytes: Vec<_> = (start..=start + 32)
+                .flat_map(|code| ((code << 21) | 0x40).to_le_bytes())
+                .collect();
+            let attributes = crate::nvn::decode_vertex_states(&bytes, true, 4);
+            let parsed = layouts.lookup(&attributes, &streams);
+            let types = super::generic_input_types(&parsed.attributes);
+            for (location, ty) in types.into_iter().enumerate() {
+                let format = start + location as u32;
+                let name = crate::nvn_format::info(format).map_or("", |info| info.name);
+                let expected = if name.ends_with("UI") {
+                    2
+                } else {
+                    u8::from(name.ends_with('I'))
+                };
+                assert_eq!(ty, expected, "format {format}");
+                assert_eq!(
+                    parsed.attributes[location].encoded.unwrap_or(0) as u32,
+                    vertex_format(format).map_or(0, |format| format.encode())
+                );
+            }
+        }
+        let missing = crate::nvn::decode_vertex_states(&[0; 4], true, 4);
+        let parsed = layouts.lookup(&missing, &streams);
+        assert_eq!(super::generic_input_types(&parsed.attributes), [0; 32]);
+        assert_eq!(parsed.attributes[0].encoded.unwrap_or(0), 0);
+    }
+
+    #[test]
     fn vertex_formats_decode_by_name() {
         let decoded =
             |format| vertex_format(format).map(|f| (f.components, f.layout, f.numeric, f.bgra));
@@ -17804,6 +18019,49 @@ mod target_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sampling_resolves_virtual_storage_once_and_rechecks_different_sizes() {
+        let Some((mut nvn, mut memory, base, texture)) =
+            texture_cache_fixture_of_size(0x24, 64, 64)
+        else {
+            return;
+        };
+        let mut cpu = Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let args = |x| Args {
+            x,
+            ..Args::default()
+        };
+        let size = 64 * 64 * 4;
+        nvn.initialize(
+            3,
+            "MemoryPool",
+            BTreeMap::from([("Storage".into(), args([0, size, 0, 0]))]),
+        )
+        .unwrap();
+        nvn.objects.get_mut(&3).unwrap().state.insert(
+            format!("{}{:016x}", crate::nvn::VIRTUAL_MAPPING, 0),
+            args([1, 0, size, 0]),
+        );
+        nvn.objects
+            .get_mut(&texture)
+            .unwrap()
+            .builder
+            .insert("Storage".into(), args([3, 0, 0, 0]));
+        let (_, resolved) = nvn.resolve_sampled_texture(&mut guest, texture).unwrap();
+        assert_eq!(resolved, Some(super::TextureBacking::linear(base, size)));
+        assert_eq!(nvn.gpu.as_ref().unwrap().single_mapping_textures.get(), 1);
+        nvn.presented_frames += 1;
+        let short = super::TextureBacking::linear(base, size - 4);
+        nvn.guest_texture_with_backing(&guest, texture, Some(&short))
+            .unwrap();
+        assert_eq!(nvn.gpu.as_ref().unwrap().single_mapping_textures.get(), 2);
     }
 
     #[test]
@@ -20093,7 +20351,7 @@ mod target_tests {
             memory: GuestMemory::Checked(&mut memory),
             counter: None,
         };
-        let source = nvn.texture_source_resolved(&core, 3).unwrap();
+        let source = nvn.texture_source_resolved(&core, 3, None).unwrap();
         assert!(matches!(
             source,
             TextureSource::TargetView {
@@ -20129,7 +20387,7 @@ mod target_tests {
                 ..
             }
         ));
-        let srgb = nvn.texture_source_resolved(&core, 4).unwrap();
+        let srgb = nvn.texture_source_resolved(&core, 4, None).unwrap();
         let sampler = nvn.binding_sampler(4, 4, &srgb);
         assert_eq!(sampler.format, Some(vk::Format::R8G8B8A8_SRGB));
         nvn.ensure_render_target(3).unwrap();
@@ -20250,6 +20508,52 @@ mod pool_tests {
             nvn.mesh_stages(&guest).fragment.unwrap().x[0],
             GPU_ADDRESS_BASE + 0x400
         );
+    }
+
+    #[test]
+    fn decoded_vertex_layout_follows_both_queue_snapshots() {
+        use crate::nvn::decode_vertex_states;
+        let mut nvn = Nvn::default();
+        let mut cpu = echora_guest::cpu::Cpu::default();
+        let mut memory = echora_guest::memory::Memory::new(1 << 39);
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        nvn.switch_render_queue(1, &mut guest).unwrap();
+        let mut bind = Command {
+            name: "nvnCommandBufferBindVertexAttribState",
+            x: [0; 8],
+            v: [0; 8],
+            captured: Vec::new(),
+            states: decode_vertex_states(&((47u32 << 21) | 0x40).to_le_bytes(), true, 4),
+        };
+        nvn.execute_command(&bind, &mut guest).unwrap();
+        let first = nvn.vertex_layout();
+        assert_eq!(first.attributes[0].format, 47);
+        assert!(first.streams.is_empty());
+        bind.x[2] = 0x4000;
+        nvn.execute_command(&bind, &mut guest).unwrap();
+        assert!(Arc::ptr_eq(
+            nvn.render.vertex_layout.as_ref().unwrap(),
+            &first
+        ));
+        bind.name = "nvnCommandBufferBindVertexStreamState";
+        bind.states = decode_vertex_states(&24u64.to_le_bytes(), false, 8);
+        nvn.execute_command(&bind, &mut guest).unwrap();
+        let both = nvn.vertex_layout();
+        assert_eq!(both.streams[0].stride, 24);
+        nvn.switch_render_queue(2, &mut guest).unwrap();
+        assert!(nvn.vertex_layout().attributes.is_empty());
+        nvn.switch_render_queue(1, &mut guest).unwrap();
+        assert!(Arc::ptr_eq(&nvn.vertex_layout(), &both));
+        bind.name = "nvnCommandBufferBindVertexAttribState";
+        bind.states = Default::default();
+        nvn.execute_command(&bind, &mut guest).unwrap();
+        let cleared = nvn.vertex_layout();
+        assert!(cleared.attributes.is_empty());
+        assert_eq!(cleared.streams[0].stride, 24);
     }
 
     #[test]
@@ -22323,7 +22627,7 @@ mod pool_tests {
             .clear_color(2, None, vk::ClearColorValue { float32: [0.5; 4] })
             .unwrap();
         assert!(matches!(
-            nvn.texture_source_resolved(&guest, 3).unwrap(),
+            nvn.texture_source_resolved(&guest, 3, None).unwrap(),
             TextureSource::TargetView {
                 key: 2,
                 base_level: 1,
@@ -22394,7 +22698,7 @@ mod pool_tests {
         nvn.gpu_clear_color(&guest, (2, 0, 0), [0.5_f32.to_bits(); 4], None, 0xf, 0)
             .unwrap();
         assert!(matches!(
-            nvn.texture_source_resolved(&guest, 3).unwrap(),
+            nvn.texture_source_resolved(&guest, 3, None).unwrap(),
             TextureSource::Target(2)
         ));
         nvn.evict_bindings();
@@ -22943,6 +23247,7 @@ mod pool_tests {
                 .as_mut()
                 .unwrap()
                 .note_draw(std::time::Duration::from_nanos(1_800));
+            nvn.note_replay_input_wait(std::time::Duration::from_nanos(700));
             nvn.note_replay_thread_wait(std::time::Duration::from_nanos(700));
             nvn.note_replay_thread(std::time::Duration::from_nanos(1_400));
         }
@@ -22955,6 +23260,7 @@ mod pool_tests {
         assert_eq!(notes["stat: replay thread pieces"], 3);
         assert_eq!(notes["stat: replay thread us"], 4);
         assert_eq!(notes["stat: replay thread us waiting for the lock"], 2);
+        assert_eq!(notes["stat: replay thread ns waiting for inputs"], 2100);
         nvn.reset_gpu_stats();
         nvn.gpu
             .as_mut()
@@ -22975,6 +23281,7 @@ mod pool_tests {
         assert_eq!(notes["stat: replay thread pieces"], 1);
         assert_eq!(notes["stat: replay thread us"], 0);
         assert_eq!(notes["stat: replay thread us waiting for the lock"], 0);
+        assert!(!notes.contains_key("stat: replay thread ns waiting for inputs"));
         assert_eq!(nvn.replay_pieces, 4);
     }
 
@@ -23066,6 +23373,83 @@ mod pool_tests {
     #[test]
     fn shared_aliases_extend_split_mappings_across_holes() {
         check_shared_aliases(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repeated_pool_only_reuses_imports_while_guest_pages_survive() {
+        use echora_guest::memory::{READ, STATE_NORMAL, WRITE};
+        use echora_guest::{cpu::Cpu, memory::Memory};
+        let required = std::env::var_os("ECHORA_REQUIRE_PACKED_DMA").is_some();
+        let Ok(Some(backend)) = Backend::create(None) else {
+            assert!(!required);
+            return;
+        };
+        let mut nvn = Nvn {
+            gpu: Some(backend),
+            gpu_checked: true,
+            ..Nvn::default()
+        };
+        let mut memory = Memory::new(1 << 28);
+        let mut cpu = Cpu::default();
+        let base = 0x10_0000;
+        let size = 256 << 10;
+        let args = |x| Args {
+            x,
+            ..Default::default()
+        };
+        // The first release punches a hole. Two dense releases clear
+        // in place. A sparse release then invalidates the import again.
+        for (i, dense) in [true, true, true, false, false].into_iter().enumerate() {
+            memory
+                .map(base, size, READ | WRITE, STATE_NORMAL, "scratch")
+                .unwrap();
+            assert_eq!(memory.read_u32(base).unwrap(), 0);
+            if dense {
+                memory.write(base, &vec![0xab; size as usize]).unwrap();
+            }
+            let (file, offset) = memory.shared_span(base, size).unwrap();
+            nvn.initialize(
+                1,
+                "MemoryPool",
+                BTreeMap::from([
+                    ("Storage".into(), args([base, size, 0, 0])),
+                    ("Flags".into(), args([4, 0, 0, 0])),
+                ]),
+            )
+            .unwrap();
+            let mut guest = Guest {
+                cpu: &mut cpu,
+                memory: GuestMemory::Checked(&mut memory),
+                counter: None,
+            };
+            nvn.share_new_pools(&guest);
+            let renderer = &mut nvn.gpu.as_mut().unwrap().renderer;
+            let Some(address) = renderer.address_span(file, offset, size).unwrap() else {
+                assert!(!required);
+                return;
+            };
+            let value = 100 + i as u32;
+            assert!(renderer.fill_shared_file(file, offset, 4, value).unwrap());
+            renderer.flush().unwrap();
+            assert_eq!(guest.memory.read_u32(base).unwrap(), value);
+            guest.cpu.regs[0] = 1;
+            nvn.call("nvnMemoryPoolFinalize", &mut guest).unwrap();
+            assert!(
+                !nvn.gpu
+                    .as_ref()
+                    .unwrap()
+                    .renderer
+                    .shares_device_range(file, offset, size, address)
+            );
+            memory.unmap_exact(base, size).unwrap();
+        }
+        let stats = nvn.gpu.as_mut().unwrap().renderer.take_stats();
+        assert_eq!(stats["stat: dma-buf bytes imported"], 3 * size);
+        assert_eq!(
+            stats["stat: dma-buf bytes reused after pool release"],
+            2 * size
+        );
     }
 
     fn check_shared_aliases(split: bool) {
@@ -24816,12 +25200,9 @@ mod replay_input_wait_tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn shared_clear_follows_readers_and_preserves_neighbors() {
+    fn imported_pool_fixture() -> Option<(Nvn, Memory, u64, u64, u64)> {
         use echora_guest::memory::{READ, STATE_NORMAL, WRITE};
-        let Some((mut nvn, _, gpu, _)) = uniform_fixture() else {
-            return;
-        };
+        let (mut nvn, _, gpu, _) = uniform_fixture()?;
         let base = 0x10_0000;
         let alias = 0x30_0000;
         nvn.objects.get_mut(&1).unwrap().builder.insert(
@@ -24850,9 +25231,106 @@ mod replay_input_wait_tests {
             counter: None,
         };
         nvn.page_table(&mut guest).unwrap();
-        if nvn.shared_table_range(gpu, base, 16).is_none() {
+        nvn.shared_table_range(gpu, base, 16)?;
+        Some((nvn, memory, gpu, base, alias))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalidate_waits_for_aliased_writes_but_not_adjacent_bytes() {
+        let Some((mut nvn, mut memory, _, base, alias)) = imported_pool_fixture() else {
             return;
-        }
+        };
+        let span = nvn.shared_guest_range(alias + 8, 4).unwrap();
+        let backend = nvn.gpu.as_mut().unwrap();
+        backend.renderer.flush().unwrap();
+        backend.renderer.upload_resident(base, 0, &[0; 16]).unwrap();
+        let serial = backend.renderer.recorded_serial();
+        backend.record_page_table_write(serial, Some(vec![span].into()));
+        backend.observable_serial = serial;
+        assert!(nvn.pool_read_disjoint(1, 0, 8));
+        assert!(nvn.pool_read_disjoint(1, 12, 4));
+        assert!(!nvn.pool_read_disjoint(1, 0, 9));
+        assert!(!nvn.pool_read_disjoint(1, 11, 1));
+        assert!(!nvn.pool_read_disjoint(1, 4095, 2));
+        assert!(!nvn.pool_read_disjoint(1, u64::MAX, 2));
+        assert!(!nvn.pool_read_disjoint(1, 0, 0));
+        assert_eq!(nvn.pool_read_wait_serial(1, 0, 8).unwrap(), None);
+        let mut cpu = Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        guest.cpu.regs[..3].copy_from_slice(&[1, 0, 8]);
+        assert!(
+            nvn.call("nvnMemoryPoolInvalidateMappedRange", &mut guest)
+                .unwrap()
+        );
+        assert!(nvn.gpu.as_ref().unwrap().renderer.completed_serial() < serial);
+        // Replay can record another store between the pre-wait and the call.
+        nvn.gpu
+            .as_mut()
+            .unwrap()
+            .record_page_table_write(serial, None);
+        assert!(!nvn.pool_read_disjoint(1, 0, 8));
+        assert!(
+            nvn.call("nvnMemoryPoolInvalidateMappedRange", &mut guest)
+                .unwrap()
+        );
+        assert!(nvn.gpu.as_ref().unwrap().renderer.completed_serial() >= serial);
+        eprintln!("checked mapped read waits on imported guest memory");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalidate_stops_at_the_last_alias_writer() {
+        let Some((mut nvn, _memory, _, base, alias)) = imported_pool_fixture() else {
+            return;
+        };
+        let first_span = nvn.shared_guest_range(alias, 8).unwrap();
+        let other = nvn.shared_guest_range(alias + 8, 4).unwrap();
+        let backend = nvn.gpu.as_mut().unwrap();
+        backend.renderer.flush().unwrap();
+        backend.renderer.upload_resident(base, 0, &[1; 16]).unwrap();
+        let first = backend.renderer.recorded_serial();
+        backend.record_page_table_write(first, Some(vec![first_span].into()));
+        backend.renderer.submit_through(first).unwrap();
+        backend
+            .renderer
+            .upload_resident(base, 16, &[2; 16])
+            .unwrap();
+        let second = backend.renderer.recorded_serial();
+        assert!(second > first);
+        backend.record_page_table_write(second, Some(vec![other].into()));
+        backend.observable_serial = second;
+        let completed = backend.renderer.completed_serial();
+        assert_eq!(nvn.earlier_pool_writer(1, 0, 9), None);
+        assert_eq!(nvn.earlier_pool_writer(1, 0, 8), Some(first.max(completed)));
+        assert_eq!(
+            nvn.pool_read_wait_serial(1, 0, 8).unwrap(),
+            (first > completed).then_some((first, 0))
+        );
+        let backend = nvn.gpu.as_mut().unwrap();
+        assert!(backend.renderer.flushes < second);
+        backend.renderer.wait_for(first).unwrap();
+        assert!(nvn.pool_read_disjoint(1, 0, 8));
+        assert!(!nvn.pool_read_disjoint(1, 0, 9));
+        eprintln!("checked earlier writer on imported guest memory");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_clear_follows_readers_and_preserves_neighbors() {
+        let Some((mut nvn, mut memory, gpu, base, alias)) = imported_pool_fixture() else {
+            return;
+        };
+        let mut cpu = Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
         eprintln!("checking shared clear on imported guest memory");
         let sync = 0x1000;
         nvn.initialize(sync, "Sync", BTreeMap::new()).unwrap();
@@ -24897,6 +25375,41 @@ mod replay_input_wait_tests {
                 expected
             );
         }
+
+        // A captured update overlaps only the last word of a reader using
+        // another guest address for the same file. Keep the order on the GPU.
+        let span = nvn.shared_guest_range(alias, 8).unwrap();
+        let backend = nvn.gpu.as_mut().unwrap();
+        backend.renderer.upload_resident(base, 0, &[0; 16]).unwrap();
+        let serial = backend.renderer.recorded_serial();
+        backend
+            .queue_reads
+            .record(backend.renderer.completed_serial(), serial, &[span]);
+        let mut update = command(
+            "nvnCommandBufferUpdateUniformBuffer",
+            [0, gpu, 32, 4, 16, 0, 0, 0],
+        );
+        update.captured = vec![0x0807060504030201, 0x100f0e0d0c0b0a09];
+        assert!(
+            nvn.defer_replay_input_reads(&guest, &update)
+                .unwrap()
+                .is_none()
+        );
+        nvn.execute_command(&update, &mut guest).unwrap();
+        let backend = nvn.gpu.as_ref().unwrap();
+        assert_eq!(backend.stat_value("stat: shared uniform updates"), 1);
+        assert!(backend.renderer.completed_serial() < serial);
+        assert!(nvn.queue_read_serial(alias + 19..alias + 20).is_some());
+        assert!(nvn.queue_read_serial(alias + 20..alias + 21).is_none());
+        update.captured.clear();
+        nvn.resolve_storage(&mut guest, Some(alias + 19..alias + 20))
+            .unwrap();
+        let mut actual = [0u8; 24];
+        guest.memory.read(base, &mut actual).unwrap();
+        assert_eq!(&actual[..4], &[0x55; 4]);
+        assert_eq!(&actual[4..20], &(1u8..=16).collect::<Vec<_>>());
+        assert_eq!(&actual[20..], &[0x55; 4]);
+        eprintln!("checked captured uniform update on imported guest memory");
     }
 
     #[test]
@@ -24911,7 +25424,74 @@ mod replay_input_wait_tests {
             .queue_reads
             .record(0, serial, &[span]);
         let clear = command("nvnCommandBufferClearBuffer", [0, gpu, 12, 0, 0, 0, 0, 0]);
-        assert_replay_input_wait(nvn, clear, serial, "replay-clear-wait");
+        let _ = assert_replay_input_wait(nvn, clear, serial, "replay-clear-wait");
+    }
+
+    #[test]
+    fn uniform_update_yields_only_for_overlapping_captured_bytes() {
+        let Some((mut nvn, _, gpu, serial)) = uniform_fixture() else {
+            return;
+        };
+        let backend = nvn.gpu.as_mut().unwrap();
+        backend.shared_pools.insert(0x30_0000, (4096, 2, 48));
+        backend.record_pool_share(0x30_0000, 4096);
+        let alias = nvn.shared_guest_range(0x30_0004, 4).unwrap();
+        nvn.gpu
+            .as_mut()
+            .unwrap()
+            .queue_reads
+            .record(0, serial, &[alias]);
+        let mut update = command(
+            "nvnCommandBufferUpdateUniformBuffer",
+            [0, gpu, 64, 8, 4, 0, 0, 0],
+        );
+        update.captured = vec![u64::MAX];
+        let mut memory = Memory::new(1 << 39);
+        let mut cpu = Cpu::default();
+        let core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        // The padding in the captured word overlaps the reader, but the
+        // four bytes to write do not. A fifth byte does overlap.
+        assert!(
+            nvn.defer_replay_input_reads(&core, &update)
+                .unwrap()
+                .is_none()
+        );
+        update.x[4] = 9;
+        assert!(
+            nvn.defer_replay_input_reads(&core, &update)
+                .unwrap()
+                .is_none()
+        );
+        update.x[4] = 5;
+        let Some(mut nvn) =
+            assert_replay_input_wait(nvn, update, serial, "replay-uniform-update-wait")
+        else {
+            return;
+        };
+        use echora_guest::memory::{READ, STATE_NORMAL, WRITE};
+        memory
+            .map(0x10_0000, 4096, READ | WRITE, STATE_NORMAL, "uniform")
+            .unwrap();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        nvn.replay_budget = Some(crate::nvn::ReplayBudget::new(1, false));
+        assert!(nvn.run_queue_work(5, &mut core, false).unwrap());
+        assert_eq!(core.memory.read_u64(0x10_0008).unwrap(), 0xff_ffff_ffff);
+        assert!(nvn.pending[&5].is_empty());
+        assert_eq!(
+            nvn.gpu
+                .as_ref()
+                .unwrap()
+                .stat_value("stat: queued read waits before uniform update"),
+            0
+        );
     }
 
     #[test]
@@ -25001,7 +25581,23 @@ mod replay_input_wait_tests {
             let source = nvn
                 .draw_uniform_source(&stage, 4, base..base + 20, gpu, bound)
                 .unwrap();
-            assert!(matches!(source, super::DrawInputSource::Copy(Some(at)) if at == serial));
+            if super::super::debug_var_os("ECHORA_UNIFORMS_IN_PLACE")
+                .is_some_and(|mode| mode == "all" || mode == "pending")
+            {
+                assert!(matches!(source, super::DrawInputSource::Copy(Some(at)) if at == serial));
+                continue;
+            }
+            let super::DrawInputSource::Shared(_, _, span) = source else {
+                panic!("expected a padded GPU copy")
+            };
+            assert_eq!(span, nvn.shared_guest_range(base, 20).unwrap());
+            nvn.gpu
+                .as_mut()
+                .unwrap()
+                .queue_reads
+                .record(0, serial, &[span]);
+            assert_eq!(nvn.queue_read_serial(base + 19..base + 20), Some(serial));
+            assert_eq!(nvn.queue_read_serial(base + 20..base + 21), None);
         }
         let super::DrawInputSource::Shared(_, _, span) = nvn
             .draw_uniform_source(&stage, 4, base..base + 20, gpu, 32)
@@ -25014,6 +25610,42 @@ mod replay_input_wait_tests {
         backend.queue_reads.record(0, serial, &[span]);
         assert_eq!(nvn.queue_read_serial(base + 31..base + 32), Some(serial));
         assert_eq!(nvn.queue_read_serial(base + 32..base + 33), None);
+
+        // A partial word cannot use the transfer path.
+        for length in [17, 18, 19] {
+            let source = nvn
+                .draw_uniform_source(&stage, 4, base..base + length, gpu, length)
+                .unwrap();
+            assert!(matches!(source, super::DrawInputSource::Copy(Some(at)) if at == serial));
+        }
+        if super::super::debug_var_os("ECHORA_UNIFORMS_IN_PLACE")
+            .is_none_or(|mode| mode != "all" && mode != "pending")
+        {
+            // Fifteen full vectors and a single word. The remaining
+            // twelve bytes belong to the ring, not the guest binding.
+            let super::DrawInputSource::Shared(_, _, span) = nvn
+                .draw_uniform_source(&stage, 4, base..base + 244, gpu, 244)
+                .unwrap()
+            else {
+                panic!("expected exactly 244 transfer bytes")
+            };
+            assert_eq!(span, nvn.shared_guest_range(base, 244).unwrap());
+            nvn.gpu
+                .as_mut()
+                .unwrap()
+                .queue_reads
+                .record(0, serial, &[span]);
+            assert_eq!(nvn.queue_read_serial(base + 243..base + 244), Some(serial));
+            assert_eq!(nvn.queue_read_serial(base + 244..base + 256), None);
+            nvn.gpu
+                .as_mut()
+                .unwrap()
+                .record_page_table_write(serial, None);
+            let source = nvn
+                .draw_uniform_source(&stage, 4, base..base + 244, gpu, 244)
+                .unwrap();
+            assert!(matches!(source, super::DrawInputSource::Copy(Some(at)) if at == serial));
+        }
     }
 
     #[test]
@@ -25083,7 +25715,7 @@ mod replay_input_wait_tests {
             nvn.render.bind_program(0, binding, 1 << bit);
         }
         let draw = command("nvnCommandBufferDrawArrays", [0, 0, 0, 3, 0, 0, 0, 0]);
-        assert_replay_input_wait(nvn, draw, serial, "replay-uniform-wait-bounded");
+        let _ = assert_replay_input_wait(nvn, draw, serial, "replay-uniform-wait-bounded");
     }
 
     fn counter_fixture(flags: u64) -> Option<(Nvn, Memory, u64, u64)> {
@@ -26329,11 +26961,16 @@ mod replay_input_wait_tests {
             "nvnCommandBufferSetRenderEnableConditional",
             [0, 1, gpu_address, 0, 0, 0, 0, 0],
         );
-        assert_replay_input_wait(nvn, condition, serial, "replay-counter-wait-unbounded");
+        let _ = assert_replay_input_wait(nvn, condition, serial, "replay-counter-wait-unbounded");
     }
 
     #[allow(unsafe_code)]
-    fn assert_replay_input_wait(mut nvn: Nvn, command: Command, serial: u64, timeline_kind: &str) {
+    fn assert_replay_input_wait(
+        mut nvn: Nvn,
+        command: Command,
+        serial: u64,
+        timeline_kind: &str,
+    ) -> Option<Nvn> {
         if !Nvn::replay_thread()
             || !nvn
                 .gpu
@@ -26342,7 +26979,7 @@ mod replay_input_wait_tests {
                 .renderer
                 .supports_submission_wait()
         {
-            return;
+            return None;
         }
         nvn.pending
             .entry(5)
@@ -26433,6 +27070,7 @@ mod replay_input_wait_tests {
                 .unwrap()
                 .is_none()
         );
+        Some(nvn)
     }
 }
 

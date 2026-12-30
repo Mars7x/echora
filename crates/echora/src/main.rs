@@ -165,6 +165,9 @@ enum Command {
         translation: PathBuf,
         /// ECHORA_HOST_PROFILE from a run of this build on Linux.
         profile: PathBuf,
+        /// Restrict ranking to these guest thread IDs (comma separated).
+        #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(u64).range(1..))]
+        guest_threads: Vec<u64>,
         /// Fraction of samples in generated guest code to include.
         #[arg(long, default_value_t = 0.95)]
         coverage: f64,
@@ -443,8 +446,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             translation,
             profile,
             coverage,
+            guest_threads,
         } => {
-            for region in layout::hot_regions(&translation, &profile, coverage)? {
+            for region in layout::hot_regions(&translation, &profile, coverage, &guest_threads)? {
                 println!("{region:x}");
             }
         }
@@ -936,6 +940,8 @@ fn lift(
                 "regalloc-lazy-pc" => options.regalloc_lazy_pc = true,
                 "regalloc-split-capped" => options.regalloc_split_capped = true,
                 "shared-reloads" => options.shared_reloads = true,
+                "direct-call-regs" => options.direct_call_regs = true,
+                "forward-dispatch" => options.forward_dispatch = true,
                 "regalloc-return-entries" => options.regalloc_return_entries = true,
                 "regalloc-summarized-entries" => options.regalloc_summarized_entries = true,
                 "deferred-charges" => options.deferred_charges = true,

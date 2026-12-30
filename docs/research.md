@@ -1050,6 +1050,218 @@ The test checks the wake mask and excludes actual thread wake-up, lock
 acquisition and guest execution. The number of idle workers at each
 scheduling decision in gameplay is unknown.
 
+### Scanning waits after a yield
+
+When an idle worker wakes a thread, it now records the instruction
+count of that scan. The following readiness check can use the normal
+5,000-instruction interval instead of immediately scanning again.
+A zero scheduler slice still checks at every boundary. If a scan wakes
+only one thread, its completion stays on the stack. Further completions
+use a vector in scan order.
+
+The [yield benchmark](development.md#timing-scheduler-yields) ran on
+CPU 4 in twelve alternating pairs after two warmup pairs. Median cost
+per call fell from 414.5 to 368.5 ns for the same thread and from 388.5
+to 377 ns for alternating threads. Both cases improved in every pair.
+
+A temporary profile timed nonpositive SleepThread requests that took
+the machine lock over forest presents 3,800–4,600. Calls handled
+locally without the lock are excluded. The original build resumed
+the same thread 158,331 times and switched threads 247,267 times.
+The revised build did so 157,667 and 251,942 times respectively.
+Mean lock hold time fell from 2,426 to 2,252 ns for the same thread
+and from 1,224 to 1,205 ns for handoffs. Total worker lock waits
+grew from 6.56 to 6.85 s. FPS rose from 25.326 to 25.482 while guest
+thread 85 ran 1.48 billion fewer instructions. These two profiled
+runs do not establish a gameplay gain.
+
+### Selecting workers for preemption
+
+An ordinary forest run with [host feedback](#host-feedback-after-queue-changes)
+counted 1,465,751 preemptions by the end of the route. A separate
+timeline over presents 4,170–4,230 showed thread 85 waiting 2.94 ms
+per frame for the machine lock. The run included 409,372 processor
+queries on that thread in the profiling window. Of 18,462 queries
+that changed threads, 9,094 did so without a preemption request.
+The processor queries still go through the scheduler.
+
+The scheduler has already computed which guest cores have a waiting
+thread. With one worker per core it now checks the running priority
+only on those workers. When all other workers are parked it proceeds
+straight to wakeups. Folded and remapped workers still consider each
+core they serve. The machine lock protects the request flag from
+other writers, so a pending request needs no further atomic stores.
+The initial request still sets the flag before clearing the block limit.
+
+We ran the [worker scheduling tests](development.md#testing-worker-scheduling)
+on one logical CPU, alternating order for 20 pairs after two warmup
+pairs. The table shows median nanoseconds per decision with all six
+workers busy. One additional runnable thread has priority 28. Worker 1
+has equal priority and workers 2–5 have priority 40. Worker 0 makes the
+decision. The fresh case includes clearing the flags before each check.
+
+| Eligible guest cores | Earlier pending | Revised pending | Earlier fresh | Revised fresh |
+| --- | ---: | ---: | ---: | ---: |
+| 2 | 72 | 36 | 74 | 39 |
+| 3–5 | 74 | 44 | 77 | 49 |
+| 0–5 | 76 | 50 | 79 | 56 |
+
+Each busy case improved in all 20 pairs. The separate wakeup benchmark
+took 25 ns with no idle workers in both builds. With one through five
+idle workers it fell from 70, 64, 57, 51 and 43 ns to 37, 39, 40, 42
+and 40 ns respectively. These tests exclude acquiring the machine lock,
+waking host threads and actually running the game.
+
+We trained the revised host on a separate forest run and used the
+same seven translated libraries as the earlier host feedback runs.
+The table covers the normal benchmark windows with profiling off.
+Worker waits are summed across workers and overlap other work.
+
+| Route | FPS | p95 ms | Worker lock waits s | Pool waits s | Replay ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Room | 25.653 | 47.183 | 16.062 | 7.602 | 15.745 |
+| Forest | 24.197 | 58.505 | 8.023 | 6.656 | 22.913 |
+
+Room worker waits fell from 16.726–17.878 s while pool waits rose
+from 6.396–6.466 s. Forest worker waits rose from 7.520–7.623 s.
+The room fell slightly below the earlier range and the forest stayed
+inside it. The host profiles also differed. This does not establish
+a gameplay speedup. All 2,400 intervals exceeded 16.67 ms, with no
+skipped operations, stale submissions or sync timeouts. Both source
+checkpoints kept their checksums.
+
+### Parallel buffer registration
+
+Temporary counters on the forest route recorded 44,360,744 NVN calls
+on the recorder path. Those included 1,632,596 buffer initializations,
+1,611,498 finalizations and 1,999,592 buffer address queries. We removed
+the counters before timing the changes.
+
+An experiment had buffer calls hold the registry read lock and lock one of 16 maps by
+buffer address. The registry write lock used by pool removal excludes
+those calls. A pool's atomic count combines updates from different maps.
+Two workers trying to initialize the same address still serialize on
+the same map. The trial also kept the device entry in place
+when resetting a builder and dropped all other properties. The test checks that a reset removes
+storage without changing the range of an already initialized buffer.
+
+In a first [buffer benchmark](development.md#timing-concurrent-buffer-calls),
+splitting the locks reduced time per iteration from 591 to 247.5 ns with
+six workers but increased it from 344.5 to 362 ns with one. We repeated
+the comparison with both the lock and builder changes. We allowed
+CPUs 1–6, alternated order, discarded two warmup pairs and took the
+median of twelve more pairs.
+
+| Workers | Original ns/iteration | Both changes ns/iteration | Faster pairs |
+| ---: | ---: | ---: | ---: |
+| 1 | 342 | 328.5 | 12/12 |
+| 3 | 461 | 246 | 12/12 |
+| 6 | 591 | 250.5 | 12/12 |
+
+These numbers measure aggregate throughput under continuous buffer
+traffic. Guest threads also execute translated code between calls.
+
+Both gameplay builds used compiler feedback from the forest route.
+The revised build also counted time spent outside the replay lock
+waiting for inputs. Results are in run order.
+
+| Route | Build | FPS | p95 ms | Guest thread 85 ms/frame | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Revised | 24.476 | 60.293 | 24.417 | 23.528 |
+| Forest | Previous | 25.333 | 55.267 | 22.726 | 22.475 |
+| Room | Previous | 25.794 | 46.688 | 22.338 | 15.222 |
+| Room | Revised | 26.374 | 43.124 | 21.878 | 15.171 |
+| Forest | Previous | 25.114 | 56.507 | 23.174 | 22.649 |
+| Forest | Revised | 25.110 | 59.544 | 23.430 | 23.347 |
+
+The room improved in one pair. The forest lost throughput in the first
+pair and tied on repeat. Both forest p95 results favored the previous
+build. Thread 85 executed 37.87 and 35.63 billion instructions on the
+revised forest runs versus 31.47 and 32.46 billion previously. The
+isolated speedup did not carry consistently into gameplay. All 6,400
+intervals exceeded 16.67 ms. No run reported GPU skips, stale
+submissions or sync timeouts. Both checkpoints retained their checksums.
+
+### Short command buffer recordings
+
+The [forest recorder trace](#parallel-buffer-registration) counted
+380,494 calls each to initialize, begin, end and finalize a command
+buffer on thread 85. Each command buffer now owns its active recording
+under its existing mutex. A cached buffer can record again after a new
+begin. Finalizing clears its recording before its address can be reused.
+This removes the separate recording map and its lock from management
+calls. Callback arguments live in two fixed slots. When a list contains
+a single command without captured storage or a state snapshot, replacing
+it drops the old reference locally. A submission retaining that list
+continues to own its original commands.
+
+We ran the [short recording benchmark](development.md#timing-short-command-buffer-recordings)
+with one producer, alternating build order for twelve pairs after two
+warmup pairs. The earlier build included parallel buffer registration.
+With CPU 4 alone, moving the recording into the buffer reduced median
+time per script from 1,991 to 1,924.5 ns in one series. The table
+compares all three changes together with the earlier build. Restricting
+the cleanup thread to the producer's CPU amplified the difference.
+
+| CPUs allowed | Previous ns/script | Revised ns/script | Faster pairs |
+| --- | ---: | ---: | ---: |
+| 4 | 2,001 | 498 | 12/12 |
+| 1–6 | 1,374.5 | 508.5 | 12/12 |
+
+We collected fresh compiler feedback for two builds. Both ran the
+forest and room checks. The first included the experimental registry
+and builder changes, while the second used the original registry and
+builder. Both included the new recording path and input wait timer.
+
+| Route | Registry | FPS | p95 ms | Replay ms/frame | CPU waits before uniform updates |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Split | 23.910 | 67.068 | 25.717 | 322 in 1.383 s |
+| Room | Split | 25.713 | 46.470 | 15.009 | 0 |
+| Forest | Original | 25.307 | 56.770 | 23.005 | 0 |
+| Room | Original | 26.102 | 46.172 | 15.021 | 0 |
+
+All four runs missed the budget on every frame with zero skipped GPU
+operations, stale submissions and sync timeouts. Both checkpoint
+checksums matched. The forest controls before these trials reached
+25.114–25.333 FPS. Separate training runs and variable guest workloads
+prevent attributing the difference to lock placement alone. We kept
+the simpler recording path, the buffer benchmark and its tests, and
+restored the original registry and builder logic.
+
+### Recording register arguments directly
+
+The worker classifies ten commands when it caches their entry points.
+Single texture, uniform, storage and vertex buffer bindings, program
+bindings, scissors and four direct draw forms only need registers.
+The worker still copies all eight scalar and eight vector arguments,
+takes the buffer lock, runs the call watch and charges the same command
+memory. Record logging retains the full path. Array binds, state
+snapshots, nested lists and unrecognized calls keep the usual capture
+checks.
+
+On CPU 4 we alternated twelve pairs after two warmup pairs. Median
+time in the [register benchmark](development.md#timing-register-command-recording)
+fell from 3.065 to 1.905 ms for 65,536 commands. The short recording
+script above fell from 497.5 to 475.5 ns. Both improved in every pair.
+The first test uses only commands eligible for the shorter path.
+
+One executable with a temporary switch ran the Radeon presets in
+opposite orders. The forest control waited 1.099 s for queued reads
+before 255 uniform updates. The other three trials had no such waits.
+
+| Route | Recording | FPS | p95 ms | Thread 85 instructions (billions) |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Full | 24.668 | 64.097 | 38.04 |
+| Forest | Registers | 25.400 | 56.543 | 35.23 |
+| Room | Registers | 25.679 | 46.429 | 70.89 |
+| Room | Full | 25.599 | 46.808 | 67.12 |
+
+Excluding the first hundred forest intervals, FPS went from 26.893
+to 27.110. The variation in waits and guest work prevents isolating
+the effect of recording alone. All 4,800 intervals exceeded 16.67 ms
+and the reports showed no skipped GPU work, stale lists or sync timeouts.
+The source checkpoint hashes matched after the four trials.
+
 ### Separate physical cores for guest workers
 
 On the Ryzen 7 5800X3D, the six workers previously shared a mask of
@@ -1249,6 +1461,78 @@ earlier runs of that same control averaged 21.45 FPS and measured
 This establishes a cheaper layout lookup with no demonstrated overall
 FPS gain. The cached runner SHA-256 was
 `8236d625cdf7ebd2ba4598cd9275e024519cc5a23d7435937727d44aa54b0933`.
+
+### Byte comparisons with separate sign branches
+
+Two adjacent dispatch windows accounted for 7.84% and 6.63% of thread
+85's samples in the earlier forest profile. They include a comparison
+that chooses a sign with a branch and copies it on a mismatch. The
+[window emitter](codegen-speed.md#byte-comparisons-with-separate-sign-branches)
+now recognizes seven such sequences in four translated regions.
+
+The synthetic test ran 524,288 calls per input class at optimization
+level 1 on one logical CPU. We alternated build order, discarded two
+warm-up pairs and kept ten pairs. Every pair matched on instruction
+counts and checksums. During this test a game process was loading.
+
+| Input | Previous ns/call | Word comparison ns/call |
+| --- | ---: | ---: |
+| Fixed | 254.1 | 97.5 |
+| Mixed | 247.9 | 94.7 |
+| Equal | 298.5 | 98.7 |
+| Early mismatch | 192.1 | 90.3 |
+| Matching terminator | 199.2 | 92.9 |
+
+The following forest runs used four texture sets and differed in just
+the four rebuilt guest regions. The time and instruction counts refer
+to guest thread 85. Replay runs concurrently.
+
+| Build | FPS | p95 ms | Guest ms/frame | Billion instructions | Instructions/µs | Replay ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Word comparison | 22.229 | 63.450 | 27.231 | 43.09 | 1,978 | 27.741 |
+| Previous | 22.430 | 65.655 | 27.139 | 38.15 | 1,757 | 28.312 |
+
+The first two runs placed 204 and 226 MiB of code on huge pages.
+Neither compiled any programs from SPIR-V. The higher guest throughput
+came with more guest work. For example, weighted samples at 0x71005afc70
+rose from 55,904 to 66,688. That address belongs to one of the
+[other comparison loops](#why-the-starting-room-instruction-count-varies).
+The sample counts measure guest boundaries and cannot establish time
+spent in the loop. These runs show no clear gameplay speedup.
+
+The room preset with the new comparison averaged 23.905 FPS over
+1,600 intervals with a 48.108 ms p95. Thread 85 averaged 24.45 ms
+and replay 18.64 ms per frame. All intervals on both routes exceeded
+16.67 ms. All three runs reported zero skipped GPU operations, stale
+submissions and sync timeouts. Both save checksums matched.
+
+In a later host profile the two dispatch windows accounted for 4.37%
+and 3.39% of thread 85's samples. Profiling disables huge text pages
+and compilation overlapped the end of that run. We exclude it from
+frame time comparisons.
+
+### Reusing texture storage within one sample
+
+Checking a sampled texture for pending writes already resolves its
+physical ranges. An upload can now borrow those ranges until the end
+of the same call. Resolving writes can change the contents but leaves
+the mappings intact. When the upload rounds the layer count and needs
+a different byte count it still resolves its own ranges.
+
+The software Vulkan test
+`sampling_resolves_virtual_storage_once_and_rechecks_different_sizes`
+counts a single lookup for an upload fully covered by one virtual
+mapping. Passing a shorter range forces another lookup. The tests
+for partial virtual mappings and changes to uncached memory also passed.
+
+The forest preset reached 21.655 FPS with a 67.770 ms p95 and replay
+time of 28.91 ms per frame. It compiled one program in 111 ms and
+spent 688 ms waiting before uniform updates. The counter for lookups
+covered by one virtual mapping was 138,029 against 137,317 before.
+It counts all such lookups, including ones unrelated to uploads.
+This run shows no overall improvement. All 800 intervals exceeded
+16.67 ms and the benchmark reported no skipped GPU operations, stale
+submissions or sync timeouts.
 
 ### Checking both page offsets
 
@@ -2564,6 +2848,97 @@ All 2,400 intervals exceeded 16.67 ms. Neither run skipped GPU work,
 submitted stale lists or timed out on sync. We removed the extra queue
 path and kept the regression test for resuming mixed bindings across
 two-command budgets.
+
+### Borrowing commands during replay
+
+In a forest timeline covering presents 4,170–4,230, replay occupied
+29.01 ms per frame and guest execution on thread 85 occupied 26.72 ms.
+They overlapped for 18.57 ms. Thread 6 spent 9.64 ms per frame waiting
+for replay, including 7.96 ms while replay ran. These are intersections
+of wall-clock intervals. Tracing changes the binding path, so we used
+separate runs for throughput.
+
+Replay now takes the queue's work list once per piece and borrows
+commands directly from it. Nested lists still need to keep their caller
+alive while inserting work at the front. A pending wait checks the
+current list as well as other queues for a later fence. The queue gets
+its remaining work back on a pause, a blocked wait or an error.
+
+The [binding benchmarks](development.md#timing-queued-bindings) used
+20 alternating pairs on one logical CPU after two warmup pairs. Each
+entry is the median of the process medians for 65,536 commands. The
+last column uses paired reductions. All three workloads were faster
+in every pair.
+
+| Bindings | Earlier µs | Borrowed µs | Median reduction |
+| --- | ---: | ---: | ---: |
+| Mixed | 933.9 | 788.7 | 15.4% |
+| Vertex | 904.2 | 776.0 | 14.2% |
+| Program | 973.7 | 834.2 | 13.7% |
+
+The [previous Radeon runs](#reusing-dma-buf-imports-after-pool-release)
+and the new runs used the same checkpoints.
+
+| Route | Queue | FPS | p95 ms | Replay ms/frame | Thread 85 ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Earlier | 22.665 | 67.056 | 27.904 | 26.769 |
+| Forest | Borrowed | 22.586 | 63.430 | 27.652 | 26.471 |
+| Room | Earlier | 24.268 | 48.895 | 18.270 | 24.081 |
+| Room | Borrowed | 24.414 | 46.849 | 18.420 | 23.748 |
+
+The two changes in throughput were under 1% and in opposite directions.
+Both p95 times fell in this pair. The new runs missed the 60 Hz budget
+on all 2,400 intervals, with no skipped operations, stale submissions
+or sync timeouts.
+
+### Host feedback after queue changes
+
+We used [host profile feedback](codegen-speed.md#profile-guided-host-builds)
+from one forest run through present 4,600. We excluded collection from
+the timings. The compiler optimized the runner, runtime and GPU crates.
+We paired the new executable with the original translated libraries for
+all four timed runs. The room was outside the training route.
+
+| Route in run order | FPS | p95 ms | µs/draw | Replay ms/frame | Thread 85 ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Room | 25.768 | 46.611 | 9.610 | 15.798 | 22.220 |
+| Forest | 24.113 | 60.126 | 9.326 | 23.136 | 25.014 |
+| Forest | 24.338 | 59.186 | 9.328 | 23.289 | 24.663 |
+| Room | 25.823 | 45.903 | 9.478 | 15.700 | 22.399 |
+
+Against the [ordinary queue build](#borrowing-commands-during-replay),
+mean FPS rose 5.7% in the room and 7.3% in the forest. Draw time fell
+from 11.606 and 11.420 µs respectively. Guest workload also changed.
+Thread 85 ran 60.16–60.36 billion instructions in the room compared
+with 67.84 billion before. On the forest approach the two runs averaged
+16.729 and 16.491 FPS, then 25.736 and 26.113 over the next 700 frames.
+
+Room replay alone fit in 16.67 ms on average. All 4,800 complete frame
+intervals exceeded that budget. No GPU operations were skipped and no
+stale submissions or sync timeouts were reported. Both saved checkpoints
+retained their checksums. The first forest run imported 22,339,584 new
+DMA-BUF bytes during measurement. The other three reused existing imports
+throughout their measured intervals.
+
+### Feedback on selected guest regions
+
+With the same profile-guided host, we tried compiler optimization
+level 3 and profile feedback on eleven translated regions in the first
+library. We selected the first eleven distinct regions in that library's
+local symbol order. We collected counters for 721 functions on a separate
+forest run and replaced only that library for timing.
+
+| Route | FPS | p95 ms | Thread 85 instructions (billions) | Instructions/µs | Thread 85 ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Room | 24.664 | 47.540 | 75.975 | 1,989 | 23.878 |
+| Forest | 23.891 | 60.658 | 42.659 | 2,116 | 25.206 |
+
+Thread 85 ran more instructions per microsecond and more instructions
+per frame on both routes. The room spent 10.016 s waiting before pool
+release, up from 6.396–6.466 s. In the forest, 43 uniform updates waited
+0.162 s in total for queued GPU reads. Both runs passed the replay
+checks and missed the 60 Hz budget on every interval. Neither improved
+on the host-only timings. We kept the original guest libraries.
 
 ### Single-slot binding replay
 
@@ -4146,6 +4521,77 @@ stale submissions or sync timeouts. The 2,400 thumbnails showed no
 blackouts or tile flashes under the existing tests. The saves retained
 their checksums. Every interval still exceeded 16.67 ms.
 
+### Reusing DMA-BUF imports after pool release
+
+A forest replay profile put 458 of 6,540 instruction samples in the
+host ioctl wrapper. Stack scans suggested that creating DMA-BUFs for
+the GPU page table was a frequent caller. A separate run with
+`ECHORA_MEMORY_LOG=1` recorded 762 unmaps and 762 maps of the same
+11.08 MiB range during presents 3,800–4,599.
+
+Linux can [clear a repeated scratch mapping in place](#remapping-scratch-memory-on-linux).
+The guest memory backend now watches one page-aligned file range at
+a time. It drops its identity before punching a hole in any part of
+that range. Changing the watch or closing the file also drops it.
+An unchanged identity says nothing about the contents of the pages.
+
+When a pool goes away, replay still finishes pending uses and removes
+the mapping from lookup. It can keep one standalone import of at most
+16 MiB alive. A new whole-pool share must supply a fresh observation
+of the same live identity, file, offset and size before the import
+becomes visible again. Partial releases, packed imports and joined
+imports covering extra bytes retain their previous retirement path.
+
+Both [Radeon readback tests](development.md#checking-repeated-dma-buf-imports)
+passed. The runtime test used five pool lifetimes with dense and sparse
+writes. Three required new imports and two reused live pages. A GPU
+write reached guest memory in every lifetime.
+
+We rebuilt all 1,111 regions with the current emitter. Each pair below
+used one binary, the forest preset and the same save. We reversed
+the order after relinking the bundles with the local layout profile.
+The byte counts sum the spans across 800 intervals, including repeated
+imports. They measure neither VRAM consumption nor copy bandwidth.
+
+| Huge text MiB | Reuse | FPS | p95 ms | Replay ms/frame | New imports MB | Reused MB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | On | 22.185 | 65.633 | 27.468 | 22 | 8,601 |
+| 2 | Off | 20.498 | 67.002 | 29.849 | 8,735 | 0 |
+| 226 | Off | 22.116 | 63.827 | 28.356 | 8,735 | 0 |
+| 226 | On | 22.493 | 67.239 | 28.523 | 0 | 8,590 |
+
+In the first pair the control spent 1.140 s waiting on slot fences,
+compared with 0.024 s with reuse. With the normal layout, the control
+spent 0.077 s and reuse 0.021 s. The aligned run with reuse waited
+0.411 s before uniform updates. No run compiled programs from SPIR-V.
+The reduction in new imports repeated. The size of the FPS change varied
+and p95 got worse in the aligned pair. Over the last 700 intervals the
+aligned pair averaged 23.349 FPS without reuse and 24.239 FPS with it.
+
+The first room diagnostic disabled reuse when recording a fault map.
+It checked 1,609 tables and imported 17,860 MB. The map already
+records the history of retired ranges and the current live ranges, so
+we removed that restriction and repeated both routes with page checks.
+
+| Checked route | FPS | p95 ms | Checked tables | New imports MB | Reused MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Starting room | 23.698 | 47.085 | 1,609 / 1,609 | 0 | 17,928 |
+| Forest | 21.453 | 71.890 | 955 / 955 | 0 | 8,735 |
+
+With page checks off, the prepared runner measured the following times.
+Guest execution on thread 85 can overlap replay. The forest approach
+averaged 15.357 FPS for 100 intervals and the rest averaged 24.318 FPS
+for 700. Neither route needed a new DMA-BUF import during measurement.
+
+| Route | FPS | p95 ms | Guest ms/frame | Replay ms/frame | Reused MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 22.665 | 67.056 | 26.769 | 27.904 | 8,813 |
+| Starting room | 24.268 | 48.895 | 24.081 | 18.270 | 17,939 |
+
+All 2,400 intervals exceeded 16.67 ms. Both ordinary runs and both
+checked runs reported zero skipped GPU operations, stale submissions
+and sync timeouts. The checkpoint hashes matched.
+
 ### Repeated forest pool finalization
 
 A temporary trace over forest presents 3,800–4,599 recorded 770
@@ -4385,6 +4831,817 @@ tile criteria. The diagnostic runs averaged 21.616 and 22.589 FPS,
 respectively. Both checkpoint hashes matched. The Radeon crash did
 not recur in these runs. Its cause remains unconfirmed.
 
+### Waiting outside the lock before uniform updates
+
+The [recording comparison](#recording-register-arguments-directly)
+included a forest run with 255 uniform updates blocked on earlier GPU
+reads for 1.099 s. An update now checks the exact captured byte count
+and destination before consuming its queue entry. If a prior shared
+read overlaps and a submission wait is available, replay yields the
+NVN lock with that entry still at the head. It resolves the address
+again on resumption. Synchronous execution retains the final check.
+An [alias test](development.md#testing-uniform-updates) covers the
+difference between an overlapping final byte and overlapping padding.
+
+At default settings, the forest reached 25.102 FPS with a 61.112 ms
+p95 and the room reached 25.583 FPS with a 47.055 ms p95. Neither
+needed to defer a uniform update or wait synchronously for a queued
+reader. These runs used earlier compiler feedback.
+
+We then set `ECHORA_UNIFORMS_IN_PLACE=all` to stress the forest route.
+An initial control compiled 115 programs from SPIR-V for 9.646 s and
+is excluded. With matching shader caches neither run below compiled
+a program from SPIR-V.
+
+| Wait location | FPS | p95 ms | Synchronous uniform waits | Replay pauses for updates | All replay input waits s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Under lock | 20.111 | 72.066 | 23,958 | 0 | 1.696 |
+| Outside lock | 21.412 | 71.961 | 0 | 26,731 | 10.354 |
+
+The total synchronous read wait for CPU stores fell from 12.420 to
+2.574 s. The remaining 799 waits preceded counter reports. Multiple
+pauses can belong to one update. Guest thread 85 ran 60.01 and 51.85
+billion instructions, respectively. This diagnostic changes the
+workload and cannot predict a gain at default settings. Both normal
+and stress runs exceeded 16.67 ms on every interval and reported no
+GPU skips, stale submissions or sync timeouts.
+
+### Comparing the combined changes with the installed runner
+
+A new forest training run covered the scheduler, recording, package
+read, guest memory and uniform update changes together. We compared it
+with the [installed build](#padding-gpu-written-uniforms-without-a-cpu-wait)
+using the normal Radeon presets. No measured window compiled programs
+from SPIR-V. Worker waits sum across threads and can overlap.
+
+| Route | Build | FPS | p95 ms | Replay ms/frame | Worker waits s | Thread 85 instructions (billions) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Combined | 25.361 | 57.065 | 22.646 | 6.989 | 34.69 |
+| Forest | Installed | 25.381 | 54.599 | 22.882 | 7.741 | 32.03 |
+| Room | Installed | 25.909 | 46.339 | 15.317 | 15.823 | 63.04 |
+| Room | Combined | 25.598 | 46.924 | 15.620 | 15.368 | 66.45 |
+
+The combined forest run paused 109 times for uniform updates. No
+trial waited synchronously for a queued GPU read before a CPU write.
+All 4,800 intervals exceeded 16.67 ms, both checkpoints retained their
+checksums and neither route reported skipped operations, stale
+submissions or sync timeouts. With no overall gain we left the installed
+runner in place. The combined runner SHA-256 was
+`aec90b48f9b0ad07cc8de95bcf9b1485d449fc207d168cfec9c4b7597f140df0`.
+
+### Preempting guest threads during memory pool waits
+
+In a forest trace over presents 4,160–4,250, the main thread spent
+22.9 ms per frame parked in address waits. We temporarily marked
+successful parks and the thread completing each wait. From the wake
+to the next guest span on the main thread took just 0.31 ms per
+frame in total. After command submission, worker 62 signaled 13.65 ms
+of the main thread's waits per frame. Worker 62 itself often needed
+worker 67. During waits signaled by 62, guest thread 6 spent 3.22 ms
+per frame waiting for replay on the core that 62 needed. These times
+overlap and include instrumentation.
+
+While a memory pool destructor waits for the replay thread, the worker
+now checks for preemption at 100 µs intervals. A request returns control
+to the normal scheduler with the PC still at the NVN thunk. Dispatch
+checks replay again on resumption. No destructor has run at the point
+of interruption. The fallback to helping after 8 ms without progress
+remains. The preemption counter counts interruptions, which can occur
+several times during a single call. The wait timer includes each
+interrupted wait and excludes time spent running other guest threads.
+
+The first trial at 250 µs reached 26.675 FPS in the forest and 26.613
+in the room. We then compared the shorter interval with the combined
+build above on the same translated libraries and Radeon presets.
+
+| Route in run order | Poll interval | FPS | p95 ms | Pool wait s | Interruptions |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | 100 µs | 27.291 | 46.042 | 2.396 | 12,878 |
+| Forest | Original | 24.423 | 65.751 | 6.445 | 0 |
+| Room | Original | 25.621 | 46.900 | 9.478 | 0 |
+| Room | 100 µs | 26.664 | 40.878 | 5.568 | 23,820 |
+
+The forest control was unusually slow. Thread 85 ran 37.11 billion
+instructions there and 29.63 billion with interruptions. The two room
+runs also differed in guest work (71.24 and 60.72 billion respectively).
+The comparison cannot isolate the effect of shortening the poll interval.
+
+After installing the runner and its matching libraries locally, the
+forest repeated at 27.304 FPS (46.401 ms p95) and the room at 26.469
+FPS (41.400 ms p95). Both repeated runs passed the GPU checks and
+all 2,400 intervals exceeded 16.67 ms. Replay averaged 23.775 ms in
+the forest and 15.690 ms in the room. The runner SHA-256 was
+`b354a12312c294fcb72a83477fe0df8e395b63d88394a3bfddb129a6ea32b722`.
+
+### Replacing recorded command lists in place
+
+A forest profile of the [interruptible wait build](#preempting-guest-threads-during-memory-pool-waits)
+sampled queue execution 638 times among 5,906 replay thread samples.
+Several frequent sites were handle lookups and reference count updates
+when entering called lists. Publication also touches the same registry.
+
+Replacing a handle now retains its map entry and order slot. The
+previous commands can still be in use by queued submissions. Only an
+exclusively owned reference to a single command without allocated
+captures or state can be recycled. Otherwise the new list gets its
+own allocation. A recorder that only returns the handle no longer
+takes a second reference for diagnostics.
+
+The [short recording benchmark](development.md#timing-short-command-buffer-recordings)
+ran in alternating order on one logical CPU. After two warmup pairs,
+the median of 20 process medians fell from 480 to 428 ns per recording,
+with the revised code faster in all 20 pairs. Reading commands three
+entries ahead improved three binding benchmarks by at most 0.5% by
+paired median. We removed that experiment.
+
+We also tested sharing a single reference to a texture and sampler
+between the cache and each draw. The profile spent 3.975 ms per frame
+binding textures, including revalidation. The shared version kept
+the checks but added allocations on misses. We removed it after both
+routes took longer per draw and in replay than list reuse alone.
+
+| Route | Build | FPS | p95 ms | µs/draw | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Installed | 27.304 | 46.401 | 9.456 | 23.775 |
+| Forest | List reuse | 26.907 | 47.411 | 9.626 | 23.811 |
+| Forest | List reuse and shared textures | 27.179 | 45.832 | 9.919 | 24.309 |
+| Room | Installed | 26.469 | 41.400 | 9.475 | 15.690 |
+| Room | List reuse | 26.600 | 41.042 | 9.431 | 15.430 |
+| Room | List reuse and shared textures | 26.482 | 41.172 | 9.857 | 15.930 |
+
+The installed results are the verification runs above. The test
+builds used the same host profile, with some changed functions losing
+profile feedback. Neither change demonstrated an overall FPS gain.
+We retained the publication change in source and left the installed
+build untouched. All four new runs passed the GPU checks, with every
+interval longer than 16.67 ms. The original saves kept their checksums.
+
+### Direct returns on foreground guest threads
+
+The [host profile](codegen-speed.md#select-regions-from-a-local-run)
+of the installed build recorded 22,077 samples on guest threads 1 and
+62–72 in the forest. Of these, 15,102 landed in translated libraries.
+Samples on thread 85 concentrated in two comparison functions while
+samples on the foreground workers were spread over many functions.
+Selecting the foreground workers with `hot-regions --guest-threads
+1,62,63,64,65,66,67,68,69,70,71,72 --coverage 0.495` gave 36 regions.
+A separate ranking by symbol yielded the same set.
+
+We enabled [known returns](codegen-speed.md#long-windows-and-known-returns-opt-in)
+in these regions only. After a call, the generated code checks whether
+execution reached the expected return address. A match gives the next
+block a constant address. A mismatch returns to the dispatcher.
+The two builds used the same list reuse code, layout files and host
+profile. Rates below divide total guest instructions on the selected
+threads by their summed guest time, including inline host work. These
+times overlap and exclude waits for the machine lock.
+
+| Route in order | Return path | FPS | p95 ms | Guest instructions/µs | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Known | 27.334 | 46.437 | 175.24 | 23.969 |
+| Forest | Ordinary | 27.039 | 46.334 | 174.41 | 23.570 |
+| Room | Ordinary | 26.779 | 40.585 | 174.28 | 15.511 |
+| Room | Known | 26.860 | 40.380 | 174.35 | 15.586 |
+
+Neither difference was large enough to change the default. All 4,800
+intervals exceeded 16.67 ms. All four runs completed without skipped
+GPU operations, stale submissions or sync timeouts.
+
+### Subtraction flags in foreground regions
+
+In a private translation we changed 20,925 flag-setting subtractions
+and comparisons in the same 36 regions. The replacement computes
+the result and signed overflow with Rust's signed `overflowing_sub`
+and sets carry by comparing the unsigned operands. The result and all
+four flags matched the existing add-with-carry implementation on pairs
+of boundary and pseudorandom inputs at both widths.
+
+At optimization level 1 a dependent chain of 64-bit subtractions
+fell from 2.86 to 1.96 ms per 1,228,800 operations. The 32-bit version
+fell from 2.03 to 2.00 ms. Most of the changed sites (13,753) used
+32-bit operands. The six libraries saved only 390,592 bytes of text.
+
+The forest measured 27.052 FPS with a 45.964 ms p95. The room measured
+26.601 FPS with a 40.974 ms p95. Foreground throughput was 174.49 and
+173.67 guest instructions/µs respectively, close to the ordinary return
+runs above. Both passed replay checks and missed the budget throughout.
+We kept the existing arithmetic.
+
+### Smaller machine code in foreground regions
+
+We rebuilt the same 36 packages with Cargo's `opt-level = "s"`.
+Changing the compilation settings renamed symbols. A local script
+matched the generated region and function names across builds and
+recalculated the size of the ordered text from the linked symbols.
+It retained 5,921 of 5,932 entries in their previous relative order,
+including 1,139 renamed symbols. The six text sections together shrank
+from 2,538,716,943 to 2,520,327,711 bytes.
+
+| Route | FPS | p95 ms | Foreground guest instructions/µs | Replay ms/frame |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 26.713 | 47.320 | 171.43 | 23.426 |
+| Room | 26.396 | 42.526 | 172.33 | 15.575 |
+
+Both runs passed replay checks. Neither met the frame budget on any
+interval. The smaller code did not improve foreground throughput or
+frame times relative to level 1, so the compiler settings stay unchanged.
+
+### Sharing the decoded vertex layout with shader setup
+
+A fresh forest profile on the RX 9070 XT recorded 5,109 replay
+samples. Of these, 49 landed directly in `generic_input_types`. Shader
+setup walked the recorded attribute maps to classify integer inputs,
+then read them again for vertex format specialization. Geometry setup
+already decodes the same immutable snapshot.
+
+Both paths now use the same parsed attributes. A table classifies the
+ten-bit NVN format by name, even for codes without a vertex fetch
+decoder. The program cache still requires the same attribute snapshot,
+program handles, fragment output types, present and flush epoch. The
+queue keeps a reference to its parsed layout until either snapshot
+changes. Buffer addresses and lengths still come from the current draw.
+Tests cover all 1,024 codes, missing and excess locations, rebinding the
+same snapshot, queue changes and clearing the attribute state.
+
+A local variant of `vertex_layout_cost` classified seven input slots,
+read three specialization formats and fetched the corresponding buffer
+entries. Each batch processed 24,576 draws on CPU 4. The table gives
+the middle times of 18 batches per path with alternating order. It
+includes the layout map lookup on both paths and excludes the queue's
+new shortcut.
+
+| Layouts cycled each draw | Separate passes ns/draw | Shared layout ns/draw |
+| ---: | ---: | ---: |
+| 1 | 105.57 | 31.15 |
+| 8 | 110.07 | 30.89 |
+| 48 | 114.86 | 31.95 |
+| 256 | 367.81 | 273.94 |
+
+The first four gameplay runs used opposite orders on the two routes.
+The last two added the queue reference to avoid looking up the layout
+twice when checking for a possible uniform wait before the draw.
+
+| Route | Layout | FPS | p95 ms | µs/draw | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Shared | 27.007 | 47.141 | 9.505 | 23.853 |
+| Forest | Separate | 27.036 | 46.574 | 9.571 | 23.750 |
+| Room | Separate | 26.396 | 41.940 | 9.587 | 15.533 |
+| Room | Shared | 26.517 | 41.415 | 9.537 | 15.782 |
+| Forest | Shared with queue reference | 26.994 | 46.621 | 9.527 | 23.502 |
+| Room | Shared with queue reference | 26.463 | 41.243 | 9.479 | 15.520 |
+
+The isolated gain was clear. The difference in gameplay FPS was small
+and inconsistent across routes. All 7,200 intervals exceeded 16.67 ms.
+The six runs reported no skipped GPU operations, stale submissions or
+sync timeouts. Both checkpoint checksums matched. The final trial
+runner SHA-256 was
+`8cb40157f94a103c8557bca07d843640586d18cfe4ba806e0dd78dfb98fc8c3a`.
+
+### Waking a pool destructor on a scheduler request
+
+We tried checking for a pending switch before entering the replay
+wait. One variant also signaled a separate condition variable for the
+worker when the scheduler requested preemption. Completion and failure
+woke all observers. The scheduler signaled without acquiring the NVN
+lock, so the worker retained a 500 µs timeout for a notification that
+raced entry into the wait. All versions kept the fallback to helping
+after 8 ms without replay progress.
+
+The controls used the [queue's decoded vertex layout](#sharing-the-decoded-vertex-layout-with-shader-setup).
+The last column gives the time guest thread 6 waited to acquire the
+NVN lock on its calls. The pool counter covers time inside the replay
+wait, including interrupted attempts. Both are totals for each window.
+
+| Route | Check | FPS | p95 ms | Interruptions | Pool wait s | Thread 6 lock wait s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | After 100 µs | 26.994 | 46.621 | 12,095 | 2.240 | 0.367 |
+| Forest | Before 25 µs | 26.949 | 50.068 | 31,120 | 2.013 | 0.765 |
+| Forest | Before wait with wakeup | 26.901 | 47.435 | 32,017 | 1.384 | 0.874 |
+| Forest | Before 100 µs | 26.748 | 48.830 | 21,312 | 2.121 | 0.568 |
+| Room | After 100 µs | 26.463 | 41.243 | 24,107 | 5.603 | 0.635 |
+| Room | Before 25 µs | 26.271 | 41.698 | 55,603 | 4.272 | 1.374 |
+| Room | Before wait with wakeup | 26.673 | 41.580 | 36,896 | 3.213 | 0.959 |
+| Room | Before 100 µs | 26.245 | 42.308 | 36,442 | 4.432 | 0.947 |
+
+Targeted wakeups cut pool wait time by 38% and 43%, respectively,
+but increased the number of retries and time acquiring the NVN lock.
+Neither route showed a consistent frame time improvement. The two
+forest trials with early checks alone also recorded 627 and 649
+deferred uniform updates and 1.153 and 1.235 s of replay input waits.
+The control and targeted wakeup runs recorded 37 and 43 updates and
+0.311 and 0.325 s of input waits. These runs cannot establish why
+the update counts changed. All 9,600 intervals exceeded 16.67 ms.
+All runs passed the replay checks and both checkpoint hashes matched.
+We retained the original 100 µs poll and check after waiting.
+
+### Queueing uniform updates behind shared readers
+
+Two ordinary forest traces logged potential conflicts between captured
+uniform updates and outstanding GPU reads. One had none during the
+measurement window. In the other, all 221 conflicts covered 16 bytes at
+the start of a 64 KiB binding. All matched the GPU page table and shared
+file mapping. Replay paused 150 times. A conflict can disappear before
+a wait is needed, and an update can encounter it again on resumption.
+
+Under contention, replay now records a transfer into the shared buffer
+in GPU order when the mapping matches, no separate copy holds pending
+writes and the transfer fits in 64 KiB of whole words. It orders pending
+counter resolves first, invalidates caches for the exact destination
+and tracks the write by file range for CPU access through aliases.
+Other updates retain the CPU path. The [Radeon test](development.md#testing-uniform-updates)
+overlaps a reader by one word, drops the captured data and resolves
+through an alias of the last byte. All 16 bytes and both neighbors
+matched.
+
+The forest stress test used `ECHORA_UNIFORMS_IN_PLACE=all`. The two
+controls used the queue layout cache and the CPU update path. The
+last run used the final build with separate benchmark reporting of
+shared updates. No run compiled a shader from SPIR-V in the window.
+
+| Path in run order | FPS | p95 ms | GPU updates | Update pauses | Replay input waits s | Submissions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared | 26.486 | 48.108 | 57,377 | 18 | 1.487 | 15,254 |
+| CPU | 21.877 | 59.983 | 0 | 27,102 | 10.022 | 37,916 |
+| CPU | 22.010 | 56.179 | 0 | 27,012 | 10.122 | 37,943 |
+| Shared | 26.302 | 47.731 | 57,399 | 10 | 1.354 | 15,292 |
+
+Both shared runs still had 800 synchronous waits for readers before
+counter reports. The stress setting changes which uniforms use direct
+descriptors. The improvement cannot be extrapolated to normal play.
+
+At default settings the first build reached 26.976 FPS in the forest
+and 26.428 FPS in the room. The final build reached 26.840 and 26.283
+FPS with p95 intervals of 48.528 and 42.805 ms. Neither build queued or
+deferred a uniform update in those four windows. All eight timed runs
+passed replay checks and exceeded 16.67 ms on every interval. The
+checkpoints retained their original hashes. Final trial runner SHA-256
+was `27ce79ccacf4e5a69445c828584719e63c3b145e2e33dbc67df34e1fdbcf1d2c`.
+
+### Direct register access in calling windows
+
+A prototype applied [direct register access](codegen-speed.md#direct-register-access-in-calling-windows-opt-in)
+to 2,124 windows in the same [36 foreground regions](#direct-returns-on-foreground-guest-threads).
+Editing the generated Rust removed 901,924 register assignments around
+calls, helpers and exits. The six text sections shrank from 2,538,716,943
+to 2,519,756,255 bytes. All 5,932 ordered symbols kept their order.
+Both builds used the same host profile and uniform update code.
+
+| Route | Registers | FPS | p95 ms | Foreground guest instructions/µs | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Locals | 26.840 | 48.528 | 173.48 | 24.713 |
+| Forest | Direct | 27.838 | 46.450 | 180.11 | 23.914 |
+| Room | Locals | 26.283 | 42.805 | 174.48 | 15.914 |
+| Room | Direct | 27.128 | 40.710 | 178.77 | 15.887 |
+| Forest repeat | Direct | 27.809 | 46.461 | 179.93 | 23.882 |
+| Forest repeat | Locals | 27.169 | 47.126 | 174.20 | 23.681 |
+| Room repeat | Locals | 26.543 | 41.151 | 173.16 | 15.990 |
+| Room repeat | Direct | 27.385 | 39.745 | 177.28 | 15.724 |
+
+The first comparison used earlier control runs. The repeat ran the
+four tests consecutively in table order. Direct access improved FPS by
+2.4% in the forest and 3.2% in the room on repeat. All intervals still
+exceeded 16.67 ms. Replay checks passed and the original checkpoint
+checksums matched.
+
+At 70% coverage the compiler selected 79 regions and changed 78.
+One contained no direct or indirect Core calls. Text shrank to
+2,498,932,975 bytes. This build reached 27.541 FPS in the forest
+(47.312 ms p95) and 27.260 FPS in the room (40.281 ms p95). Extending
+coverage did not consistently improve the result.
+
+We returned to 36 regions and extended the removal of overwritten PC
+stores to recognize constant writes to in-bounds general registers.
+This removed 16,257 extra PC assignments in the generated Rust and
+matched the prototype apart from whitespace. The installed runner
+(`3fde077a33a8cc2b20dbdbdfa328fc5b4a58327fad5fc381d4fa355a93a7a3b3`)
+reached 27.634 FPS in the forest (45.899 ms p95, 23.960 ms replay)
+and 27.103 FPS in the room (40.747 ms p95, 15.824 ms replay).
+Both routes passed the GPU checks. All 2,400 intervals exceeded the
+60 Hz budget. The option remains off by default for fresh translations.
+
+### Additional SIMD inlining with direct registers
+
+We added `inline-vector-unary,inline-vector-int,inline-vector-pairwise,inline-fp-scalar,inline-vector-misc,direct-q-pairs,vector-float-runs,float-run-loads`
+to the 36 regions using `direct-call-regs`. The ordered code grew
+from 218,657,801 to 221,501,986 bytes, retaining 5,921 of 5,932 entries.
+The first run reached 28.002 FPS in the forest and 27.509 in the room.
+A consecutive comparison followed.
+
+| Route in run order | Extra inlining | FPS | p95 ms |
+| --- | --- | ---: | ---: |
+| Forest | Yes | 27.739 | 44.278 |
+| Forest | No | 27.983 | 45.235 |
+| Room | No | 27.466 | 39.774 |
+| Room | Yes | 27.572 | 40.289 |
+
+The small changes in FPS and p95 went in opposite directions in each
+scene. We kept the installed direct-register build. All six trials
+passed replay checks and missed the 60 Hz budget on every interval.
+
+### Checking mapped reads against pending page-table writes
+
+An 80-present timeline starting at forest present 4,170 showed thread
+1 frequently waiting on address signals from thread 62. Some of these
+waits included several milliseconds inside
+`nvnMemoryPoolInvalidateMappedRange`. A second trace classified 112
+mapped reads that spent over 50 µs in the GPU pre-wait. Of those, 21
+had no pending writer to the requested file bytes. All 311 disjoint
+pre-waits together occupied 41.065 ms across the workers.
+
+Before releasing the NVN lock to wait, the worker now checks whether
+the whole range matches one imported file span in the current page
+table. A separate resident mirror, unknown write bounds or a pending
+write to any of the same file bytes keeps the original wait. The
+invalidate repeats the check under the lock and still resolves transfers
+and deferred storage. `ECHORA_UNBOUNDED_WRITE_WAITS=1` disables this
+shortcut. A Radeon test checked adjacent bytes, a write through an
+alias, invalid ranges and a new unbounded write before the actual call.
+
+| Route in run order | Range check | Disjoint reads | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Yes | 2,413 | 27.843 | 45.985 |
+| Forest | No | — | 27.503 | 44.638 |
+| Room | No | — | 26.989 | 40.399 |
+| Room | Yes | 18 | 27.364 | 40.003 |
+
+The counter counts disjoint reads while work is pending. A fence
+marker may already have passed, so these are not all blocking waits.
+The small number in the room makes the FPS difference there unlikely
+to come from this change alone. The forest p95 increased. Replay checks
+passed on both routes and every interval exceeded the 60 Hz budget.
+
+### Waiting for the last writer of the mapped bytes
+
+In a second 80-present forest trace, 70 pre-waits over 50 µs had a
+matching writer in a submission earlier than the global wait target.
+The runtime uses that submission's fence when it can prove that all
+later writes are disjoint using the same checks as above. A strictly
+earlier submission is already queued. The marker for the later batch
+does not apply. Both the pre-wait loop and the invalidate check for
+new writes when they regain the NVN lock. The global pending state
+stays intact for subsequent reads.
+
+A Radeon test recorded writes to adjacent bytes in two submissions
+through an alias. Reading only the first range left the second batch
+unsubmitted. Extending the read one byte into the second range kept
+the original wait. A separate test recorded an unbounded write before
+the invalidate and verified completion.
+
+| Route in run order | Build | FPS | p95 ms | Earlier fence selections |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Earlier writer | 28.365 | 46.404 | 391 |
+| Forest | Original global wait | 27.115 | 52.419 | — |
+| Room | Original global wait | 27.247 | 40.443 | — |
+| Room | Earlier writer | 27.217 | 40.077 | 36 |
+
+The forest control had a slow opening. Over presents 3,900–4,600
+the comparison was 29.710 versus 29.028 FPS. Room performance was
+essentially unchanged. The installed runner
+(`6ae31cf9aecb7ddabfc713e3c29160bb09599f7bcec78882a371a08d9be5f05e`)
+repeated at 28.138 FPS in the forest and 27.218 in the room. The p95
+times were 47.042 and 40.457 ms. All replay checks passed, the
+checkpoint checksums matched and every interval exceeded 16.67 ms.
+
+### Direct forward jumps in split windows
+
+[Forward dispatch](codegen-speed.md#forward-dispatch-opt-in) on the 36
+foreground regions produced 64,903 direct paths across 72,889 arms in
+2,294 windows. The prototype increased the six text sections from
+2,519,756,255 to 2,520,451,503 bytes. The layout retained 5,931 of
+5,932 ordered symbols. Both builds used direct register access in
+calling windows and the [earlier writer wait](#waiting-for-the-last-writer-of-the-mapped-bytes).
+
+| Route in run order | Dispatch | FPS | p95 ms | Foreground guest instructions/µs |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Forward | 28.766 | 45.743 | 191.73 |
+| Forest | Original | 28.126 | 48.523 | 186.63 |
+| Room | Original | 27.100 | 40.317 | 178.18 |
+| Room | Forward | 27.408 | 40.159 | 179.03 |
+
+The initial prototype reached 28.730 and 27.581 FPS before the paired
+runs above. The compiler's output matched the prototype in all 36
+regions after removing whitespace and an unreachable-code lint
+annotation. The build reused the previous host profile. LLVM reported
+control-flow mismatches in the runtime, so the profile only applies to
+the functions that still match.
+
+The compiler build repeated at 28.364 FPS in the forest (48.755 ms
+p95) and 27.069 in the room (41.268 ms p95). The forest improved to
+30.117 FPS after the first 100 intervals. The room result was below
+the paired runs for both builds.
+
+### Refreshing the host profile after forward dispatch
+
+We collected [host profiles](codegen-speed.md#profile-guided-host-builds)
+on both routes, excluding those two runs from the timings. The compiler
+reported no profile mismatch on this build. All seven guest libraries
+were byte-identical across the comparison.
+
+| Route in run order | Host profile | FPS | p95 ms | µs/draw | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Refreshed | 29.360 | 43.755 | 9.258 | 23.006 |
+| Forest | Previous | 29.337 | 43.169 | 9.674 | 23.941 |
+| Room | Previous | 27.534 | 40.416 | 9.777 | 16.001 |
+| Room | Refreshed | 27.945 | 39.580 | 9.185 | 15.138 |
+
+The lower replay time coincided with little change in forest FPS.
+The installed runner
+(`03ce0783e72ff44eac3d9d10d6c60fab683db4e8f9456a66ce22e5b415047936`)
+repeated at 28.651 FPS in the forest (49.469 ms p95) and 27.834 FPS
+in the room (39.746 ms p95). Forest presents 3,900–4,600 averaged
+30.512 FPS. The full windows still missed 16.67 ms on all 2,400
+intervals. Replay checks passed and both checkpoint checksums matched.
+
+### Loop edges in forward dispatch
+
+A prototype extended [forward dispatch](#direct-forward-jumps-in-split-windows)
+in the same 36 regions with labelled loops. A backward jump set a flag
+for its target and continued to the enclosing loop. The flag let it
+bypass dispatch on the next iteration. A jump back to the same arm
+could instead repeat the arm directly. The original block charges and
+boundary checks stayed in place. This covered 8,203 loop heads in
+1,871 windows. The six text sections shrank by 819,008 bytes.
+
+Forest and room averages were 29.129 and 27.980 FPS. Foreground guest
+throughput was 190.02 and 181.42 instructions/µs, against 191.60 and
+181.52 in the preceding installed runs. The averages varied within
+the range of earlier trials and CPU throughput did not improve. We
+left the loop changes out.
+
+### Selecting regions from both gameplay routes
+
+We collected a fresh host profile of each route on the installed
+[36-region build](#refreshing-the-host-profile-after-forward-dispatch).
+For each route, we computed each region's share of translated samples
+on threads 1 and 62–72 and its share on threads 1 and 67 alone. The
+latter two share a guest core. We added those four fractions with equal
+weight, kept the original 36 regions and added the highest-scoring
+remaining regions. The profiles were excluded from FPS comparisons.
+
+| Selected regions | Forest foreground | Forest 1 and 67 | Room foreground | Room 1 and 67 |
+| ---: | ---: | ---: | ---: | ---: |
+| 36 | 42.6% | 39.3% | 41.1% | 40.7% |
+| 140 | 83.0% | 81.8% | 83.4% | 82.8% |
+| 250 | 95.7% | 95.8% | 95.7% | 95.2% |
+
+We used `direct-call-regs,forward-dispatch` on all selected regions.
+At 140 regions, 103 new sources changed, adding 184,526 direct paths
+in 6,408 windows. The six text sections shrank from 2,520,451,503 to
+2,469,642,447 bytes. We retained 5,930 of the original 5,932 ordered
+functions, with the same host profile as the 36-region build.
+
+| Route in run order | Regions | FPS | Median ms | p95 ms | Foreground instructions/µs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 140 | 30.491 | 30.976 | 45.418 | 204.16 |
+| Forest | 36 | 28.928 | 33.456 | 43.751 | 189.11 |
+| Room | 36 | 27.735 | 35.843 | 39.802 | 183.23 |
+| Room | 140 | 28.716 | 34.799 | 38.318 | 186.05 |
+
+The forest comparison included stalls of 168.749 ms with 140 regions
+and 340.926 ms with 36. The first trial with 140 regions reached
+30.336 FPS in the forest and 28.313 in the room. After installation,
+the runner (`2e6063758dda4a3544337a665cfa71a2147f8874c4819fec4f832efcc0becedd`)
+repeated at 30.744 and 28.618 FPS with p95 times of 43.639 and
+38.247 ms. Both routes passed the replay checks. All 2,400 intervals
+exceeded 16.67 ms and the checkpoint checksums matched.
+
+### Extending forward dispatch to 250 regions
+
+The next 110 regions reduced the six text sections to 2,407,667,727
+bytes with the same profile and 5,930 ordered functions. The initial
+trial reached 30.594 FPS in the forest and 28.844 in the room. Its
+forest average trailed the installed 140-region result despite a
+lower median of 30.679 ms. We repeated both builds in opposite order
+on the two routes.
+
+| Route in run order | Regions | FPS | Median ms | p95 ms | Foreground instructions/µs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 250 | 31.419 | 30.349 | 41.383 | 208.83 |
+| Forest | 140 | 30.897 | 31.099 | 42.207 | 204.81 |
+| Room | 140 | 28.523 | 34.841 | 38.822 | 187.01 |
+| Room | 250 | 28.890 | 34.502 | 38.393 | 193.34 |
+
+The 250-region build improved foreground throughput in both trials
+and both routes. In the paired forest run the first 100 intervals
+averaged 23.306 FPS versus 23.240. The remaining 700 averaged 33.063
+versus 32.423. All four runs passed the replay checks.
+
+We installed the 250-region runner
+(`f0b1dcc78a0e2b27b55c2fdbd2477d2878230981897449754c7d330943f6aa6c`)
+and repeated both routes using checkpoint copies.
+
+| Route | FPS | Median ms | p95 ms | Replay ms/frame | Within 16.67 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 31.061 | 30.773 | 43.133 | 23.139 | 0/800 |
+| Room | 28.999 | 34.378 | 38.129 | 14.940 | 0/1,600 |
+
+Neither run skipped GPU operations, submitted stale work or timed out
+on sync. The checkpoint checksums matched. Replay alone still exceeds
+the forest budget. In the room replay fits within that budget, but
+the median frame still takes over twice the available time.
+
+### Prefetching called lists and storing single draws inline
+
+In a profile from the 36-region runner, 10.86% of 5,376 forest replay
+thread samples fell in queue execution. Samples clustered around loads
+of command names, nested handles, registry entries and list reference
+counts. We tested two changes separately on the [250-region build](#extending-forward-dispatch-to-250-regions).
+
+* On x86-64 we prefetched the name and integer arguments of the first
+  command in a called list and of the command three positions ahead.
+* A separate build stored one command inline in the recording and
+  published list. The second push reserved space for four commands.
+  The new dependency changed the runtime's symbol names. We updated
+  the crate identifiers in a copy of the host profile, keeping the
+  same counts. LLVM reported 119 control flow mismatches, including
+  queue execution. This comparison measures the resulting build and
+  cannot isolate the cost of storage alone.
+
+| Route | Build | FPS | Median ms | p95 ms | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Installed | 31.061 | 30.773 | 43.133 | 23.139 |
+| Forest | Prefetch | 31.065 | 30.941 | 41.479 | 22.816 |
+| Forest | Inline | 30.776 | 31.190 | 42.474 | 23.728 |
+| Room | Installed | 28.999 | 34.378 | 38.129 | 14.940 |
+| Room | Prefetch | 28.739 | 34.554 | 39.586 | 15.712 |
+| Room | Inline | 28.927 | 34.189 | 39.280 | 15.952 |
+
+Both trials passed 95 NVN tests with nine ignored. All four gameplay
+runs passed the replay checks and missed every 60 Hz interval. The
+checkpoint hashes matched. Neither trial improved average FPS on
+both routes, so we removed both changes.
+
+### Placing foreground functions by sample density
+
+We collected new profiles on the installed 250-region runner. We
+retained the previous order files' 5,930 bundle symbols and added
+functions with at least two samples across the two routes. We divided
+weighted sample counts by estimated function size plus 256 bytes to
+limit the preference for very small functions. Threads 1 and 67 had
+twice the weight of the other foreground threads, which in turn had
+eight times the weight of other guest threads. We halved room weights
+because its measured window has twice as many intervals.
+
+All 6,406 named functions were present after relinking. The runner
+hash stayed the same. Using the new symbol positions and each sample's
+offset within its original function, we counted how many sampled
+instructions would fall near the start of the six code segments.
+
+| Sample group | Total | First 2 MiB per library before | After | First 8 MiB before | After |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Threads 1 and 67 | 8,100 | 2,550 | 3,342 | 4,581 | 5,473 |
+| Foreground including 1 and 67 | 37,084 | 12,442 | 15,306 | 22,315 | 25,216 |
+| Other guest threads | 28,709 | 23,806 | 19,307 | 26,455 | 22,450 |
+
+In unprofiled runs, forest throughput rose from 207.99 to 208.82
+foreground instructions/µs and room throughput fell from 192.46 to
+189.81. Average FPS changed from 31.061 to 31.149 in the forest and
+from 28.999 to 28.912 in the room. The new layout used 196 and 200
+MiB of huge pages respectively. Neither run skipped GPU work, submitted
+stale lists or timed out on sync. All 2,400 intervals missed the frame
+budget and both checkpoint hashes matched. We retained the installed
+layout because the improved placement did not consistently improve
+throughput.
+
+### Native aligned atomic additions and swaps
+
+On the [250-region build](#extending-forward-dispatch-to-250-regions),
+the shared guest library accounted for 8.54% of forest foreground
+samples and 9.59% in the room. Atomic addition accounted for 0.72%
+and 0.67% respectively, with the compare-and-swap helper taking
+another 0.65% and 0.69% across all callers. Disassembly showed an
+integer divide for alignment and a load followed by compare-and-swap
+for an aligned addition.
+
+The live guest view now checks alignment with a mask after validating
+the element width. Aligned additions and swaps use the corresponding
+host atomic operations at the original width and memory order. An
+unaligned access within a 16-byte block keeps the 128-bit fallback.
+Crossing that boundary still traps. The new test covers every fitting
+byte offset for all four widths and all four ordering combinations,
+checking returned values, wraparound, truncation and adjacent bytes.
+The native instruction and memory-fault tests also passed.
+
+An optimized local harness used 32-bit operands, passing the width
+and address through `black_box` at each call. Each process reported
+the median of nine batches of 200,000 calls on CPU 4. These are the
+medians of 12 alternating pairs after two warm-up pairs. The address
+was fixed within each batch. Add, swap and CAS used acquire-release.
+
+| Operation | Before ns | After ns | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Aligned add | 9.47 | 4.96 | 12 |
+| Aligned swap | 9.85 | 4.59 | 12 |
+| Aligned CAS | 7.12 | 6.88 | 12 |
+| Aligned acquire load | 3.31 | 3.38 | 4 |
+| Add at offset one | 15.02 | 14.17 | 12 |
+| Swap at offset one | 15.89 | 15.45 | 12 |
+
+We rebuilt the shared guest library with the runner's dependency
+features and checked that its 377 exported symbol names and symbol classes
+matched. The translated libraries and runner stayed fixed. The initial
+forest trial ran at 30.846 FPS. The room reached 29.140 FPS but issued
+1,633,310 draws and compiled three shaders in 425 ms. We repeated
+the comparison with warm caches in the following order.
+
+| Route | Library | FPS | Median ms | p95 ms | Draws | Foreground instructions/µs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Native | 31.186 | 30.815 | 41.674 | 1,098,238 | 209.32 |
+| Forest | Previous | 31.033 | 30.680 | 42.977 | 1,102,366 | 208.23 |
+| Room | Previous | 28.874 | 34.563 | 38.132 | 1,373,104 | 188.94 |
+| Room | Native | 29.000 | 34.361 | 37.930 | 1,371,829 | 191.08 |
+
+The paired differences were small. The forest median was slightly
+slower with native operations. We kept the change for the repeatable
+local improvement and the higher foreground throughput in both pairs.
+After installing the shared library
+(`5eba467501613accac1b285c14b4f67943fc5284734b15b7bf53fc86084794a1`),
+the routes reached 31.097 and 29.119 FPS. Median intervals were
+30.538 and 34.282 ms. Replay averaged 23.475 and 15.205 ms per frame.
+The paired and verification runs had zero SPIR-V compilations, skipped
+GPU operations, stale submissions or sync timeouts. All 2,400 installed
+intervals exceeded 16.67 ms. Both checkpoint checksums matched.
+
+### Profile feedback on foreground guest code
+
+The [eleven-region trial](#feedback-on-selected-guest-regions) covered
+only 12.92% of foreground region samples in the forest and 12.99% in
+the room. To focus on the threads doing frame work, we ranked regions
+by adding four sample fractions. Each route contributed one fraction
+for threads 1 and 62–72 together and one for threads 1 and 67 together.
+The top 48 covered 55.88% and 56.26% of the foreground samples and
+54.48% and 54.24% of the samples for threads 1 and 67.
+
+We kept the host profile and the 250-region dispatch selection fixed.
+For the 48 regions we appended `-Copt-level=3` and
+`-Cprofile-generate` to rustc, also passing the latter flag at link
+time for the five affected libraries. One run per route yielded five
+raw profiles with 3,125 functions in total. We merged them with the
+toolchain's `llvm-profdata`, replaced generation with `-Cprofile-use`
+and checked that the final libraries had no profile counter sections.
+The host runner's machine code matched the previous build.
+
+The first run gave 32.934 FPS in the forest and 31.480 in the room.
+After refreshing the symbol lists and byte counts, we ran the trial
+first in the forest and second in the room.
+
+| Route | Build | FPS | p95 ms | Foreground instructions/µs | GPU replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Previous | 30.906 | 45.506 | 209.02 | 23.410 |
+| Forest | 48 regions | 32.570 | 40.841 | 225.15 | 23.492 |
+| Room | Previous | 28.872 | 38.237 | 190.78 | 15.163 |
+| Room | 48 regions | 31.685 | 36.675 | 226.53 | 15.111 |
+
+Foreground instruction counts differed by less than 0.3% within each
+pair. Both routes improved, though all 2,400 trial intervals exceeded
+16.67 ms. No GPU operations were skipped and there were no stale
+submissions or sync timeouts. We kept the optimized local cache.
+The profiles are local build inputs and a normal clean build does
+not reproduce this tuning.
+
+### Extending foreground profile feedback to 120 regions
+
+We retained the first 48 optimized regions and repeated the procedure
+for the next 72 in the same ranking. They added 4,680 profiled
+functions across all six libraries. The combined selection covered
+80.91% of forest and 81.14% of room foreground samples.
+
+| Route | Regions | FPS | p95 ms | Foreground instructions/µs | GPU replay ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 48 | 32.744 | 42.188 | 224.36 | 23.418 |
+| Forest | 120 | 33.635 | 38.641 | 235.49 | 23.016 |
+| Room | 48 | 31.022 | 36.622 | 216.29 | 14.672 |
+| Room | 120 | 34.203 | 34.650 | 254.19 | 14.990 |
+
+Thread 67 guest execution fell from 6.844 to 6.096 ms per forest
+frame and from 7.066 to 6.263 ms in the room. The forest trial had a
+177.854 ms interval at present 3,895. Repeating after installation gave
+a maximum of 79.034 ms at 3,892 and a mean of 33.668 FPS for the full
+window. The room repeated at 33.644 FPS. All 2,400 intervals still
+missed the budget, with no skipped GPU operations, stale submissions
+or sync timeouts. Both checkpoint manifests passed verification.
+
+### Extending foreground profile feedback to 200 regions
+
+The next 80 regions added 5,189 profiled functions. Together the 200
+regions covered 92.05% and 92.10% of foreground samples. The combined
+size of the functions in the six library order files fell from
+182,582,303 to 178,917,303 bytes.
+
+| Route | Regions | FPS | p95 ms | Foreground instructions/µs | GPU replay ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 120 | 33.952 | 39.502 | 236.21 | 22.601 |
+| Forest | 200 | 33.947 | 39.741 | 239.17 | 22.674 |
+| Room | 120 | 33.583 | 35.278 | 247.90 | 14.867 |
+| Room | 200 | 35.396 | 33.700 | 270.72 | 15.028 |
+
+The forest was essentially unchanged. The room gained 5.4% and spent
+4.649 s waiting for memory pools, down from 5.587 s. The installed
+build repeated at 33.505 FPS in the forest (35.745 after present
+3,900) and 35.590 in the room. GPU replay took 22.600 and 14.860
+ms/frame respectively. There were no skipped GPU operations, stale
+submissions or sync timeouts. Every interval still exceeded 16.67 ms.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
@@ -4528,6 +5785,81 @@ the entire forest frame budget. Guest execution and replay overlap.
 No frame met the 60 Hz budget. All four runs finished without a device
 loss, skipped operations, stale submissions or sync timeouts. The
 checkpoint hashes matched after the runs.
+
+### Padding GPU-written uniforms without a CPU wait
+
+A temporary forest trace recorded 1,858 deferred uniform reads. We
+matched each deferral to the last candidate logged for that submission.
+Of these, 1,249 involved a 244-byte binding in bank 8. The shader used
+244 bytes, but a direct uniform descriptor would expose 256. Another
+549 matched writes with unknown bounds and 60 matched constant banks
+used to evaluate texture handles on the CPU.
+
+For a pending bounded write, replay can now keep the last partial vector
+on the GPU. It reserves a padded descriptor in the upload ring and clears
+only the tail on the CPU. A Vulkan transfer copies exactly the bound
+words, ordered after the producer and before the draw. For the 244-byte
+case the source is protected for 244 bytes and the other 12 bytes in the
+ring are zero. Direct bindings still need full vector coverage. Inputs
+needed to compute texture handles, partial words and unsupported mappings
+retain the CPU fallback when direct sharing is unavailable.
+
+The [range and pixel tests](development.md#testing-packed-gpu-buffers)
+passed on the Radeon. The pixel test also passed with Vulkan synchronization
+validation on Lavapipe. During a separate compiler training run,
+all 1,027 forest page tables passed their checks. The timings below use
+the original guest libraries with a new host profile trained on the forest.
+
+| Route | FPS | p95 ms | GPU copies | Deferred uniform reads | Pool wait s | Replay ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 25.529 | 55.933 | 1,510 | 786 | 4.852 | 22.858 |
+| Room | 25.690 | 46.078 | 0 | 2,109 | 6.628 | 15.640 |
+| Room repeat | 26.055 | 44.837 | 0 | 2,184 | 5.758 | 15.155 |
+| Forest repeat | 25.221 | 62.035 | 1,334 | 781 | 5.002 | 22.971 |
+
+The [preceding scheduler build](#selecting-workers-for-preemption)
+recorded 2,272 deferrals, 6.656 seconds of pool waits and 24.197 FPS
+in the forest. The new runs averaged 4.9% higher throughput there.
+After the first 100 intervals they reached 27.294 and 27.350 FPS.
+The repeat also had 82 CPU uniform updates waiting a combined 0.310 s
+for queued GPU reads. The other three runs had none. Guest work varied
+and the room did not use the new transfers, so these numbers do not
+establish a general speedup. All 4,800 intervals exceeded 16.67 ms.
+Neither route recorded skipped work, stale submissions or sync timeouts.
+Both checkpoint hashes matched.
+
+### Submitting compute writes with unknown bounds early
+
+Tracing producer serials linked 1,415 of 1,744 room waits and 540 of
+589 forest waits to one compute program with data-dependent addresses.
+The remaining dependencies still need ordering. A trial submitted
+unbounded writes immediately on the replay thread while preserving
+the wait before the CPU read.
+
+On the same instrumented executable, room presents 4,000–5,600 spent
+1.163 s waiting for inputs with ordinary submission and 0.960 s with
+early submission. Throughput changed from 26.021 to 26.076 FPS and
+p95 from 45.364 to 46.266 ms. Forest presents 3,800–4,600 spent 0.334
+and 0.145 s waiting respectively. Throughput changed from 25.338 to
+25.282 FPS and p95 from 54.870 to 55.298 ms. The shorter waits failed
+to improve frame pacing in this pair. Keep ordinary submission and
+report replay input waits independently of lock contention.
+
+### Checking nearby file bytes for pending GPU writes
+
+A trial grouped shared file offsets into 16 KiB ranges. When a range
+had no pending bounded writer, reads inside it could use the latest
+unbounded or completed submission. Any possible overlap still used
+the exact byte lookup. A new write or a change to its file projection
+invalidated the result.
+
+The same executable ran the forest route first with this check off,
+then on. The second pass reused 4,365,433 checks. Replay time fell from
+23.346 to 22.815 ms per frame, but the second run also issued 7,795 fewer
+draw calls. FPS changed from 24.881 to 24.893 and p95 from 59.114 to
+60.042 ms. Both runs missed every 60 Hz interval and reported no
+skipped GPU operations, stale submissions or sync timeouts. The forest
+checkpoint checksum matched. We left this extra cache out.
 
 ### Room device loss during loading
 
@@ -4790,9 +6122,54 @@ rotations, the renderer tracks only differences from each slot's
 initial value. A test names another default sampler without changing
 sets or submitting the batch, switches it to nearest filtering, then
 restores the default. This also reduces the entries copied to spares.
-The cost of additional rotations and waits on the two saved routes
-remains unmeasured. The shader test reproduces a rendering error and
-does not establish the cause of the Radeon device loss.
+The shader test reproduces a rendering error and does not establish
+the cause of the Radeon device loss.
+
+### Four texture pool sets
+
+Protecting [first writes](#first-writes-to-bindless-texture-slots) means
+a previously null descriptor can force a rotation. When three versions
+were busy, updating the same slot again could end a batch and wait for
+the GPU. The renderer now allocates a fourth set on demand if the device
+budget allows it. That costs up to 860,161 additional descriptors and a
+256 KiB flags buffer. Allocation failure keeps the existing wait path.
+
+The compute test alternates two textures in one slot. With four sets it
+checks that the first four dispatches stay in one batch and that the
+fifth waits before reusing a set. The five red-channel values must be
+0, 1, 0, 1 and 0. It also checks smaller limits and the case where an
+older submission releases its set first.
+
+These are headless Radeon RX 9070 XT runs using the saved forest route
+at presents 3,800–4,600. Both builds used the same translated code and
+shader cache. Timings in seconds cover all 800 intervals. Replay includes
+waits and shader compilation, and overlaps guest work.
+
+| Sets | FPS | p95 ms | Descriptor waits s | Slot fence waits s | Replay s | SPIR-V compilation s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 21.291 | 66.104 | 1.823 | 0.061 | 24.626 | 0.796 |
+| 4 | 19.981 | 67.811 | 0.023 | 1.318 | 24.111 | 0.000 |
+| 4 | 21.942 | 66.492 | 0.017 | 0.121 | 23.390 | 0.084 |
+| 3 | 21.779 | 64.231 | 1.933 | 0.060 | 23.870 | 0.185 |
+
+Both four-set runs spent about 99% less time waiting for descriptor
+rewrites. They synchronized 34,482 and 34,836 descriptors, up from
+22,736 and 23,400 with three sets. The first four-set run spent much
+of the saved time waiting on submission fences. Guest thread 85 took
+31.20 and 27.89 ms per frame with four sets, against 29.09 and
+28.24 ms with three. There is no consistent improvement in overall FPS.
+
+The table excludes a cold run that compiled 112 programs from SPIR-V
+in 9.046 s and a control that placed only 2 MiB of code on huge pages.
+All four listed runs placed 226 MiB on huge pages.
+
+The four-set starting room run averaged 23.950 FPS over 1,600 intervals
+with a 47.128 ms p95 and 0.027 s of descriptor waits. Guest thread 85
+averaged 24.52 ms per frame and replay 19.07 ms. There was no paired
+room control. All measured intervals in both scenes exceeded 16.67 ms.
+The benchmark reported zero skipped GPU operations, stale submissions
+or sync timeouts. Both checkpoint hashes matched. These successful runs
+do not rule out another device loss.
 
 ### Repeated texture slots
 
@@ -5743,6 +7120,55 @@ shader object creation on the same hardware, before execution. The
 backtrace ended in the layer during `vkCreateShadersEXT`. The tests
 also ran with a software Vulkan device.
 
+## Repeated package reads
+
+A temporary trace of reads of at least 256 KiB recorded 1,829 groups
+of three reads from the same raw package file. The forest window between
+the progress messages at presents 3,800 and 4,600 included 778 groups.
+The three requests were 902,912, 902,912 and 623,388 bytes, starting
+at consecutive offsets from zero. Together they match the compressed
+length in the [streaming trace](#repeated-streaming-decompression).
+
+The mounted package now keeps the last four distinct reads of 256 KiB
+to 1 MiB in insertion order, up to 4 MiB of payload. Hits require an
+exact image offset and length. The runtime still writes the destination
+and updates the storage counters on every call. Failed reads leave the
+cache alone. Host directories bypass it so edits remain visible. The
+cache assumes a read-only package for the life of the mount, as does
+the existing cache for compressed files.
+
+One Radeon executable with a temporary switch ran both orders on each
+route. SVC 0x21 includes all synchronous service calls, measured as
+seconds holding the machine lock. The final column reports billions
+of instructions executed by guest thread 85.
+
+| Route | Cache | FPS | p95 ms | SVC 0x21 s | Instructions |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Off | 25.087 | 58.259 | 0.644 | 33.75 |
+| Forest | On | 25.782 | 54.300 | 0.436 | 31.84 |
+| Room | Off | 25.543 | 47.308 | 1.250 | 65.32 |
+| Room | On | 25.327 | 46.643 | 0.795 | 74.23 |
+| Forest | On | 25.493 | 59.055 | 0.409 | 35.49 |
+| Forest | Off | 25.243 | 55.951 | 0.661 | 32.92 |
+| Room | On | 25.370 | 47.562 | 0.824 | 70.70 |
+| Room | Off | 25.594 | 47.171 | 1.256 | 64.70 |
+
+Mean service lock time fell 35% on each route. Mean FPS rose 1.9% in
+the forest and fell 0.9% in the room. The room also ran more of the
+[comparison loops](#why-the-starting-room-instruction-count-varies).
+All 9,600 intervals missed the 60 Hz budget. No run reported skipped
+GPU work, stale submissions or sync timeouts. Both saves retained
+their checksums.
+
+A separate diagnostic sampled the comparison routines during room
+presents 4,200–4,259. Both guest registers used as byte pointers in
+the inner loops were outside the 11,620,352-byte scratch range in all
+2,383 samples. The sample window includes nearby instructions where
+those registers may have other roles. The two call stacks led through
+the same pair of callers found in the earlier starting room trace.
+The trace provides no evidence that these loops scan the scratch
+allocation directly. It does not rule out indirect scheduling effects.
+
 ## Repeated streaming decompression
 
 With the saved route and profiling starting at present 3,800, the host
@@ -5764,6 +7190,52 @@ The route averaged 9.59 and 9.49 FPS respectively over presents
 3,800–4,600. Decoding can overlap GPU replay, so the savings in the
 decoder do not transfer directly to frame time.
 
+### Comparing repeated streaming packets in guest memory
+
+A forest timeline covered presents 4,170–4,230. In 48 intervals with
+one submission by thread 1 and one later pool finalization by thread 6,
+the first submission started 12.96 ms after the previous present on
+average. Replay ran for only 0.10 ms during that time. Across all 60
+intervals, thread 85's machine lock waits overlapped the decoder's
+guest memory accesses for 0.69 ms per frame and physical unmapping
+for 0.65 ms. The timeline adds overhead, including a file write at
+the end. These overlaps cannot be added to predict a speedup.
+
+The decoder used to copy a guest packet into scratch space and then
+compare it with the last successful sequence. It now validates the
+entire guest range and compares the packet in place when its length
+matches. A match retains the immutable recorded packet until decoding
+finishes, even if the history changes. A mismatch uses a fresh read.
+The dictionary, cursor and output capacity checks still apply.
+
+On CPU 4 we alternated the [streaming benchmark](development.md#timing-repeated-streaming-packets)
+for twelve pairs after two warmup pairs. Median time for three
+packets fell from 219.45 to 110.68 µs. All twelve pairs favored
+checking in place. The test uses synthetic input and includes guest
+output writes. It excludes lock contention and physical unmapping.
+
+A fresh host profile with this change gave 24.706 FPS in the forest
+and 25.267 in the room. The previous build trained separately reached
+25.307 and 26.102 respectively. To isolate the input path we ran a
+second comparison using one executable with a temporary switch and
+`ECHORA_PROFILE_ZSTD=1`. The table follows run order. Streaming time
+includes guest memory access and time spent waiting on locks.
+
+| Route | Input path | Stream calls | Streaming s | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Room | Compare first | 4,827 | 1.594 | 25.823 | 46.744 |
+| Room | Copy first | 4,839 | 2.272 | 25.201 | 47.977 |
+| Forest | Copy first | 2,346 | 0.927 | 25.145 | 59.296 |
+| Forest | Compare first | 2,364 | 0.811 | 25.288 | 54.843 |
+
+Streaming took less time on both routes. The forest control also spent
+0.330 s on 89 CPU writes waiting for queued reads. The other forest run
+had none. Excluding the first hundred forest intervals, throughput was
+27.131 FPS when copying and 26.954 when comparing first. The gameplay
+results do not establish a consistent gain. All 4,800 intervals in
+the second comparison exceeded 16.67 ms. No GPU skips, stale submissions
+or sync timeouts were reported. The checkpoint checksums matched.
+
 ### Remapping scratch memory on Linux
 
 Repeatedly unmapping the output buffer discarded its physical pages.
@@ -5783,6 +7255,42 @@ order, each with five warmups and 20 measured iterations, the median of
 run medians fell from 16.39 ms to 1.39 ms with both changes. Minor page
 faults in a steady iteration fell from 2,769 to zero. This test isolates
 the repeated operation and excludes the rest of the game.
+
+### Tracking host writes in groups of 64 pages
+
+The memory backend stores a sparse bitmap of host-written backing
+pages. One ordered map entry covers 64 pages. Bulk writes set a mask
+per entry and invalidate only newly written guest pages in the TLB.
+Unmapping removes empty entries and retains bits outside the range.
+The threshold for keeping scratch storage still counts individual pages.
+
+The [scratch benchmark](development.md#timing-scratch-mappings) ran on
+one logical CPU in rotating order. After two warmup rounds, the median
+of 12 run medians fell from 1.246 to 1.112 ms. The bitmap was faster
+in all 12 rounds. Mapping and writing fell from 727 to 635 µs and
+unmapping fell from 519 to 477 µs. Using one contiguous clear instead
+of clearing each page changed the total by less than 1 µs. In a separate
+two-CPU comparison, spawning a helper for the clear raised the total
+from 1.113 to 1.138 ms. We kept the page clear. These tests exclude
+decompression, GPU work and contention with other guest threads.
+
+The bitmap build and the preceding build each used compiler feedback
+from the forest and the same Radeon checkpoints. SVC 0x2d is the
+physical unmap call. Its column reports total time holding the machine
+lock inside the call over 800 forest or 1,600 room intervals.
+
+| Route | Tracking | FPS | p95 ms | SVC 0x2d s | Thread 85 lock wait s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Bitmap | 24.980 | 57.870 | 0.591 | 1.855 |
+| Forest | Individual pages | 25.014 | 59.737 | 0.729 | 2.130 |
+| Room | Bitmap | 25.748 | 46.372 | 1.206 | 3.867 |
+| Room | Individual pages | 25.574 | 47.572 | 1.481 | 4.435 |
+
+The lock times fell on both routes. FPS moved by less than 1% in
+opposite directions. Each build had its own training run and we tested
+each route once per build, so these results show no clear throughput
+gain. Every interval exceeded 16.67 ms. Neither build skipped GPU work,
+submitted stale commands or timed out on sync.
 
 ### Replacing partially reused mappings
 

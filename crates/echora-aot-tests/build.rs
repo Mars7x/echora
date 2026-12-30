@@ -103,6 +103,8 @@ fn options() -> EmitOptions {
             .is_some(),
         regalloc_summarized_entries: std::env::var_os("CARGO_FEATURE_REGALLOC_SUMMARIZED_ENTRIES")
             .is_some(),
+        direct_call_regs: std::env::var_os("CARGO_FEATURE_DIRECT_CALL_REGS").is_some(),
+        forward_dispatch: std::env::var_os("CARGO_FEATURE_FORWARD_DISPATCH").is_some(),
         stub_windows: false,
     }
 }
@@ -1183,6 +1185,51 @@ fn byte_run_code(out: &mut String) {
     let distance = (words.len() - header) as u32;
     words.push(0x5400_0001 | ((distance.wrapping_neg() & 0x7ffff) << 5));
     words.push(0xd65f_03c0);
+    // A byte comparison lowered to diamonds instead of conditional
+    // negation. Split the middle of the fifth pair across two windows.
+    let start = (words.len() + 64).next_multiple_of(256) - 64;
+    words.resize(start, 0xd503_201f);
+    let branched = BASE + 4 * words.len() as u64;
+    entries.push(branched);
+    writeln!(out, "pub const BRANCHED: u64 = {branched:#x};").expect("write");
+    let mut branches = Vec::new();
+    for offset in 0..8 {
+        words.extend([
+            0x3940_0002 | (offset << 10), // LDRB W2, [X0, offset]
+            0x3940_0023 | (offset << 10), // LDRB W3, [X1, offset]
+            0x7100_005f,                  // CMP W2, #0
+            0x1a9f_114a,                  // CSEL W10, W10, WZR, NE
+            0x6b03_005f,                  // CMP W2, W3
+            0x5400_0003,                  // B.LO negative
+            0x5280_0024,                  // MOV W4, #1
+            0x7100_005f,                  // CMP W2, #0
+            0x1a9f_07e5,                  // CSET W5, NE
+            0x6b03_005f,                  // CMP W2, W3
+            0x1a85_13e2,                  // CSEL W2, WZR, W5, NE
+            0x5400_0001,                  // B.NE select sign
+            if offset % 2 == 0 {
+                0x3600_0002
+            } else {
+                0x3400_0002
+            }, // TBZ/CBZ W2, exit
+        ]);
+        branches.push(words.len() - 1);
+    }
+    words.push(0x5280_0e2c); // MOV W12, #113
+    let exit = words.len();
+    words.push(0xd400_00e1);
+    for guard in branches {
+        words[guard] |= ((exit - guard) as u32) << 5;
+        for (branch, instruction, resume) in [
+            (guard - 7, 0x1280_0004, guard - 5), // MOV W4, #-1
+            (guard - 1, 0x2a04_03ea, guard),     // MOV W10, W4
+        ] {
+            words[branch] |= ((words.len() - branch) as u32) << 5;
+            words.push(instruction);
+            let back = (words.len() - resume) as u32;
+            words.push(0x1400_0000 | (back.wrapping_neg() & 0x03ff_ffff));
+        }
+    }
     let region = CodeRegion {
         name: "byte_runs".into(),
         base: BASE,
@@ -1228,6 +1275,11 @@ fn byte_run_code(out: &mut String) {
                 .any(|(_, text)| text.contains("load_u32(left)"))
         );
         if !functions {
+            assert!(
+                regions
+                    .iter()
+                    .any(|(_, text)| text.contains("lane + 1) * 13"))
+            );
             let helpers = regions
                 .iter()
                 .map(|(_, text)| text.matches("fn run_function_").count())

@@ -242,6 +242,7 @@ pub(crate) fn zstd_stream_feed_checked(
         &mut large_input
     };
     let mut start = None;
+    let mut retained = None;
     let prepared = memory.access(|memory| {
         match memory.read_u8(stream)? {
             FAILED => return Ok(Break(Some(-1i32 as u32))),
@@ -285,13 +286,24 @@ pub(crate) fn zstd_stream_feed_checked(
             _ if !streams.contexts.contains_key(&stream) => return Ok(Break(None)),
             _ => {}
         }
-        input_bytes.resize(input_length, 0);
-        memory.read(source, input_bytes)?;
+        // Check the entire packet under the same memory lock as the
+        // ordinary read. The decoder can use the immutable packet even
+        // if the guest overwrites the source after this point.
+        if let Some(known) = streams.history.expected_input(stream, start.is_some())
+            && known.len() == input_length
+            && memory.equals(source, known)?
+        {
+            retained = Some(known.clone());
+        } else {
+            input_bytes.resize(input_length, 0);
+            memory.read(source, input_bytes)?;
+        }
         Ok(Continue(()))
     })?;
     if let Break(result) = prepared {
         return Ok(result);
     }
+    let input_bytes = retained.as_deref().unwrap_or(input_bytes);
     let context = streams.contexts.get_mut(&stream).expect("present above");
     let chunk = &mut streams.output;
     chunk.resize(SCRATCH_SIZE, 0);
@@ -892,12 +904,42 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "timing repeated decoder packets"]
+    fn repeated_stream_cost() {
+        let (mut memory, expected, frame) = stream_case();
+        let mut streams = ZstdStreams::default();
+        let mut times = Vec::new();
+        for run in 0..55 {
+            start_stream(&mut memory, STREAM, OUTPUT, expected.len());
+            let now = std::time::Instant::now();
+            let mut result = 0;
+            for (i, part) in frame.chunks(1 << 20).enumerate() {
+                result = feed(&mut streams, &mut memory, i << 20, part.len());
+            }
+            if run >= 5 {
+                times.push(now.elapsed().as_nanos());
+            }
+            assert_eq!(result, 0);
+            assert_eq!(
+                memory.read_u64(STREAM + 8).unwrap(),
+                OUTPUT + expected.len() as u64
+            );
+            assert!(memory.equals(OUTPUT, &expected).unwrap());
+        }
+        times.sort_unstable();
+        println!("stream ns {}", times[times.len() / 2]);
+    }
+
+    #[test]
     fn repeated_decoder_inputs_keep_the_cursor_and_resume_after_a_late_difference() {
         let (mut memory, mut expected, frame) = stream_case();
         let mut streams = ZstdStreams::default();
         const PACKET: usize = 720_000;
         let mut first = Vec::new();
         for pass in 0..3 {
+            if pass == 2 {
+                streams.input.clear();
+            }
             start_stream(&mut memory, STREAM, OUTPUT, expected.len());
             memory.write_u8(OUTPUT, expected[0] ^ 0xff).unwrap();
             let mut states = Vec::new();
@@ -923,6 +965,10 @@ mod tests {
                 OUTPUT + expected.len() as u64
             );
         }
+        assert!(
+            streams.input.is_empty(),
+            "matching packets needed a scratch copy"
+        );
         let saved = streams.history.hits;
         assert!(saved > 0);
         let last = expected.last_mut().unwrap();
@@ -977,6 +1023,41 @@ mod tests {
         assert_eq!(memory.read_u64(STREAM + 8).unwrap(), last_byte);
         start_stream(&mut memory, STREAM, OUTPUT, expected.len());
         assert_eq!(feed(&mut streams, &mut memory, 0, frame.len()), 0);
+        assert!(memory.equals(OUTPUT, &expected).unwrap());
+    }
+
+    #[test]
+    fn repeated_input_still_checks_the_last_guest_page() {
+        use echora_guest::memory::{READ, WRITE};
+        let (mut memory, expected, frame) = stream_case();
+        let mut streams = ZstdStreams::default();
+        for _ in 0..2 {
+            start_stream(&mut memory, STREAM, OUTPUT, expected.len());
+            assert_eq!(feed(&mut streams, &mut memory, 0, frame.len()), 0);
+        }
+        let last_page = (INPUT + frame.len() as u64 - 1) & !4095;
+        memory.set_permissions(last_page, 4096, 0).unwrap();
+        memory.write_u8(OUTPUT, expected[0] ^ 1).unwrap();
+        start_stream(&mut memory, STREAM, OUTPUT, expected.len());
+        assert!(matches!(
+            zstd_stream_feed(
+                &mut streams,
+                &mut memory,
+                STREAM,
+                INPUT,
+                frame.len() as i32,
+                0
+            ),
+            Err(Trap::MemoryFault { .. })
+        ));
+        assert_eq!(memory.read_u64(STREAM + 8).unwrap(), OUTPUT);
+        assert_eq!(memory.read_u8(OUTPUT).unwrap(), expected[0] ^ 1);
+        memory
+            .set_permissions(last_page, 4096, READ | WRITE)
+            .unwrap();
+        start_stream(&mut memory, STREAM, OUTPUT, expected.len());
+        assert_eq!(feed(&mut streams, &mut memory, 0, frame.len()), 0);
+        assert!(streams.history.hits > 0);
         assert!(memory.equals(OUTPUT, &expected).unwrap());
     }
 

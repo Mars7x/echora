@@ -8458,7 +8458,7 @@ impl Services {
         const SERVICE: &str = "fsp-srv:data_storage";
         let romfs = self
             .data_romfs
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| invalid("data storage has no RomFS"))?;
         match call.request.command_id {
             // Read(u64 offset, u64 size) into one output buffer.
@@ -8481,7 +8481,7 @@ impl Services {
                         call.unsupported(SERVICE, "single read above the local 64 MiB bound")
                     );
                 }
-                let bytes = romfs.read(offset, size as usize).map_err(|error| {
+                let bytes = romfs.read_storage(offset, size as usize).map_err(|error| {
                     call.unsupported(SERVICE, format!("RomFS data unavailable: {error:#}"))
                 })?;
                 call.memory.write(address, &bytes)?;

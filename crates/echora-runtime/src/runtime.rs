@@ -835,7 +835,10 @@ impl Machine {
         // Decided first, against the waits as they stand, then completed:
         // completing a wait changes no object's signal, and the records are
         // read in place (each scan cloned every parked record before).
-        let mut completions = Vec::new();
+        // A yielding thread often wakes alone. Keep the first completion
+        // on the stack and preserve scan order if more waits finish.
+        let mut first = None;
+        let mut rest = Vec::new();
         for (id, record) in self.synchronization_waits.waiters() {
             let mut completion = None;
             for (index, &handle) in record.handles.iter().enumerate() {
@@ -853,10 +856,15 @@ impl Machine {
                 }
             }
             if let Some(completion) = completion {
-                completions.push((id, completion, timed_out));
+                let ready = (id, completion, timed_out);
+                if first.is_none() {
+                    first = Some(ready);
+                } else {
+                    rest.push(ready);
+                }
             }
         }
-        for (id, (result, index), timed_out) in completions {
+        for (id, (result, index), timed_out) in first.into_iter().chain(rest) {
             if let Some(handles) = timed_out
                 && self.debug_messages.len() < 256
             {
@@ -944,6 +952,9 @@ impl Machine {
         self.keeps_running = None;
         loop {
             self.wake_ready_waiters()?;
+            // host_ready runs immediately after idle dispatch. Count this
+            // scan toward its interval, even when the yield woke itself.
+            self.last_wake_check = self.core.steps;
             let current = self.core.current_thread_id;
             if let Some(next) = self.next_runnable_thread(current, None) {
                 // The active context was parked (its CPU saved) when no thread
@@ -1611,6 +1622,16 @@ impl Machine {
         });
         self.synchronization_waits
             .begin_arbiter(current, timeout_ns, deadline, address)?;
+        if crate::timeline::on() {
+            let now = std::time::Instant::now();
+            let pc = self.core.cpu.pc;
+            crate::timeline::span(
+                current,
+                &format!("park_{address:x}_{kind}_{pc:x}"),
+                now,
+                now,
+            );
+        }
         self.pending_synchronization_wait = Some(current);
         Ok(None)
     }
@@ -1692,6 +1713,11 @@ impl Machine {
             }
             self.synchronization_waits.complete(id, 0, 0)?;
             self.complete_w0_wait(id, 0)?;
+            if crate::timeline::on() {
+                let now = std::time::Instant::now();
+                let signaler = self.core.current_thread_id;
+                crate::timeline::span(id, &format!("wake_{signaler}"), now, now);
+            }
         }
         Ok(0)
     }
@@ -2002,7 +2028,7 @@ impl Machine {
     /// Request preemptions and return the parked workers to wake before
     /// the current worker resumes its thread.
     fn schedule_workers(&mut self) -> u64 {
-        let waiting = self.request_preemptions();
+        let (waiting, remapped) = self.request_preemptions();
         if self.parked_workers == 0 || waiting == 0 {
             return 0;
         }
@@ -2010,11 +2036,7 @@ impl Machine {
         // running threads. Only holds and placement overrides need a
         // thread-by-thread eligibility check on each parked worker.
         let (any, _, one, split) = Self::scheduler_flags();
-        if *any
-            || *one
-            || split.is_some()
-            || self.core_hold.iter().any(Option::is_some)
-            || crate::nvn::debug_var_os("ECHORA_CORE_MAP").is_some()
+        if *any || *one || split.is_some() || self.core_hold.iter().any(Option::is_some) || remapped
         {
             return self.parked_workers_with_work();
         }
@@ -2039,8 +2061,9 @@ impl Machine {
     /// takes a core whose running thread has a worse priority, at that
     /// core's next block boundary. The game relies on it (a better-priority
     /// thread it wakes runs before the waker's core goes on).
-    /// Return the guest cores with at least one waiting thread.
-    fn request_preemptions(&mut self) -> u64 {
+    /// Return the guest cores with waiting threads and whether their
+    /// placement needs individual eligibility checks for wakeups.
+    fn request_preemptions(&mut self) -> (u64, bool) {
         self.note_core_thread();
         self.keeps_running = Some(self.core.current_thread_id);
         let priority = |machine: &Machine, id: u64| -> u8 {
@@ -2074,37 +2097,61 @@ impl Machine {
             }
         }
         if waiting == 0 {
-            return 0;
+            return (0, false);
         }
-        for core in 0..self.core_threads.len() {
-            // This worker's own core was just scheduled.
+        let remapped = crate::nvn::debug_var_os("ECHORA_CORE_MAP").is_some();
+        // All other workers are parked. The wakeup pass below handles
+        // them without touching any preemption flags.
+        if self.parked_workers + 1 == self.core_threads.len() {
+            return (waiting, remapped);
+        }
+        // With one worker per guest core the waiting mask already names
+        // exactly the workers worth checking. Folded or remapped workers
+        // may have several guest priorities to consider.
+        let direct = self.core_threads.len() == APPLICATION_CORE_COUNT && !remapped;
+        let mut candidates = if direct {
+            waiting
+        } else {
+            (1 << self.core_threads.len()) - 1
+        };
+        while candidates != 0 {
+            let core = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
             if self.worker_core == Some(core as u8) {
                 continue;
             }
             let Some(thread) = self.core_threads[core] else {
                 continue;
             };
-            let running = priority(self, thread);
-            // A better priority waits for one of the worker's cores.
-            let mut bits = self.worker_guest_cores(core as u8);
-            let mut wanted = false;
-            while bits != 0 {
-                let guest = bits.trailing_zeros() as usize;
-                wanted |= best[guest] < running;
-                bits &= bits - 1;
-            }
-            if wanted {
-                if let Some(flag) = self.preempt_flags.get(core) {
-                    if !flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                        self.preemptions += 1;
-                    }
+            let wanted = if direct {
+                best[core]
+            } else {
+                let mut bits = self.worker_guest_cores(core as u8) & waiting;
+                let mut wanted = u8::MAX;
+                while bits != 0 {
+                    wanted = wanted.min(best[bits.trailing_zeros() as usize]);
+                    bits &= bits - 1;
+                }
+                wanted
+            };
+            if wanted < priority(self, thread)
+                && let Some(flag) = self.preempt_flags.get(core)
+            {
+                use std::sync::atomic::Ordering;
+                // Only the scheduler writes the flag, under the machine
+                // lock. A previous request already lowered the limit.
+                // A worker restoring that limit checks the flag in
+                // Core::block_limit before executing another block.
+                if !flag.load(Ordering::Relaxed) {
+                    flag.store(true, Ordering::SeqCst);
                     if let Some(stop) = self.preempt_stops.get(core) {
-                        stop.store(0, std::sync::atomic::Ordering::SeqCst);
+                        stop.store(0, Ordering::SeqCst);
                     }
+                    self.preemptions += 1;
                 }
             }
         }
-        waiting
+        (waiting, remapped)
     }
 
     /// Record the thread this worker runs as its guest core's last, for the
@@ -2986,6 +3033,7 @@ impl Machine {
                         active: index == 0,
                         index: index as u8,
                         held_failed: None,
+                        retry_replay_call: false,
                         nvn_call_path: None,
                         lock_free_calls: 0,
                         recorded_calls: 0,
@@ -5400,6 +5448,8 @@ struct Worker {
     /// A held call failed: its error to report, or none for a call the
     /// held path cannot make (it is then made under the lock).
     held_failed: Option<Option<Trap>>,
+    /// A higher-priority thread requested this worker before an NVN call began.
+    retry_replay_call: bool,
     /// Recording policy and the replay debug-switch generation it came from.
     nvn_call_path: Option<(u64, NvnCallPath)>,
     /// Held calls since this worker last took the machine lock.
@@ -5465,6 +5515,7 @@ fn replay_thread(shared: &Shared, mut core: Core) {
     use std::sync::atomic::Ordering;
     let _watch = crate::fault::watch(&core);
     crate::fault::precise_timers();
+    let mut input_wait = None;
     while !shared.stop.load(Ordering::Acquire) {
         let asked = std::time::Instant::now();
         let mut nvn = shared.lock_nvn();
@@ -5475,6 +5526,9 @@ fn replay_thread(shared: &Shared, mut core: Core) {
             std::time::Instant::now(),
         );
         nvn.note_replay_thread_wait(asked.elapsed());
+        if let Some(elapsed) = input_wait.take() {
+            nvn.note_replay_input_wait(elapsed);
+        }
         let failed = shared
             .replay_failed
             .lock()
@@ -5499,11 +5553,13 @@ fn replay_thread(shared: &Shared, mut core: Core) {
             }
             // Hand the next replay piece to an already queued caller.
             parking_lot::MutexGuard::unlock_fair(nvn);
-            if let Some(wait) = waiting_on_inputs
-                && let Err(message) = wait_for_replay_inputs(wait, u64::MAX)
-            {
-                let _nvn = shared.lock_nvn();
-                shared.fail_replay(Trap::InvalidState { message });
+            if let Some(wait) = waiting_on_inputs {
+                let started = std::time::Instant::now();
+                if let Err(message) = wait_for_replay_inputs(wait, u64::MAX) {
+                    let _nvn = shared.lock_nvn();
+                    shared.fail_replay(Trap::InvalidState { message });
+                }
+                input_wait = Some(started.elapsed());
             }
             continue;
         }
@@ -5723,6 +5779,11 @@ impl Worker {
                     match dispatch(&mut self.core) {
                         Ok(()) => {}
                         Err(Trap::MissingBlock { pc }) if self.try_nvn_call(shared, pc) => {}
+                        Err(Trap::MissingBlock { .. })
+                            if std::mem::take(&mut self.retry_replay_call) =>
+                        {
+                            break Err(Trap::HostBoundary);
+                        }
                         Err(Trap::SupervisorCall { number: 0x0b }) if self.quiet_yield() => {}
                         result => break result,
                     }
@@ -6184,6 +6245,12 @@ impl Worker {
         // the queue to drain. Machine calls can have a shorter stopping
         // condition, such as a particular queued present.
         let mut observe = waited.is_some() && !machine_call;
+        // A pool destructor can occupy the only worker eligible to
+        // run a newly ready guest job. Poll for preemption during the
+        // wait, preserving the eight millisecond fallback for a replay
+        // thread that makes no progress.
+        let interruptible = name == Some("nvnMemoryPoolFinalize");
+        let mut stalled = std::time::Duration::ZERO;
         while crate::nvn::Nvn::replay_async()
             && nvn.replay_paused()
             && (settle || !thread)
@@ -6196,7 +6263,12 @@ impl Worker {
                 let before = std::time::Instant::now();
                 // Give a delayed thread a chance to run, then help after
                 // an interval with no progress. Completion wakes us early.
-                let result = shared.observe_replay(&mut nvn, std::time::Duration::from_millis(8));
+                let timeout = if interruptible {
+                    std::time::Duration::from_micros(100)
+                } else {
+                    std::time::Duration::from_millis(8)
+                };
+                let result = shared.observe_replay(&mut nvn, timeout);
                 let after = std::time::Instant::now();
                 crate::timeline::span(
                     self.core.current_thread_id,
@@ -6206,13 +6278,31 @@ impl Worker {
                 );
                 released += after.duration_since(before);
                 match result {
-                    Ok(active) => observe = active,
+                    Ok(true) => stalled = std::time::Duration::ZERO,
+                    Ok(false) => {
+                        stalled += after - before;
+                        observe = stalled < std::time::Duration::from_millis(8);
+                    }
                     Err(trap) => {
                         self.held_failed = Some(Some(trap));
                         return false;
                     }
                 }
                 if shared.stop.load(std::sync::atomic::Ordering::Acquire) {
+                    return false;
+                }
+                // The call has no side effects yet. Leave its thunk as the
+                // saved PC so normal dispatch retries after preemption.
+                if let Some(start) = waited
+                    && interruptible
+                    && nvn.replay_paused()
+                    && self.core.preempt.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    self.retry_replay_call = true;
+                    nvn.note_pool_wait_preemption(start.elapsed());
+                    self.nvn_lock_micros[0] += (locked - asked).as_micros() as u64;
+                    self.nvn_lock_micros[1] +=
+                        locked.elapsed().saturating_sub(released).as_micros() as u64;
                     return false;
                 }
                 continue;
@@ -6269,7 +6359,10 @@ impl Worker {
             for _ in 0..3 {
                 let serial = match sync {
                     Some(sync) => nvn.sync_wait_serial(sync),
-                    None => nvn.read_wait_serial(),
+                    None => {
+                        let regs = &self.core.cpu.regs;
+                        nvn.pool_read_wait_serial(regs[0], regs[1], regs[2])
+                    }
                 };
                 let (serial, marker) = match serial {
                     Ok(Some(target)) => target,
@@ -6572,6 +6665,58 @@ mod tests {
         }
     }
 
+    fn test_worker(core: Core) -> Worker {
+        Worker {
+            core: Box::new(core),
+            synced: 0,
+            active: true,
+            index: 0,
+            held_failed: None,
+            retry_replay_call: false,
+            nvn_call_path: None,
+            lock_free_calls: 0,
+            recorded_calls: 0,
+            nvn_thunks: Vec::new(),
+            nvn_lock_micros: [0; 2],
+            quiet_yields_until: None,
+            lock_free_yields: 0,
+            quiet_run: 0,
+        }
+    }
+
+    #[test]
+    fn preempted_pool_wait_keeps_the_thunk_and_arguments_until_retry() {
+        use crate::nvn::{HostEntry, Nvn};
+        use std::sync::atomic::Ordering;
+        if !Nvn::replay_thread() {
+            return;
+        }
+        let entry = 0x3000;
+        let mut nvn = Nvn::default();
+        let name = "nvnMemoryPoolFinalize";
+        nvn.add_hook(entry, HostEntry::Proc(name));
+        nvn.set_replay_paused_for_test(true);
+        let mut machine = Machine::new(Layout::default(), 100);
+        let mut worker = test_worker(Core::new(machine.memory.view()));
+        worker.core.cpu.pc = entry;
+        worker.core.cpu.regs[0] = 0x2000;
+        worker.core.cpu.regs[30] = 0x4000;
+        let shared = replay_test_state(&mut machine, nvn);
+        worker.core.preempt.store(true, Ordering::Relaxed);
+        assert!(!worker.held_nvn_call(&shared, entry));
+        assert!(std::mem::take(&mut worker.retry_replay_call));
+        assert!(worker.held_failed.is_none());
+        assert_eq!(worker.core.cpu.pc, entry);
+        assert_eq!(worker.core.cpu.regs[0], 0x2000);
+        assert!(!shared.lock_nvn().calls.contains_key(name));
+
+        worker.core.preempt.store(false, Ordering::Relaxed);
+        shared.lock_nvn().set_replay_paused_for_test(false);
+        assert!(worker.held_nvn_call(&shared, entry));
+        assert_eq!(worker.core.cpu.pc, 0x4000);
+        assert_eq!(shared.lock_nvn().calls[name], 1);
+    }
+
     #[test]
     fn stopped_worker_leaves_a_pending_gpu_sync_wait() {
         use crate::nvn::{HostEntry, Nvn};
@@ -6592,21 +6737,7 @@ mod tests {
         shared
             .stop
             .store(true, std::sync::atomic::Ordering::Release);
-        let mut worker = Worker {
-            core: Box::new(core),
-            synced: 0,
-            active: true,
-            index: 0,
-            held_failed: None,
-            nvn_call_path: None,
-            lock_free_calls: 0,
-            recorded_calls: 0,
-            nvn_thunks: Vec::new(),
-            nvn_lock_micros: [0; 2],
-            quiet_yields_until: None,
-            lock_free_yields: 0,
-            quiet_run: 0,
-        };
+        let mut worker = test_worker(core);
         assert!(!worker.held_nvn_call(&shared, entry));
         assert!(worker.held_failed.is_none());
         assert_eq!(worker.core.cpu.regs[0], sync);
@@ -7000,6 +7131,87 @@ mod tests {
     }
 
     #[test]
+    fn idle_yields_share_the_wake_scan_and_resume_once() {
+        let mut m = thread_machine();
+        m.layout.scheduler_slice = 50_000;
+        let main = m.current_thread_id();
+        let handle = mutex_test_child(&mut m, 40, true);
+        let child = m.thread_id_for_handle(handle).unwrap();
+        // Both calls yield before another scan. The second leaves no
+        // runnable thread, so the idle scan must wake both in one pass.
+        for (id, tag) in [(main, 11), (child, 22)] {
+            assert_eq!(m.current_thread_id(), id);
+            m.core.cpu.regs[0] = u64::MAX;
+            m.core.cpu.regs[1] = tag;
+            m.svc(0x0b).unwrap();
+            if id == main {
+                m.finish_block().unwrap();
+            } else {
+                assert!(matches!(
+                    m.finish_block(),
+                    Err(Trap::NoRunnableThreads { .. })
+                ));
+            }
+        }
+        m.core.steps = WAKE_CHECK_INSTRUCTIONS;
+        assert!(m.idle_until_runnable().unwrap());
+        assert_eq!(m.last_wake_check, m.core.steps);
+        assert_eq!(m.synchronization_waits.waiting_count(), 0);
+        let resumed = m.current_thread_id();
+        let other = if resumed == main { child } else { main };
+        assert_eq!(
+            m.core.cpu.regs[..2],
+            [0, if resumed == main { 11 } else { 22 }]
+        );
+        assert!(m.synchronization_waits.pending_return(resumed).is_none());
+        assert!(m.synchronization_waits.pending_return(other).is_some());
+        let cpu = m.prepare_dispatch_cpu(other).unwrap();
+        assert_eq!(cpu.regs[..2], [0, if other == main { 11 } else { 22 }]);
+        assert!(m.synchronization_waits.pending_return(other).is_none());
+        m.core.steps += WAKE_CHECK_INSTRUCTIONS - 1;
+        m.host_ready().unwrap();
+        assert_eq!(m.last_wake_check, WAKE_CHECK_INSTRUCTIONS);
+        m.core.steps += 1;
+        m.host_ready().unwrap();
+        assert_eq!(m.last_wake_check, m.core.steps);
+    }
+
+    #[test]
+    #[ignore = "manual scheduler yield benchmark"]
+    fn scheduler_yield_cost() {
+        for handoff in [false, true] {
+            let mut m = thread_machine();
+            m.core.max_steps = u64::MAX;
+            m.layout.scheduler_slice = 50_000;
+            if handoff {
+                mutex_test_child(&mut m, 40, true);
+            }
+            const CALLS: u64 = 20_000;
+            let mut samples = Vec::new();
+            for pass in 0..10 {
+                let start = std::time::Instant::now();
+                for _ in 0..CALLS {
+                    let prior = m.current_thread_id();
+                    m.core.steps += WAKE_CHECK_INSTRUCTIONS;
+                    m.core.cpu.regs[0] = u64::MAX;
+                    m.svc(0x0b).unwrap();
+                    m.resume_or_idle(|machine| {
+                        machine.finish_block()?;
+                        machine.host_ready()
+                    })
+                    .unwrap();
+                    assert_eq!(m.current_thread_id() != prior, handoff);
+                }
+                if pass > 0 {
+                    samples.push(start.elapsed().as_nanos() / u128::from(CALLS));
+                }
+            }
+            samples.sort_unstable();
+            eprintln!("yield handoff {handoff} ns {}", samples[4]);
+        }
+    }
+
+    #[test]
     #[ignore = "manual processor query benchmark"]
     fn processor_query_cost() {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -7124,6 +7336,89 @@ mod tests {
             assert_eq!(m.core.cpu.regs[0], 0);
         }
         handle
+    }
+
+    fn busy_workers(workers: usize) -> (Machine, u64) {
+        let mut m = thread_machine();
+        m.worker_core = Some(0);
+        m.core_threads.resize(workers, None);
+        m.core_threads[0] = Some(m.current_thread_id());
+        for worker in 1..workers {
+            let handle = mutex_test_child(&mut m, if worker == 1 { 28 } else { 40 }, true);
+            let id = m.real_thread_id_for_handle(handle).unwrap();
+            m.threads
+                .set_affinity(id, worker as i32, 1 << worker)
+                .unwrap();
+            m.core_threads[worker] = Some(id);
+            m.running[worker] = Some(id);
+        }
+        m.preempt_flags = (0..workers).map(|_| Default::default()).collect();
+        m.preempt_stops = (0..workers).map(|_| Default::default()).collect();
+        let handle = mutex_test_child(&mut m, 28, true);
+        let waiting = m.real_thread_id_for_handle(handle).unwrap();
+        (m, waiting)
+    }
+
+    #[test]
+    fn preemption_targets_only_eligible_lower_priority_workers() {
+        use std::sync::atomic::Ordering::Relaxed;
+        for workers in 2..=APPLICATION_CORE_COUNT {
+            let (mut m, waiting) = busy_workers(workers);
+            for mask in 1..=APPLICATION_CORES + 1 {
+                m.threads.set_affinity(waiting, -1, mask).unwrap();
+                for (flag, stop) in m.preempt_flags.iter().zip(&m.preempt_stops) {
+                    flag.store(false, Relaxed);
+                    stop.store(123, Relaxed);
+                }
+                let eligible = if mask > APPLICATION_CORES {
+                    APPLICATION_CORES
+                } else {
+                    mask
+                };
+                let before = m.preemptions;
+                for _ in 0..2 {
+                    assert_eq!(m.request_preemptions().0, eligible);
+                    let mut count = 0;
+                    for worker in 0..workers {
+                        let wanted =
+                            worker > 1 && m.worker_guest_cores(worker as u8) & eligible != 0;
+                        assert_eq!(m.preempt_flags[worker].load(Relaxed), wanted);
+                        assert_eq!(
+                            m.preempt_stops[worker].load(Relaxed),
+                            if wanted { 0 } else { 123 }
+                        );
+                        count += u64::from(wanted);
+                    }
+                    assert_eq!(m.preemptions - before, count);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual busy worker scheduling benchmark"]
+    fn busy_worker_scheduling_cost() {
+        let (mut m, waiting) = busy_workers(APPLICATION_CORE_COUNT);
+        for mask in [4, 56, APPLICATION_CORES] {
+            m.threads.set_affinity(waiting, -1, mask).unwrap();
+            for clear in [false, true] {
+                let mut times = Vec::new();
+                for _ in 0..11 {
+                    let start = std::time::Instant::now();
+                    for _ in 0..20_000 {
+                        if clear {
+                            for flag in &m.preempt_flags {
+                                flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        assert_eq!(std::hint::black_box(&mut m).request_preemptions().0, mask);
+                    }
+                    times.push(start.elapsed().as_nanos() / 20_000);
+                }
+                times.sort_unstable();
+                println!("mask {mask} clear {clear} ns {}", times[5]);
+            }
+        }
     }
 
     #[test]

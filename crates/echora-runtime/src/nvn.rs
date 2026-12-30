@@ -911,9 +911,6 @@ pub struct Nvn {
     /// Texture addresses also depend on the current memory pools and mappings.
     #[serde(skip)]
     storage_memo: std::cell::RefCell<StorageMemo>,
-    /// Each recording command buffer's recording (see `Recorder`).
-    #[serde(skip)]
-    recording: Recordings,
     /// Initialized command buffers (see `CommandBufferObject`).
     #[serde(skip)]
     command_buffers: CommandBuffers,
@@ -1524,6 +1521,9 @@ pub struct RenderState {
     pub roots: [Vec<[u32; 64]>; 2],
     /// Decoded raster state follows the queue across switches and replays.
     raster: gpu::RasterBindings,
+    /// Decoded immutable snapshots for this queue. Buffer addresses and
+    /// lengths remain live in bound_vertices.
+    vertex_layout: Option<std::sync::Arc<gpu::ParsedVertexState>>,
     /// Original bindings are also available to diagnostic command dumps.
     pub state: FastMap<&'static str, Command>,
     descriptor_epoch: Option<u64>,
@@ -2076,27 +2076,54 @@ impl CommandLists {
         this: u64,
         place: Option<u64>,
         commands: Vec<Command>,
-        present: u64,
-    ) -> (u64, std::sync::Arc<Vec<Command>>) {
+        logged_present: Option<u64>,
+    ) -> (u64, Option<std::sync::Arc<Vec<Command>>>) {
         self.next_command_handle += 1;
         let handle = 0x4e56_0000_0000_0000
             | place.map_or(self.next_command_handle, |place| {
                 0x8000_0000_0000 | (place & 0x7fff_ffff_ffff)
             });
-        // The list recorded there before is replaced.
-        self.archived_lists.remove(&handle);
-        if let Some(old) = self.remove_command_list(handle) {
-            release_list(old.commands);
-        }
+        // The recorder needs only the handle. Clone a reference for the
+        // NVN path's diagnostics before any trimming can archive the list.
+        let retain = |list: &CommandList| logged_present.map(|_| list.commands.clone());
         self.list_recorders.insert(handle, this);
         self.command_list_clock += 1;
         self.command_list_commands += commands.len();
-        let list = self
-            .command_list_use
-            .record(handle, commands, self.command_list_clock);
-        let commands = list.commands.clone();
-        self.command_lists.insert(handle, list);
-        self.trim_command_lists(COMMAND_LIST_LIMIT, command_limit(), present);
+        let commands = match self.command_lists.entry(handle) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let list = entry.get_mut();
+                self.command_list_commands -= list.commands.len();
+                self.command_list_use.unlink(list.position);
+                list.small = commands.len() <= SMALL_COMMAND_LIST;
+                list.submissions = 0;
+                // A queued submission must keep its original commands.
+                // Only recycle an unshared, cheap-to-drop allocation.
+                if plain_list(&list.commands)
+                    && let Some(slot) = std::sync::Arc::get_mut(&mut list.commands)
+                {
+                    *slot = commands;
+                } else {
+                    release_list(std::mem::replace(
+                        &mut list.commands,
+                        std::sync::Arc::new(commands),
+                    ));
+                }
+                self.command_list_use.append(list, self.command_list_clock);
+                retain(list)
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.archived_lists.remove(&handle);
+                let list = self
+                    .command_list_use
+                    .record(handle, commands, self.command_list_clock);
+                retain(entry.insert(list))
+            }
+        };
+        self.trim_command_lists(
+            COMMAND_LIST_LIMIT,
+            command_limit(),
+            logged_present.unwrap_or(0),
+        );
         (handle, commands)
     }
 
@@ -2394,17 +2421,11 @@ impl BagShards {
 #[derive(Debug, Default)]
 pub struct Recording {
     commands: Vec<Command>,
-    /// Set by EndRecording: a recorder's cached handle to it is stale.
-    ended: bool,
     command_memory: u64,
     /// Control chunk address and used bytes when recording began.
     control_start: (u64, u64),
     copy_strides: [u64; 2],
 }
-
-/// Recordings by command buffer.
-type RecordingMap = std::sync::RwLock<FastMap<u64, std::sync::Arc<std::sync::Mutex<Recording>>>>;
-type Recordings = std::sync::Arc<RecordingMap>;
 
 /// One kind of a command buffer's memory (command or control) as its
 /// management calls track it: the last chunk added, its size and the
@@ -2437,16 +2458,30 @@ impl CommandMemory {
 pub struct CommandBufferObject {
     /// Command memory, then control memory.
     memory: [CommandMemory; 2],
-    /// Properties its other setters stored (MemoryCallback,
-    /// MemoryCallbackData, DebugLabel, RecordingMode...), by name.
+    /// Callback and callback data are set on most short-lived buffers.
+    callbacks: [Option<Args>; 2],
     properties: BTreeMap<&'static str, Args>,
     /// SetCopyRowStride's and SetCopyImageStride's arguments.
     copy_strides: [Option<Args>; 2],
+    /// Present only between BeginRecording and EndRecording. Commands
+    /// and management calls serialize on this buffer's own lock.
+    recording: Option<Recording>,
     /// Set by Finalize: a handle to it someone still holds is stale.
     finalized: bool,
 }
 
 impl CommandBufferObject {
+    /// Account for commands since the last management call before reading
+    /// or replacing the current chunk.
+    fn fold(&mut self) {
+        if let Some(recording) = &mut self.recording {
+            let used = std::mem::take(&mut recording.command_memory);
+            if used != 0 {
+                self.memory[0].use_bytes(used);
+            }
+        }
+    }
+
     /// The value its generic getter (nvnCommandBufferGet<Prop>) returns for
     /// `property`, under the names it had as an object property.
     fn property(&self, property: &str) -> Option<Args> {
@@ -2468,7 +2503,11 @@ impl CommandBufferObject {
         if let Some(slot) = COPY_STRIDE_KEYS.iter().position(|key| *key == property) {
             return self.copy_strides[slot];
         }
-        self.properties.get(property).copied()
+        match property {
+            "MemoryCallback" => self.callbacks[0],
+            "MemoryCallbackData" => self.callbacks[1],
+            _ => self.properties.get(property).copied(),
+        }
     }
 }
 
@@ -2477,13 +2516,12 @@ type CommandBufferEntry = std::sync::Arc<std::sync::Mutex<CommandBufferObject>>;
 type CommandBufferMap = std::sync::RwLock<FastMap<u64, CommandBufferEntry>>;
 type CommandBuffers = std::sync::Arc<CommandBufferMap>;
 
-/// What the command buffer objects, the recordings and the registry let a
+/// What the command buffer objects and the registry let a
 /// management call see: the parts of the NVN state that
 /// `command_buffer_call` needs, all shared.
 #[derive(Clone, Copy)]
 struct CommandBufferState<'a> {
     buffers: &'a CommandBufferMap,
-    recordings: &'a RecordingMap,
     registry: &'a std::sync::RwLock<Registry>,
 }
 
@@ -2502,27 +2540,19 @@ impl CommandBufferState<'_> {
         this: u64,
         lists: &SharedCommandLists,
         logged_present: Option<u64>,
-    ) -> Result<(u64, std::sync::Arc<Vec<Command>>), String> {
+    ) -> Result<(u64, Option<std::sync::Arc<Vec<Command>>>), String> {
         // Recording needs an initialized buffer (Finalize ends it).
         let buffer = self
             .buffer(this)
             .map_err(|_| "command buffer is not recording")?;
         let mut object = CommandBufferState::live(&buffer, this)?;
-        let recording = write_shared(self.recordings)
-            .remove(&this)
+        object.fold();
+        let recording = object
+            .recording
+            .take()
             .ok_or("command buffer is not recording")?;
-        let (commands, (start_chunk, start_used)) = {
-            let mut recording = lock_shared(&recording);
-            recording.ended = true;
-            // Fold the same command bytes whose list we are publishing.
-            if recording.command_memory != 0 {
-                object.memory[0].use_bytes(recording.command_memory);
-            }
-            (
-                std::mem::take(&mut recording.commands),
-                recording.control_start,
-            )
-        };
+        let commands = recording.commands;
+        let (start_chunk, start_used) = recording.control_start;
         if !commands.is_empty() {
             object.memory[1].use_bytes(CONTROL_MEMORY_PER_LIST);
         }
@@ -2546,7 +2576,7 @@ impl CommandBufferState<'_> {
         if logged_present.is_none() {
             lists.recorder_publications += 1;
         }
-        Ok(lists.publish(this, place, commands, logged_present.unwrap_or(0)))
+        Ok(lists.publish(this, place, commands, logged_present))
     }
 
     /// The command buffer at `address`, if initialized.
@@ -2569,18 +2599,6 @@ impl CommandBufferState<'_> {
             .get(&address)
             .cloned()
             .ok_or_else(|| format!("CommandBuffer {address:#x} is not initialized"))
-    }
-
-    /// Fold the command memory a recording on `buffer` used so far into
-    /// its object (before a management call reads or resets it).
-    fn fold(&self, address: u64, object: &mut CommandBufferObject) {
-        let recording = read_shared(self.recordings).get(&address).cloned();
-        if let Some(recording) = recording {
-            let used = std::mem::take(&mut lock_shared(&recording).command_memory);
-            if used != 0 {
-                object.memory[0].use_bytes(used);
-            }
-        }
     }
 }
 
@@ -2657,12 +2675,12 @@ fn command_buffer_call(
             let buffer = buffers
                 .remove(&this)
                 .ok_or_else(|| invalid(format!("CommandBuffer {this:#x} is not initialized")))?;
-            lock_shared(&buffer).finalized = true;
-            write_shared(state.registry).objects.remove(&this);
-            if let Some(recording) = write_shared(state.recordings).remove(&this) {
-                // A recorder's cached handle to it is stale now.
-                lock_shared(&recording).ended = true;
+            {
+                let mut object = lock_shared(&buffer);
+                object.finalized = true;
+                object.recording = None;
             }
+            write_shared(state.registry).objects.remove(&this);
             Ok(true)
         }
         // AddCommandMemory(cmd, pool, offset, size) and
@@ -2681,7 +2699,7 @@ fn command_buffer_call(
                 (1, x[2], [x[1], x[2], 0, 0])
             };
             let mut object = CommandBufferState::live(&buffer, this).map_err(invalid)?;
-            state.fold(this, &mut object);
+            object.fold();
             // Lists recorded into memory this overlaps are kept: the
             // application calls lists whose memory the host's model says it
             // added again (the host's used amounts are not the driver's, so
@@ -2703,7 +2721,7 @@ fn command_buffer_call(
         | "GetControlMemoryUsed" => {
             let buffer = state.buffer(this).map_err(invalid)?;
             let mut object = CommandBufferState::live(&buffer, this).map_err(invalid)?;
-            state.fold(this, &mut object);
+            object.fold();
             let memory = object.memory[usize::from(rest.starts_with("GetControl"))];
             let size = memory.size.unwrap_or(0);
             let used = memory.used.unwrap_or(0);
@@ -2728,9 +2746,15 @@ fn command_buffer_call(
         | "SetRecordingMode" => {
             let buffer = state.buffer(this).map_err(invalid)?;
             let mut object = CommandBufferState::live(&buffer, this).map_err(invalid)?;
-            state.fold(this, &mut object);
-            let property = intern(&rest["Set".len()..]);
-            object.properties.insert(property, args);
+            object.fold();
+            match rest {
+                "SetMemoryCallback" => object.callbacks[0] = Some(args),
+                "SetMemoryCallbackData" => object.callbacks[1] = Some(args),
+                _ => {
+                    let property = intern(&rest["Set".len()..]);
+                    object.properties.insert(property, args);
+                }
+            }
             Ok(true)
         }
         // Copy strides belong to the command buffer. Both copies snapshot
@@ -2739,20 +2763,20 @@ fn command_buffer_call(
             let slot = usize::from(rest.ends_with("ImageStride"));
             let buffer = state.buffer(this).map_err(invalid)?;
             let mut object = CommandBufferState::live(&buffer, this).map_err(invalid)?;
-            state.fold(this, &mut object);
+            object.fold();
             if rest.starts_with("Get") {
                 core.cpu.regs[0] = object.copy_strides[slot].map_or(0, |stride| stride.x[0]);
             } else {
                 object.copy_strides[slot] = Some(args);
-                if let Some(recording) = read_shared(state.recordings).get(&this) {
-                    lock_shared(recording).copy_strides[slot] = x[1];
+                if let Some(recording) = &mut object.recording {
+                    recording.copy_strides[slot] = x[1];
                 }
             }
             Ok(true)
         }
         "BeginRecording" => {
             let buffer = state.buffer(this).map_err(invalid)?;
-            let object = CommandBufferState::live(&buffer, this).map_err(invalid)?;
+            let mut object = CommandBufferState::live(&buffer, this).map_err(invalid)?;
             let control = object.memory[1];
             let control_start = (
                 control.chunk.map_or(0, |chunk| chunk[0]),
@@ -2761,20 +2785,20 @@ fn command_buffer_call(
             let copy_strides = object
                 .copy_strides
                 .map(|stride| stride.map_or(0, |stride| stride.x[0]));
-            let mut recordings = write_shared(state.recordings);
-            let std::collections::hash_map::Entry::Vacant(slot) = recordings.entry(this) else {
+            if object.recording.is_some() {
                 return Err(invalid("command buffer is already recording".into()));
-            };
-            slot.insert(std::sync::Arc::new(std::sync::Mutex::new(Recording {
+            }
+            object.recording = Some(Recording {
                 control_start,
                 copy_strides,
                 ..Recording::default()
-            })));
+            });
             Ok(true)
         }
         "IsRecording" => {
-            state.buffer(this).map_err(invalid)?;
-            core.cpu.regs[0] = u64::from(read_shared(state.recordings).contains_key(&this));
+            let buffer = state.buffer(this).map_err(invalid)?;
+            let object = CommandBufferState::live(&buffer, this).map_err(invalid)?;
+            core.cpu.regs[0] = u64::from(object.recording.is_some());
             Ok(true)
         }
         // Generic getters: what the matching setter stored.
@@ -2786,7 +2810,7 @@ fn command_buffer_call(
                 return Ok(false);
             };
             let mut object = CommandBufferState::live(&buffer, this).map_err(invalid)?;
-            state.fold(this, &mut object);
+            object.fold();
             let Some(value) = object.property(property) else {
                 return Ok(false);
             };
@@ -2820,7 +2844,6 @@ fn lock_shared<T>(lock: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct Recorder {
     lists: SharedCommandLists,
     bags: Bags,
-    recordings: Recordings,
     command_buffers: CommandBuffers,
     registry: SharedRegistry,
 }
@@ -2929,7 +2952,10 @@ pub fn front_call(name: &str) -> bool {
 #[derive(Clone, Copy)]
 pub(crate) enum RecordedCall<'a> {
     /// A command on a recording buffer.
-    Command(&'a str),
+    Command {
+        rest: &'a str,
+        registers_only: bool,
+    },
     EndRecording,
     /// A command buffer management call made on the buffer's own state
     /// (`command_buffer_call`).
@@ -2956,7 +2982,23 @@ impl<'a> RecordedCall<'a> {
         if command_buffer_unlocked(rest) {
             return Some(Self::Management(rest));
         }
-        Some(Self::Command(rest))
+        // These calls never dereference guest pointers at record time.
+        // Classify once when the worker caches the thunk. New operations
+        // default to the full capture and state snapshot path.
+        let registers_only = SlotBinding::decode(rest).is_some()
+            || matches!(
+                rest,
+                "BindProgram"
+                    | "SetScissor"
+                    | "DrawArrays"
+                    | "DrawElements"
+                    | "DrawArraysInstanced"
+                    | "DrawElementsInstanced"
+            );
+        Some(Self::Command {
+            rest,
+            registers_only,
+        })
     }
 
     fn front(name: &'a str) -> Option<Self> {
@@ -3013,7 +3055,10 @@ impl Recorder {
         core: &mut Guest,
     ) -> Result<bool, Trap> {
         match call {
-            RecordedCall::Command(rest) => self.record_known(name, rest, core),
+            RecordedCall::Command {
+                rest,
+                registers_only,
+            } => self.record_known(name, rest, registers_only, core),
             RecordedCall::EndRecording => {
                 call_watch(name, core);
                 let this = core.cpu.regs[0];
@@ -3046,7 +3091,6 @@ impl Recorder {
     fn command_buffer_state(&self) -> CommandBufferState<'_> {
         CommandBufferState {
             buffers: &self.command_buffers,
-            recordings: &self.recordings,
             registry: &self.registry,
         }
     }
@@ -3150,26 +3194,36 @@ impl Recorder {
         self.call(name, call, core)
     }
 
-    fn record_known(&self, name: &'static str, rest: &str, core: &mut Guest) -> Result<bool, Trap> {
+    fn record_known(
+        &self,
+        name: &'static str,
+        rest: &str,
+        registers_only: bool,
+        core: &mut Guest,
+    ) -> Result<bool, Trap> {
         let this = core.cpu.regs[0];
-        // The command buffer this thread recorded into last, kept so most
-        // commands skip the shared map's lock; a recording that ended
-        // (EndRecording marks it) is looked up again.
-        struct CachedRecording {
-            owner: std::sync::Weak<RecordingMap>,
+        // A cached buffer stays valid across recordings. Finalize clears
+        // its recording before a replacement can claim the address.
+        struct CachedBuffer {
+            owner: std::sync::Weak<CommandBufferMap>,
             address: u64,
-            recording: std::sync::Arc<std::sync::Mutex<Recording>>,
+            buffer: CommandBufferEntry,
         }
         thread_local! {
-            static LAST: std::cell::RefCell<Option<CachedRecording>> =
+            static LAST: std::cell::RefCell<Option<CachedBuffer>> =
                 const { std::cell::RefCell::new(None) };
         }
-        let mut record = |recording: &std::sync::Mutex<Recording>| -> Result<bool, Trap> {
-            let mut recording = lock_shared(recording);
-            if recording.ended {
+        let mut record = |buffer: &CommandBufferEntry| -> Result<bool, Trap> {
+            let mut object = lock_shared(buffer);
+            let Some(recording) = object.recording.as_mut() else {
                 return Ok(false);
+            };
+            if registers_only && debug_var_os("ECHORA_RECORD_LOG").is_none() {
+                call_watch(name, core);
+                recording.push(Command::registers(name, core.cpu));
+            } else {
+                record_command(name, rest, core, &self.bags, recording, None)?;
             }
-            record_command(name, rest, core, &self.bags, &mut recording, None)?;
             Ok(true)
         };
         if LAST.with(|last| {
@@ -3177,22 +3231,22 @@ impl Recorder {
                 .as_ref()
                 .filter(|cached| {
                     cached.address == this
-                        && cached.owner.as_ptr() == std::sync::Arc::as_ptr(&self.recordings)
+                        && cached.owner.as_ptr() == std::sync::Arc::as_ptr(&self.command_buffers)
                 })
-                .map_or(Ok(false), |cached| record(&cached.recording))
+                .map_or(Ok(false), |cached| record(&cached.buffer))
         })? {
             return Ok(true);
         }
-        let Some(recording) = read_shared(&self.recordings).get(&this).cloned() else {
+        let Some(buffer) = read_shared(&self.command_buffers).get(&this).cloned() else {
             return Ok(false);
         };
-        let recorded = record(&recording)?;
+        let recorded = record(&buffer)?;
         if recorded {
             LAST.with(|last| {
-                *last.borrow_mut() = Some(CachedRecording {
-                    owner: std::sync::Arc::downgrade(&self.recordings),
+                *last.borrow_mut() = Some(CachedBuffer {
+                    owner: std::sync::Arc::downgrade(&self.command_buffers),
                     address: this,
-                    recording,
+                    buffer,
                 });
             });
         }
@@ -4291,6 +4345,13 @@ impl Nvn {
                         backend.stat("stat: pool flush bytes", x[2]);
                     }
                     self.gpu_invalidate(start..start + x[2], None);
+                } else if self.pool_read_disjoint(this, x[1], x[2]) {
+                    // Recheck under the lock after replay had a chance to
+                    // submit more work. Transfers and storage still resolve.
+                    if let Some(backend) = self.gpu.as_mut() {
+                        backend.stat("stat: pool reads disjoint from pending page-table writes", 1);
+                    }
+                    self.resolve_storage(core, Some(start..start + x[2])).map_err(invalid)?;
                 } else if let Err(message) = self.resolve_gpu_written(core, start..start + x[2]) {
                     // The CPU is about to read the range: GPU results in it
                     // come back first, stores programs made through the
@@ -4405,6 +4466,7 @@ impl Nvn {
                 let (handle, commands) = self.command_buffer_state().end_recording(
                     this, &self.lists, Some(self.presented_frames),
                 ).map_err(invalid)?;
+                let commands = commands.expect("the NVN path retains the published list");
                 // Only in a sequenced present: lists are recorded by the
                 // dozen per frame.
                 if debug_var_os("ECHORA_GPU_FLOW").is_some() && self.sequencing() {
@@ -5291,23 +5353,23 @@ impl Nvn {
         // Calls on a recording command buffer are recorded for execution at
         // submission, with any data NVN reads through pointers captured now.
         if let Some(rest) = name.strip_prefix("nvnCommandBuffer") {
-            let recording = (!COMMAND_BUFFER_MANAGEMENT.contains(&rest))
-                .then(|| read_shared(&self.recording).get(&this).cloned())
+            let buffer = (!COMMAND_BUFFER_MANAGEMENT.contains(&rest))
+                .then(|| read_shared(&self.command_buffers).get(&this).cloned())
                 .flatten();
-            if let Some(recording) = recording {
+            if let Some(mut object) = buffer.as_ref().map(|buffer| lock_shared(buffer))
+                && let Some(recording) = &mut object.recording
+            {
                 let mut notes = Vec::new();
                 let flow = debug_var_os("ECHORA_GPU_FLOW").is_some();
-                {
-                    let mut recording = lock_shared(&recording);
-                    record_command(
-                        intern(name),
-                        rest,
-                        core,
-                        &self.bags,
-                        &mut recording,
-                        flow.then_some(&mut notes),
-                    )?;
-                }
+                record_command(
+                    intern(name),
+                    rest,
+                    core,
+                    &self.bags,
+                    recording,
+                    flow.then_some(&mut notes),
+                )?;
+                drop(object);
                 for note in notes {
                     self.gpu_note(note);
                 }
@@ -5665,6 +5727,27 @@ impl Nvn {
     pub fn read_wait_serial(&mut self) -> Result<Option<(u64, u64)>, Trap> {
         self.gpu_read_wait_serial()
             .map_err(|message| Trap::InvalidState { message })
+    }
+
+    /// Narrow the pre-wait with the arguments to InvalidateMappedRange.
+    pub(crate) fn pool_read_wait_serial(
+        &mut self,
+        pool: u64,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<(u64, u64)>, Trap> {
+        if let Some(writer) = self.earlier_pool_writer(pool, offset, length) {
+            if writer <= self.gpu_completed_serial() {
+                return Ok(None);
+            }
+            // A strictly earlier submission is already queued. The latest
+            // observable marker belongs to later work. Use the writer's fence.
+            if let Some(backend) = self.gpu.as_mut() {
+                backend.stat("stat: pool reads waiting for an earlier writer", 1);
+            }
+            return Ok(Some((writer, 0)));
+        }
+        self.read_wait_serial()
     }
 
     /// With a replay thread, before nvnSyncWait on `sync`: the submission
@@ -6084,6 +6167,23 @@ impl Nvn {
         *ON.get_or_init(|| std::env::var_os("ECHORA_REPLAY_INLINE").is_none())
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_replay_paused_for_test(&mut self, paused: bool) {
+        self.replay_paused = paused;
+    }
+
+    /// Charge only time actually waiting. The resumed call may find
+    /// replay already finished and never enter the wait loop again.
+    pub(crate) fn note_pool_wait_preemption(&mut self, time: std::time::Duration) {
+        if let Some(backend) = self.gpu.as_mut() {
+            backend.stat("stat: pool wait preemptions", 1);
+            backend.stat(
+                "stat: replay finished us for nvnMemoryPoolFinalize",
+                time.as_micros() as u64,
+            );
+        }
+    }
+
     /// A call (`name`) waited for a replay to finish before it ran.
     pub fn note_replay_wait(&mut self, name: &str, time: std::time::Duration) {
         thread_local! {
@@ -6134,6 +6234,17 @@ impl Nvn {
     pub fn note_replay_thread_wait(&mut self, time: std::time::Duration) {
         if let Some(backend) = self.gpu.as_mut() {
             backend.replay_lock_wait += time;
+        }
+    }
+
+    /// Time outside the NVN lock waiting for a GPU input. Charge it
+    /// when replay next acquires the lock, separately from lock contention.
+    pub(crate) fn note_replay_input_wait(&mut self, time: std::time::Duration) {
+        if let Some(backend) = self.gpu.as_mut() {
+            backend.stat(
+                "stat: replay thread ns waiting for inputs",
+                time.as_nanos() as u64,
+            );
         }
     }
 
@@ -6240,7 +6351,19 @@ impl Nvn {
     }
 
     fn run_queue_work(&mut self, queue: u64, core: &mut Guest, force: bool) -> Result<bool, Trap> {
-        let result = self.replay_queue_work(queue, core, force);
+        // Replay owns the NVN lock until this slice ends. Borrow commands
+        // directly from a local queue, including across calls that update
+        // the render state. Restore the cursor on waits, yields and errors.
+        let Some(pending) = self.pending.get_mut(&queue) else {
+            return Ok(false);
+        };
+        let mut work = std::mem::take(pending);
+        let result = self.replay_queue_work(queue, core, force, &mut work);
+        let pending = self.pending.entry(queue).or_default();
+        if !pending.is_empty() {
+            work.append(pending);
+        }
+        *pending = work;
         self.replayed_submission = 0;
         result
     }
@@ -6250,6 +6373,7 @@ impl Nvn {
         queue: u64,
         core: &mut Guest,
         force: bool,
+        work: &mut std::collections::VecDeque<QueueItem>,
     ) -> Result<bool, Trap> {
         let mut progressed = false;
         // Replay overrides are installed between requests. A present
@@ -6259,11 +6383,7 @@ impl Nvn {
             && !observe.readback_log
             && !observe.capture_frame
             && !observe.command_log;
-        let mut replayed_list: Option<std::sync::Arc<Vec<Command>>> = None;
         loop {
-            let Some(work) = self.pending.get_mut(&queue) else {
-                return Ok(progressed);
-            };
             let Some(item) = work.front_mut() else {
                 return Ok(progressed);
             };
@@ -6310,15 +6430,6 @@ impl Nvn {
                         progressed = true;
                         continue;
                     }
-                    // Keep a single reference while replaying this list,
-                    // including across calls that mutate NVN state.
-                    if replayed_list
-                        .as_ref()
-                        .is_none_or(|held| !std::sync::Arc::ptr_eq(held, commands))
-                    {
-                        replayed_list = Some(commands.clone());
-                    }
-                    let command = &replayed_list.as_ref().unwrap()[*next];
                     if rest == "WaitEvent" {
                         if !self.event_wait_holds(command, core)? {
                             if !force {
@@ -6331,11 +6442,7 @@ impl Nvn {
                                 .entry("WaitEvent unsatisfied".into())
                                 .or_default() += 1;
                         }
-                        if let QueueItem::List { next, .. } =
-                            self.pending.get_mut(&queue).unwrap().front_mut().unwrap()
-                        {
-                            *next += 1;
-                        }
+                        *next += 1;
                         self.resume_descriptor_visibility();
                         progressed = true;
                         continue;
@@ -6343,10 +6450,15 @@ impl Nvn {
                     if !force
                         && self.replay_budget.is_some()
                         && (rest.starts_with("Draw")
-                            || matches!(rest, "SetRenderEnableConditional" | "ClearBuffer"))
+                            || matches!(
+                                rest,
+                                "SetRenderEnableConditional"
+                                    | "ClearBuffer"
+                                    | "UpdateUniformBuffer"
+                            ))
                         && Self::replay_thread()
                         && self.gpu.as_ref().is_some_and(|backend| {
-                            if rest == "ClearBuffer" {
+                            if matches!(rest, "ClearBuffer" | "UpdateUniformBuffer") {
                                 backend.has_pending_queue_reads()
                             } else {
                                 backend.has_pending_mapped_writes()
@@ -6363,18 +6475,16 @@ impl Nvn {
                             self.replay_waiting_on_inputs = Some(wait);
                             return Ok(progressed);
                         }
-                        if let QueueItem::List { next, .. } =
-                            self.pending.get_mut(&queue).unwrap().front_mut().unwrap()
-                        {
-                            *next += 1;
-                        }
-                    } else {
-                        *next += 1;
                     }
+                    *next += 1;
                     progressed = true;
                     if matches!(rest, "CallCommands" | "CopyCommands") {
                         // The called lists run next, in order, ahead of
                         // the rest of this one (their waits block too).
+                        // Only nested calls can grow the deque, invalidating
+                        // the borrowed command. Hold the caller across pushes.
+                        let caller = commands.clone();
+                        let command = &caller[*next - 1];
                         let shared_lists = self.lists.clone();
                         let mut lists = shared_lists.lock();
                         for handle in command.captured.iter().rev() {
@@ -6388,14 +6498,12 @@ impl Nvn {
                                             self.presented_frames
                                         );
                                     }
-                                    self.pending.get_mut(&queue).unwrap().push_front(
-                                        QueueItem::List {
-                                            commands: list,
-                                            next: 0,
-                                            descriptor_epoch,
-                                            submission,
-                                        },
-                                    );
+                                    work.push_front(QueueItem::List {
+                                        commands: list,
+                                        next: 0,
+                                        descriptor_epoch,
+                                        submission,
+                                    });
                                 }
                                 None => self.note_stale(*handle, "queued call"),
                             }
@@ -6413,13 +6521,13 @@ impl Nvn {
                 }
                 QueueItem::Fence { sync, args } => {
                     let (sync, args) = (*sync, *args);
-                    self.pending.get_mut(&queue).unwrap().pop_front();
+                    work.pop_front();
                     self.signal_sync(sync, args);
                     progressed = true;
                 }
                 QueueItem::Present { texture } => {
                     let texture = *texture;
-                    self.pending.get_mut(&queue).unwrap().pop_front();
+                    work.pop_front();
                     self.present_frame(core, queue, texture)?;
                     progressed = true;
                 }
@@ -6429,7 +6537,8 @@ impl Nvn {
                         .objects
                         .get(&sync)
                         .is_some_and(|object| object.state.contains_key("Signaled"));
-                    if !signaled && !self.sync_fence_pending(sync) {
+                    if !signaled && !self.sync_fence_pending(sync)
+                        && !work.iter().any(|item| matches!(item, QueueItem::Fence { sync: fenced, .. } if *fenced == sync)) {
                         // No queue will signal it: waiting would never end.
                         return Err(Trap::UnsupportedService {
                             pc: core.cpu.pc,
@@ -6445,7 +6554,7 @@ impl Nvn {
                     if !signaled {
                         *self.forced_waits.entry("WaitSync".into()).or_default() += 1;
                     }
-                    self.pending.get_mut(&queue).unwrap().pop_front();
+                    work.pop_front();
                     self.resume_descriptor_visibility();
                     progressed = true;
                 }
@@ -6817,7 +6926,9 @@ impl Nvn {
                 ]);
             }
             "BindVertexAttribState" | "BindVertexStreamState" => {
-                replace_snapshot(&mut self.render.state, rest, command);
+                if replace_snapshot(&mut self.render.state, rest, command) {
+                    self.render.vertex_layout = None;
+                }
             }
             "BindPolygonState"
             | "BindDepthStencilState"
@@ -7821,11 +7932,8 @@ impl Nvn {
                 // UpdateUniformBuffer: the data captured at record time is
                 // written into the buffer when the command runs.
                 if rest == "UpdateUniformBuffer" {
-                    let (offset, size) = (command.x[3], command.x[4]);
-                    let address = command.x[1]
-                        .checked_add(offset)
-                        .ok_or_else(|| stop("uniform update address overflow".into()))?;
-                    let guest = self.gpu_to_guest(address, size).map_err(stop)?;
+                    let (address, range) = self.uniform_update_range(command).map_err(stop)?;
+                    let size = command.x[4];
                     // Captured words already have guest byte order on little-endian
                     // hosts. Exclude any padding in the final word.
                     #[cfg(target_endian = "little")]
@@ -7839,13 +7947,13 @@ impl Nvn {
                     let bytes = bytemuck::cast_slice::<u64, u8>(words)
                         .get(..size as usize)
                         .ok_or_else(|| stop("truncated uniform update".into()))?;
-                    self.wait_for_queue_reads(
-                        "stat: queued read waits before uniform update",
-                        guest..guest + size,
-                    )
-                    .map_err(stop)?;
-                    core.memory.write(guest, bytes)?;
-                    self.gpu_invalidate(guest..guest + size, None);
+                    if !self
+                        .queue_uniform_update(core, address, range.clone(), bytes)
+                        .map_err(stop)?
+                    {
+                        core.memory.write(range.start, bytes)?;
+                    }
+                    self.gpu_invalidate(range, None);
                     return Ok(());
                 }
                 if rest == "SignalEvent" {
@@ -8780,6 +8888,23 @@ impl Nvn {
             })
     }
 
+    /// Resolve again on replay resumption because the pool mapping may
+    /// have changed while the NVN lock was released.
+    fn uniform_update_range(
+        &self,
+        command: &Command,
+    ) -> Result<(u64, std::ops::Range<u64>), String> {
+        let address = command.x[1]
+            .checked_add(command.x[3])
+            .ok_or_else(|| "uniform update address overflow".to_owned())?;
+        let size = command.x[4];
+        let guest = self.gpu_to_guest(address, size)?;
+        let end = guest
+            .checked_add(size)
+            .ok_or_else(|| "uniform update destination overflow".to_owned())?;
+        Ok((address, guest..end))
+    }
+
     /// Guest address of `size` bytes at GPU address `address`: the memory
     /// pool whose GPU range holds them, at the same offset in its storage.
     fn gpu_to_guest(&self, address: u64, size: u64) -> Result<u64, String> {
@@ -8989,7 +9114,6 @@ impl Nvn {
     fn command_buffer_state(&self) -> CommandBufferState<'_> {
         CommandBufferState {
             buffers: &self.command_buffers,
-            recordings: &self.recording,
             registry: &self.registry,
         }
     }
@@ -8998,7 +9122,6 @@ impl Nvn {
         Recorder {
             lists: self.lists.clone(),
             bags: self.bags.clone(),
-            recordings: self.recording.clone(),
             command_buffers: self.command_buffers.clone(),
             registry: self.registry.clone(),
         }
@@ -10408,6 +10531,25 @@ fn call_watch(name: &str, core: &Guest) {
     watch.last = Some(bytes);
 }
 
+impl Command {
+    fn registers(name: &'static str, cpu: &Cpu) -> Self {
+        Self {
+            name,
+            x: std::array::from_fn(|index| cpu.regs[index]),
+            v: std::array::from_fn(|index| cpu.vectors[index] as u64),
+            captured: Vec::new(),
+            states: Default::default(),
+        }
+    }
+}
+
+impl Recording {
+    fn push(&mut self, command: Command) {
+        self.commands.push(command);
+        self.command_memory += COMMAND_MEMORY_PER_COMMAND;
+    }
+}
+
 fn record_command(
     name: &'static str,
     rest: &str,
@@ -10421,13 +10563,7 @@ fn record_command(
         message: format!("{name}: {message}"),
     };
     let x = core.cpu.regs;
-    let mut command = Command {
-        name,
-        x: std::array::from_fn(|index| x[index]),
-        v: std::array::from_fn(|index| core.cpu.vectors[index] as u64),
-        captured: Vec::new(),
-        states: Default::default(),
-    };
+    let mut command = Command::registers(name, core.cpu);
     capture(&mut command, core)?;
     // ECHORA_RECORD_LOG=<text>[,...] (debugging): each recorded command
     // whose name contains one of them, as the application records it: the
@@ -10545,14 +10681,22 @@ fn record_command(
         command.captured.extend(views);
         command.captured.extend(formats);
     }
-    recording.commands.push(command);
-    recording.command_memory += COMMAND_MEMORY_PER_COMMAND;
+    recording.push(command);
     Ok(())
+}
+
+fn plain_list(list: &[Command]) -> bool {
+    matches!(list, [command] if command.captured.capacity() == 0 && command.states.0.is_none())
 }
 
 /// Drop a command list on a thread of its own: freeing hundreds of
 /// commands and their snapshots held the NVN lock in EndRecording.
 fn release_list(list: std::sync::Arc<Vec<Command>>) {
+    // A single plain command has no nested allocations or snapshots to
+    // release. Avoid sending these tiny lists to the cleanup thread.
+    if plain_list(&list) {
+        return;
+    }
     static RELEASE: std::sync::OnceLock<
         std::sync::Mutex<std::sync::mpsc::Sender<std::sync::Arc<Vec<Command>>>>,
     > = std::sync::OnceLock::new();
@@ -12033,7 +12177,10 @@ mod tests {
         }
         assert!(matches!(
             RecordedCall::classify("nvnCommandBufferDrawArrays"),
-            Some(RecordedCall::Command("DrawArrays"))
+            Some(RecordedCall::Command {
+                rest: "DrawArrays",
+                registers_only: true
+            })
         ));
         assert!(matches!(
             RecordedCall::classify("nvnTextureBuilderSetWidth"),
@@ -14271,21 +14418,31 @@ mod tests {
         let command = "nvnCommandBufferSetViewport";
         let first = Nvn::default().recorder();
         let second = Nvn::default().recorder();
-        let original = std::sync::Arc::<std::sync::Mutex<Recording>>::default();
-        write_shared(&first.recordings).insert(address, original.clone());
+        let begin = || {
+            let buffer = CommandBufferEntry::default();
+            lock_shared(&buffer).recording = Some(Recording::default());
+            write_shared(&first.command_buffers).insert(address, buffer.clone());
+            buffer
+        };
+        let original = begin();
         assert!(first.record(command, &mut guest).unwrap());
         assert!(!second.record(command, &mut guest).unwrap());
         assert!(first.record(command, &mut guest).unwrap());
-        let mut ended = lock_shared(&original);
+        let ended = lock_shared(&original).recording.take().unwrap();
         assert_eq!(ended.commands.len(), 2);
-        ended.ended = true;
-        drop(ended);
-
-        let replacement = std::sync::Arc::<std::sync::Mutex<Recording>>::default();
-        write_shared(&first.recordings).insert(address, replacement.clone());
+        assert!(!first.record(command, &mut guest).unwrap());
+        let replacement = begin();
         assert!(first.record(command, &mut guest).unwrap());
-        assert_eq!(lock_shared(&replacement).commands.len(), 1);
-        assert_eq!(lock_shared(&original).commands.len(), 2);
+        assert_eq!(
+            lock_shared(&replacement)
+                .recording
+                .as_ref()
+                .unwrap()
+                .commands
+                .len(),
+            1
+        );
+        assert!(lock_shared(&original).recording.is_none());
     }
 
     #[test]
@@ -15656,6 +15813,39 @@ mod tests {
     }
 
     #[test]
+    fn replay_keeps_the_queue_on_a_blocked_wait_and_an_error() {
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut nvn = Nvn::default();
+        let sync = 42;
+        nvn.pending.insert(1, [QueueItem::WaitSync { sync }].into());
+        // Missing fence is a trap. A fence behind the wait is blocked
+        // until forced. Neither result may consume the wait.
+        assert!(nvn.run_queue(1, &mut guest, false).is_err());
+        assert!(matches!(
+            nvn.pending[&1].front(),
+            Some(QueueItem::WaitSync { .. })
+        ));
+        nvn.pending
+            .get_mut(&1)
+            .unwrap()
+            .push_back(QueueItem::Fence {
+                sync,
+                args: Args::default(),
+            });
+        assert!(!nvn.run_queue(1, &mut guest, false).unwrap());
+        assert_eq!(nvn.pending[&1].len(), 2);
+        assert!(nvn.run_queue(1, &mut guest, true).unwrap());
+        assert!(nvn.pending[&1].is_empty());
+        assert!(read_shared(&nvn.registry).signaled.contains_key(&sync));
+    }
+
+    #[test]
     fn replay_resumes_mixed_bindings_and_scissor_in_order_across_budgets() {
         let mut cpu = Cpu::default();
         let mut memory = Memory::new(1 << 39);
@@ -16327,6 +16517,78 @@ mod tests {
         assert!(nvn.command_lists.contains_key(&6));
     }
 
+    fn exercise_buffers(workers: usize, rounds: usize) {
+        let nvn = Nvn::default();
+        let recorder = nvn.recorder();
+        let (device, pool) = (0x1100, 0x1200);
+        {
+            let mut registry = write_shared(&nvn.registry);
+            registry.devices.insert(device);
+            registry.pools.insert(
+                pool,
+                RegisteredPool {
+                    storage: 0x8000,
+                    size: 0x1000,
+                    gpu: 0x4_0000,
+                    flags: None,
+                    buffers: Default::default(),
+                },
+            );
+        }
+        let start = std::sync::Barrier::new(workers);
+        let now = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for worker in 0..workers {
+                let recorder = &recorder;
+                let start = &start;
+                scope.spawn(move || {
+                    let mut memory = Memory::new(1 << 32);
+                    let mut cpu = Cpu::default();
+                    let mut guest = Guest {
+                        cpu: &mut cpu,
+                        memory: GuestMemory::Checked(&mut memory),
+                        counter: None,
+                    };
+                    let builder = 0x2000 + worker as u64 * 256;
+                    let mut invoke = |name: &'static str, args: &[u64]| {
+                        guest.cpu.regs[..args.len()].copy_from_slice(args);
+                        assert!(recorder.front(name, &mut guest).unwrap());
+                        guest.cpu.regs[0]
+                    };
+                    start.wait();
+                    for round in 0..rounds {
+                        let buffer = 0x10000 + ((round % 256 * workers + worker) * 64) as u64;
+                        let offset = (round as u64 % 32) * 64;
+                        invoke("nvnBufferBuilderSetDevice", &[builder, device]);
+                        invoke("nvnBufferBuilderSetDefaults", &[builder]);
+                        invoke("nvnBufferBuilderSetStorage", &[builder, pool, offset, 64]);
+                        assert_eq!(invoke("nvnBufferInitialize", &[buffer, builder]), 1);
+                        assert_eq!(invoke("nvnBufferGetAddress", &[buffer]), 0x40000 + offset);
+                        invoke("nvnBufferFinalize", &[buffer]);
+                    }
+                });
+            }
+        });
+        println!(
+            "buffer workers {workers} ns {}",
+            now.elapsed().as_nanos() / (workers * rounds) as u128
+        );
+        assert_eq!(read_shared(&nvn.registry).pools[&pool].buffers, 0);
+    }
+
+    #[test]
+    fn concurrent_buffer_lifetimes_share_a_pool() {
+        exercise_buffers(6, 512);
+    }
+
+    #[test]
+    #[ignore = "timing concurrent buffer initialization and release"]
+    fn buffer_registry_cost() {
+        for workers in [1, 3, 6] {
+            exercise_buffers(workers, 32_768);
+        }
+    }
+
     #[test]
     fn buffer_queries_keep_the_range_from_initialization() {
         let mut cpu = Cpu::default();
@@ -16378,6 +16640,24 @@ mod tests {
             &mut guest,
             "nvnBufferBuilderSetStorage",
             &[builder, pool, 0x280, 0x200],
+        );
+        call(
+            &mut nvn,
+            &mut guest,
+            "nvnBufferBuilderSetDefaults",
+            &[builder],
+        );
+        {
+            let bags = read_shared(nvn.bags.at(builder));
+            let props = &bag_in(&bags, builder, "BufferBuilder").unwrap().props;
+            assert_eq!(props.len(), 1);
+            assert_eq!(props["Device"].x[0], device);
+        }
+        guest.cpu.regs[..2].copy_from_slice(&[buffer + 64, builder]);
+        assert!(
+            nvn.recorder()
+                .front("nvnBufferInitialize", &mut guest)
+                .is_err()
         );
         for (name, value) in [
             ("nvnBufferMap", 0x8180),
@@ -17280,6 +17560,40 @@ mod tests {
     }
 
     #[test]
+    fn republishing_resets_list_age_size_class_and_submission_count() {
+        let mut lists = CommandLists::default();
+        let command = Command::registers("nvnCommandBufferSetScissor", &Cpu::default());
+        let (handle, diagnostic) = lists.publish(1, Some(32), vec![command.clone()], None);
+        assert!(diagnostic.is_none());
+        let original = std::sync::Arc::as_ptr(&lists.command_lists[&handle].commands);
+        lists.use_command_list(handle, 0).unwrap();
+        lists.use_command_list(handle, 0).unwrap();
+        let (older, _) = lists.publish(2, Some(64), vec![command.clone()], None);
+
+        let large = SMALL_COMMAND_LIST + 1;
+        let (again, retained) = lists.publish(3, Some(32), vec![command.clone(); large], Some(1));
+        assert_eq!(again, handle);
+        let retained = retained.unwrap();
+        assert_eq!(std::sync::Arc::as_ptr(&retained), original);
+        assert_eq!(lists.command_lists[&handle].submissions, 0);
+        assert_eq!(lists.list_recorders[&handle], 3);
+        assert_eq!(lists.command_list_commands, large + 1);
+        assert_eq!(lists.command_list_use.oldest(false), Some(older));
+        assert_eq!(lists.command_list_use.oldest(true), Some(handle));
+
+        lists.publish(4, Some(32), vec![command.clone()], None);
+        assert_eq!(retained.len(), large);
+        assert_eq!(lists.command_list_commands, 2);
+        assert_eq!(lists.command_list_use.oldest(true), Some(older));
+        lists.trim_command_lists(1, 100, 0);
+        assert!(lists.archived_lists.contains_key(&older));
+        lists.publish(5, Some(64), vec![command; 2], None);
+        assert!(!lists.archived_lists.contains_key(&older));
+        assert_eq!(lists.use_command_list(older, 0).unwrap().len(), 2);
+        assert_eq!(lists.command_list_commands, 3);
+    }
+
+    #[test]
     fn publishing_at_reused_control_memory_preserves_submitted_commands() {
         let mut nvn = Nvn::default();
         let (buffer, device) = (0x1000, 0x2000);
@@ -17313,6 +17627,210 @@ mod tests {
         assert_eq!(current[0].x[1], 13);
         assert!(matches!(made_free(&recorder, &mut core, end, &[0]),
             Err(Trap::InvalidState { message }) if message == format!("{end}: null object")));
+    }
+
+    #[test]
+    fn register_recordings_match_full_capture() {
+        let mut nvn = Nvn::default();
+        let (device, buffer) = (0x1100, 0x2000);
+        nvn.initialize(device, "Device", BTreeMap::new()).unwrap();
+        let recorder = nvn.recorder();
+        let mut memory = Memory::new(1 << 39);
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        made_free(
+            &recorder,
+            &mut core,
+            "nvnCommandBufferInitialize",
+            &[buffer, device],
+        )
+        .unwrap();
+        made_free(
+            &recorder,
+            &mut core,
+            "nvnCommandBufferBeginRecording",
+            &[buffer],
+        )
+        .unwrap();
+        let mut reference = Recording::default();
+        for (index, rest) in [
+            "BindTexture",
+            "BindUniformBuffer",
+            "BindStorageBuffer",
+            "BindVertexBuffer",
+            "BindProgram",
+            "SetScissor",
+            "DrawArrays",
+            "DrawElements",
+            "DrawArraysInstanced",
+            "DrawElementsInstanced",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = intern(&format!("nvnCommandBuffer{rest}"));
+            let call = RecordedCall::classify(name).unwrap();
+            assert!(matches!(
+                call,
+                RecordedCall::Command {
+                    registers_only: true,
+                    ..
+                }
+            ));
+            core.cpu.regs[0] = buffer;
+            for i in 1..8 {
+                core.cpu.regs[i] = (index as u64) << 32 | i as u64;
+            }
+            for i in 0..8 {
+                core.cpu.vectors[i] = (1 << 100) | (index as u128) << 48 | i as u128;
+            }
+            record_command(name, rest, &mut core, &recorder.bags, &mut reference, None).unwrap();
+            assert!(recorder.call(name, call, &mut core).unwrap());
+        }
+        let entry = read_shared(&recorder.command_buffers)[&buffer].clone();
+        let object = lock_shared(&entry);
+        let actual = object.recording.as_ref().unwrap();
+        assert_eq!(actual.command_memory, reference.command_memory);
+        assert_eq!(actual.commands.len(), reference.commands.len());
+        for (a, b) in actual.commands.iter().zip(reference.commands) {
+            assert_eq!((a.name, a.x, a.v), (b.name, b.x, b.v));
+            assert_eq!(a.captured, b.captured);
+            assert!(a.states.0.is_none() && b.states.0.is_none());
+        }
+        for rest in [
+            "BindTextures",
+            "BindColorState",
+            "CallCommands",
+            "SetScissors",
+            "Unknown",
+        ] {
+            let name = format!("nvnCommandBuffer{rest}");
+            assert!(matches!(
+                RecordedCall::classify(&name),
+                Some(RecordedCall::Command {
+                    registers_only: false,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    #[ignore = "timing register command recording"]
+    fn register_recording_cost() {
+        let mut nvn = Nvn::default();
+        let (device, buffer) = (0x1100, 0x2000);
+        nvn.initialize(device, "Device", BTreeMap::new()).unwrap();
+        let recorder = nvn.recorder();
+        let mut memory = Memory::new(1 << 39);
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        made_free(
+            &recorder,
+            &mut core,
+            "nvnCommandBufferInitialize",
+            &[buffer, device],
+        )
+        .unwrap();
+        made_free(
+            &recorder,
+            &mut core,
+            "nvnCommandBufferBeginRecording",
+            &[buffer],
+        )
+        .unwrap();
+        let calls = [
+            "nvnCommandBufferBindTexture",
+            "nvnCommandBufferBindUniformBuffer",
+            "nvnCommandBufferBindTexture",
+            "nvnCommandBufferBindStorageBuffer",
+            "nvnCommandBufferBindVertexBuffer",
+            "nvnCommandBufferBindProgram",
+            "nvnCommandBufferSetScissor",
+            "nvnCommandBufferDrawElementsInstanced",
+        ]
+        .map(|name| (name, RecordedCall::classify(name).unwrap()));
+        let entry = read_shared(&recorder.command_buffers)[&buffer].clone();
+        let mut samples = Vec::new();
+        for pass in 0..13 {
+            let start = std::time::Instant::now();
+            for i in 0..8192 {
+                for &(name, call) in &calls {
+                    core.cpu.regs[0] = buffer;
+                    core.cpu.regs[1] = i;
+                    assert!(recorder.call(name, call, &mut core).unwrap());
+                }
+            }
+            let elapsed = start.elapsed();
+            let mut object = lock_shared(&entry);
+            let recording = object.recording.as_mut().unwrap();
+            assert_eq!(recording.commands.len(), 65536);
+            assert_eq!(recording.commands.last().unwrap().x[1], 8191);
+            if pass > 1 {
+                samples.push(elapsed.as_nanos());
+            }
+            recording.commands.clear();
+            recording.command_memory = 0;
+        }
+        samples.sort_unstable();
+        println!("register batch ns {}", samples[5]);
+    }
+
+    #[test]
+    #[ignore = "timing short command buffer recordings"]
+    fn short_recording_cost() {
+        let mut nvn = Nvn::default();
+        let (device, pool, buffer) = (0x1100, 0x1180, 0x2000);
+        nvn.initialize(device, "Device", BTreeMap::new()).unwrap();
+        nvn.initialize(pool, "MemoryPool", BTreeMap::new()).unwrap();
+        let recorder = nvn.recorder();
+        let mut memory = Memory::new(1 << 39);
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let script: [(&'static str, &[u64]); 12] = [
+            ("nvnCommandBufferInitialize", &[buffer, device]),
+            ("nvnCommandBufferSetMemoryCallback", &[buffer, 0x7100]),
+            ("nvnCommandBufferSetMemoryCallbackData", &[buffer, 0x4000]),
+            ("nvnCommandBufferAddCommandMemory", &[buffer, pool, 0, 4096]),
+            ("nvnCommandBufferAddControlMemory", &[buffer, 0x8000, 4096]),
+            ("nvnCommandBufferBeginRecording", &[buffer]),
+            (
+                "nvnCommandBufferDrawElementsInstanced",
+                &[buffer, 3, 1, 3, 0x1234, 0, 0, 1],
+            ),
+            ("nvnCommandBufferEndRecording", &[buffer]),
+            ("nvnCommandBufferGetCommandMemoryUsed", &[buffer]),
+            ("nvnCommandBufferGetControlMemoryUsed", &[buffer]),
+            ("nvnCommandBufferGetMemoryCallbackData", &[buffer]),
+            ("nvnCommandBufferFinalize", &[buffer]),
+        ];
+        let calls = script.map(|(name, args)| (name, RecordedCall::classify(name).unwrap(), args));
+        let mut times = Vec::new();
+        for _ in 0..9 {
+            let now = std::time::Instant::now();
+            for _ in 0..8192 {
+                for &(name, call, args) in &calls {
+                    core.cpu.regs[..args.len()].copy_from_slice(args);
+                    assert!(recorder.call(name, call, &mut core).unwrap());
+                    std::hint::black_box(core.cpu.regs[0]);
+                }
+            }
+            times.push(now.elapsed().as_nanos() / 8192);
+        }
+        times.sort_unstable();
+        println!("short recording ns {}", times[4]);
     }
 
     /// Several threads manage and record their own command buffers at once
@@ -17407,7 +17925,6 @@ mod tests {
             }
         });
         assert!(read_shared(&nvn.command_buffers).is_empty());
-        assert!(read_shared(&nvn.recording).is_empty());
         assert_eq!(nvn.lists.lock().command_lists.len() as u64, THREADS * LISTS);
     }
 

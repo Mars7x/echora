@@ -2159,6 +2159,7 @@ mod tests {
         check_texture_pool_rewrite(1, false, false);
         check_texture_pool_rewrite(1, true, false);
         check_texture_pool_rewrite(2, false, false);
+        check_texture_pool_rewrite(3, false, false);
     }
 
     #[test]
@@ -2261,48 +2262,44 @@ mod tests {
             "work stayed recorded through the descriptor rewrite"
         );
         let older_spare = spares == 1 && submit_first;
-        let rotate_again = older_spare || spares == 2;
-        let third = if use_spare && !first_null {
-            // The original set becomes the spare after the second dispatch.
-            let before = renderer.flushes;
-            let token = renderer.dispatch_deferred(&dispatch(1)).unwrap()[0].1;
-            if rotate_again {
-                // Use an older or newly allocated spare without ending this batch.
-                assert_eq!(renderer.flushes, before);
-                assert!(renderer.completed_serial() < serial);
-            } else {
-                // Both sets belong to the same batch. Finish it first.
-                assert_eq!(renderer.flushes, before + 1);
-                assert_eq!(renderer.completed_serial(), serial);
+        let mut tokens = vec![first, second];
+        let mut rotations = u64::from(use_spare);
+        let mut flushes = u64::from(!use_spare);
+        if use_spare && !first_null {
+            // Alternate slot 1 until every version belongs to this batch.
+            // One further rewrite must flush unless the first set belongs
+            // to an older submission that can be reclaimed independently.
+            for rewrite in 2..=spares + 1 {
+                let before = renderer.flushes;
+                let key = if rewrite % 2 == 0 { 1 } else { 2 };
+                tokens.push(renderer.dispatch_deferred(&dispatch(key)).unwrap()[0].1);
+                if rewrite <= spares || older_spare {
+                    assert_eq!(renderer.flushes, before);
+                    assert!(renderer.completed_serial() < serial);
+                    rotations += 1;
+                } else {
+                    assert_eq!(renderer.flushes, before + 1);
+                    assert_eq!(renderer.completed_serial(), serial);
+                    flushes += 1;
+                }
             }
-            Some(token)
-        } else {
-            None
-        };
+        }
         let stats = renderer.take_stats();
         renderer.flush().unwrap();
-        let reads = renderer.take_reads(&[first, second]);
-        assert_eq!(reads[&first][..4], 0u32.to_le_bytes());
-        assert_eq!(reads[&second][..4], 1u32.to_le_bytes());
+        let reads = renderer.take_reads(&tokens);
+        for (i, token) in tokens.iter().enumerate() {
+            assert_eq!(reads[token][..4], ((i % 2) as u32).to_le_bytes());
+        }
         let count = |name| stats.get(name).copied().unwrap_or(0);
-        assert_eq!(
-            count("stat: texture pool rotations"),
-            u64::from(use_spare) + u64::from(rotate_again)
-        );
+        assert_eq!(count("stat: texture pool rotations"), rotations);
         assert_eq!(
             count("stat: texture pool waits for older spare"),
             u64::from(older_spare)
         );
         assert_eq!(
             count("stat: texture pool flushes for rewritten entries"),
-            u64::from(!use_spare || (!first_null && !rotate_again))
+            flushes
         );
-        if let Some(token) = third {
-            assert_eq!(
-                renderer.take_reads(&[token])[&token][..4],
-                0u32.to_le_bytes()
-            );
-        }
         renderer.destroy_program(program).unwrap();
     }
 }

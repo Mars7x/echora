@@ -188,6 +188,83 @@ struct TlbEntry {
     access: u8,
 }
 
+/// One bit per host-written backing page. Only nonempty words have
+/// entries, so releasing a large sparse range visits just its live words.
+#[derive(Default, PartialEq, Eq)]
+struct ResidentPages {
+    words: BTreeMap<u64, u64>,
+    count: usize,
+}
+
+impl ResidentPages {
+    fn contains(&self, address: u64) -> bool {
+        let page = address / PAGE_SIZE;
+        self.words
+            .get(&(page / 64))
+            .is_some_and(|bits| bits & (1 << (page % 64)) != 0)
+    }
+
+    fn insert(&mut self, address: u64) -> bool {
+        let page = address / PAGE_SIZE;
+        self.mark(page / 64, 1 << (page % 64)) != 0
+    }
+
+    /// Return the newly resident bits for TLB invalidation.
+    fn mark(&mut self, word: u64, mask: u64) -> u64 {
+        let bits = self.words.entry(word).or_default();
+        let added = mask & !*bits;
+        *bits |= mask;
+        self.count += added.count_ones() as usize;
+        added
+    }
+
+    /// Mask of page indices in [first, end) within an intersecting word.
+    fn mask(word: u64, first: u64, end: u64) -> u64 {
+        let low = first.saturating_sub(word * 64);
+        let high = (end - word * 64).min(64);
+        (u64::MAX << low) & (u64::MAX >> (64 - high))
+    }
+
+    fn forget(&mut self, start: u64, end: u64) -> usize {
+        let first = start / PAGE_SIZE;
+        let end = end / PAGE_SIZE;
+        if first >= end {
+            return 0;
+        }
+        let mut empty = Vec::new();
+        let before = self.count;
+        for (&word, bits) in self.words.range_mut(first / 64..=(end - 1) / 64) {
+            let removed = *bits & Self::mask(word, first, end);
+            self.count -= removed.count_ones() as usize;
+            *bits ^= removed;
+            if *bits == 0 {
+                empty.push(word);
+            }
+        }
+        for word in empty {
+            self.words.remove(&word);
+        }
+        before - self.count
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.words
+            .iter()
+            .flat_map(|(&word, &bits)| Self::pages(word, bits).map(|page| page * PAGE_SIZE))
+    }
+
+    fn pages(word: u64, mut bits: u64) -> impl Iterator<Item = u64> {
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let page = word * 64 + u64::from(bits.trailing_zeros());
+            bits &= bits - 1;
+            Some(page)
+        })
+    }
+}
+
 /// Guest page storage: page contents live in the memory file at their
 /// backing address (`HostMemory`), so every page reads as zero until
 /// written and generated code can reach it through the guest view. The
@@ -195,7 +272,7 @@ struct TlbEntry {
 /// stores through the guest view are not tracked.
 struct Pages {
     host: HostMemory,
-    resident: std::collections::BTreeSet<u64>,
+    resident: ResidentPages,
 }
 
 impl Pages {
@@ -207,7 +284,7 @@ impl Pages {
     }
 
     fn len(&self) -> usize {
-        self.resident.len()
+        self.resident.count
     }
 
     /// The host-written page at backing address `page` (its "slot" is that
@@ -215,7 +292,7 @@ impl Pages {
     /// the slow path that records them as resident. Every other page still
     /// reads through the physical view.
     fn slot_of(&self, page: u64) -> Option<usize> {
-        self.resident.contains(&page).then_some(page as usize)
+        self.resident.contains(page).then_some(page as usize)
     }
 
     /// Host address of a slot's page storage (stable for the file's life).
@@ -232,22 +309,16 @@ impl Pages {
     /// Forget host writes, even when retaining the zeroed storage.
     /// Callers flush the TLB.
     fn forget(&mut self, start: u64, end: u64) -> usize {
-        // Only the pages in the range, not a pass over every resident page:
-        // the game maps and unmaps physical memory often.
-        let released: Vec<u64> = self.resident.range(start..end).copied().collect();
-        for page in &released {
-            self.resident.remove(page);
-        }
-        released.len()
+        self.resident.forget(start, end)
     }
 
     #[cfg(all(test, any(target_os = "linux", windows)))]
     fn contains_key(&self, page: &u64) -> bool {
-        self.resident.contains(page)
+        self.resident.contains(*page)
     }
 
     #[cfg(all(test, any(target_os = "linux", windows)))]
-    fn keys(&self) -> impl Iterator<Item = &u64> {
+    fn keys(&self) -> impl Iterator<Item = u64> + '_ {
         self.resident.iter()
     }
 }
@@ -256,7 +327,7 @@ impl Pages {
 impl Clone for Pages {
     fn clone(&self) -> Self {
         let mut copy = Pages::new(TEST_CLONE_SIZE);
-        for &page in &self.resident {
+        for page in self.resident.iter() {
             copy.get_or_insert(page)
                 .copy_from_slice(self.host.page(page));
         }
@@ -274,7 +345,7 @@ impl PartialEq for Pages {
             && self
                 .resident
                 .iter()
-                .all(|page| self.host.page(*page) == other.host.page(*page))
+                .all(|page| self.host.page(page) == other.host.page(page))
     }
 }
 
@@ -907,6 +978,18 @@ impl Memory {
             }
             current = Some(base);
         }
+    }
+
+    /// Track one page-aligned range of the shared file by file offset.
+    /// A different watch, releasing any covered pages or dropping the
+    /// memory invalidates the old token. Check strong_count without
+    /// upgrading the weak reference. Only the backing store may own it.
+    /// This tracks page identity, not guest mappings or byte contents.
+    #[cfg(target_os = "linux")]
+    pub fn watch_shared_pages(&self, offset: u64, size: u64) -> Option<std::sync::Weak<()>> {
+        self.pages
+            .host
+            .watch_pages(offset, offset.checked_add(size)?)
     }
 
     /// The file backing guest range `[address, address + length)` and the
@@ -1687,21 +1770,15 @@ impl Memory {
         let backing_start = backing & !(PAGE_SIZE - 1);
         let end = address + bytes.len() as u64;
         let pages = (end - start).div_ceil(PAGE_SIZE);
-        // A large rewrite can check the resident range in one ordered
-        // walk. Small writes do less work with the individual inserts.
-        let all_resident = pages >= 32
-            && self
-                .pages
-                .resident
-                .range(backing_start..backing_start + pages * PAGE_SIZE)
-                .count() as u64
-                == pages;
-        if !all_resident {
-            for page in (start..end).step_by(PAGE_SIZE as usize) {
-                if self.pages.resident.insert(backing_start + (page - start)) {
-                    // Cached read-only while never written (see `fill_tlb`).
-                    self.tlb[(page / PAGE_SIZE) as usize % TLB_ENTRIES].set(EMPTY_TLB_ENTRY);
-                }
+        let first = backing_start / PAGE_SIZE;
+        let end_page = first + pages;
+        for word in first / 64..=(end_page - 1) / 64 {
+            let mask = ResidentPages::mask(word, first, end_page);
+            let added = self.pages.resident.mark(word, mask);
+            // These guest pages may be cached read-only until first written.
+            for page in ResidentPages::pages(word, added) {
+                let guest = start / PAGE_SIZE + (page - first);
+                self.tlb[guest as usize % TLB_ENTRIES].set(EMPTY_TLB_ENTRY);
             }
         }
         self.pages.host.write_physical(backing, bytes);
@@ -2054,6 +2131,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resident_words_match_individual_pages() {
+        let mut pages = ResidentPages::default();
+        let mut expected = std::collections::BTreeSet::new();
+        for page in [0, 63, 64, 65, 127, 129, 256, 1 << 23] {
+            let addr = page * PAGE_SIZE;
+            assert_eq!(pages.insert(addr), expected.insert(addr));
+            assert!(!pages.insert(addr));
+        }
+        for (first, end) in [(63, 129), (64, 128), (0, 64), (127, 257), (5, 6)] {
+            for word in first / 64..=(end - 1) / 64 {
+                let added = pages.mark(word, ResidentPages::mask(word, first, end));
+                let new = (first.max(word * 64)..end.min(word * 64 + 64))
+                    .filter(|p| expected.insert(p * PAGE_SIZE));
+                assert!(ResidentPages::pages(word, added).eq(new));
+            }
+            assert!(pages.iter().eq(expected.iter().copied()));
+            assert_eq!(pages.count, expected.len());
+        }
+        for (start, end) in [
+            (1, 1),
+            (63, 65),
+            (60, 190),
+            (0, 64),
+            (192, 256),
+            (0, 1 << 24),
+        ] {
+            let before = expected.len();
+            expected.retain(|addr| !(start * PAGE_SIZE..end * PAGE_SIZE).contains(addr));
+            assert_eq!(
+                pages.forget(start * PAGE_SIZE, end * PAGE_SIZE),
+                before - expected.len()
+            );
+            assert!(pages.iter().eq(expected.iter().copied()));
+            assert_eq!(pages.count, expected.len());
+            assert!(pages.words.values().all(|bits| *bits != 0));
+            for addr in (0..260).map(|p| p * PAGE_SIZE) {
+                assert_eq!(pages.contains(addr), expected.contains(&addr));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing repeated scratch allocations"]
+    #[cfg(target_os = "linux")]
+    fn dense_scratch_cost() {
+        let mut memory = Memory::new(1 << 34);
+        let base = 0x13_7000u64;
+        let length = 11_616_256;
+        let data = vec![0x55u8; 11_339_576];
+        let mut timings = [Vec::new(), Vec::new(), Vec::new()];
+        // Keep unrelated pages outside the scratch mapping.
+        for n in [0, 1u64 << 32] {
+            let start = base + (32 << 20) + n;
+            memory
+                .map(start, 64 << 20, READ | WRITE, STATE_NORMAL, "other")
+                .unwrap();
+            for i in 0..16384 {
+                memory.write_u8(start + i * PAGE_SIZE, 0xaa).unwrap();
+            }
+        }
+        for i in 0..60 {
+            let began = std::time::Instant::now();
+            memory
+                .map(base, length, READ | WRITE, STATE_NORMAL, "scratch")
+                .unwrap();
+            assert_eq!(memory.load_u32(base), 0);
+            for (part, bytes) in data.chunks(1 << 20).enumerate() {
+                memory.write(base + (part << 20) as u64, bytes).unwrap();
+            }
+            let wrote = std::time::Instant::now();
+            memory.unmap_exact(base, length).unwrap();
+            let finished = std::time::Instant::now();
+            if i >= 10 {
+                timings[0].push((wrote - began).as_nanos());
+                timings[1].push((finished - wrote).as_nanos());
+                timings[2].push((finished - began).as_nanos());
+            }
+            assert_eq!(memory.resident_bytes(), 128 << 20);
+        }
+        for (label, mut values) in ["write", "unmap", "total"].into_iter().zip(timings) {
+            values.sort_unstable();
+            println!("scratch {label} ns {}", values[values.len() / 2]);
+        }
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn repeated_dense_unmap_clears_both_views_and_forgets_residency() {
         let mut memory = Memory::new(1 << 25);
@@ -2076,7 +2239,9 @@ mod tests {
             assert_eq!(memory.read_u32(base).unwrap(), 0x61616161);
             assert!(memory.unmap_exact(base, length - PAGE_SIZE).is_err());
             assert_eq!(memory.read_u32(base + length - 4).unwrap(), 0xabcdef12);
+            let pages = memory.watch_shared_pages(base, length).unwrap();
             memory.unmap_exact(base, length).unwrap();
+            assert_eq!(pages.strong_count() != 0, iteration != 0);
             assert_eq!(memory.resident_bytes(), 0);
             assert!(memory.read_u32(base).is_err());
             assert_eq!(memory.query(base).state, STATE_FREE);
@@ -2087,6 +2252,31 @@ mod tests {
             .unwrap();
         assert!(memory.equals(base, &zero).unwrap());
         assert!(memory.write_u32(base, 7).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn shared_pages_expire_on_overlap_replacement_and_drop() {
+        let mut memory = Memory::new(1 << 24);
+        let p = PAGE_SIZE;
+        assert!(memory.watch_shared_pages(0, 0).is_none());
+        assert!(memory.watch_shared_pages(1, p).is_none());
+        assert!(memory.watch_shared_pages(p, p - 1).is_none());
+        assert!(memory.watch_shared_pages(p, u64::MAX).is_none());
+        assert!(memory.watch_shared_pages(1 << 24, p).is_none());
+        let first = memory.watch_shared_pages(p, 2 * p).unwrap();
+        let same = memory.watch_shared_pages(p, 2 * p).unwrap();
+        assert!(same.ptr_eq(&first));
+        memory.pages.host.release(0, p);
+        memory.pages.host.release(3 * p, 4 * p);
+        assert_eq!(first.strong_count(), 1);
+        memory.pages.host.release(2 * p, 3 * p);
+        assert_eq!(first.strong_count(), 0);
+        let fresh = memory.watch_shared_pages(p, 2 * p).unwrap();
+        let other = memory.watch_shared_pages(p, p).unwrap();
+        assert_eq!(fresh.strong_count(), 0);
+        drop(memory);
+        assert_eq!(other.strong_count(), 0);
     }
 
     #[test]
@@ -2494,10 +2684,7 @@ mod tests {
             assert_eq!(m.read_u64(0x8ffc).unwrap(), 0x1234_5678_9abc_def0);
             assert_eq!(&m.pages[&0x2000][0xffc..], &[0xf0, 0xde, 0xbc, 0x9a]);
             assert_eq!(&m.pages[&0x3000][..4], &[0x78, 0x56, 0x34, 0x12]);
-            assert_eq!(
-                m.pages.keys().copied().collect::<Vec<_>>(),
-                [0x2000, 0x3000]
-            );
+            assert_eq!(m.pages.keys().collect::<Vec<_>>(), [0x2000, 0x3000]);
             assert_eq!(m.resident_bytes(), 2 * PAGE_SIZE);
         }
     }

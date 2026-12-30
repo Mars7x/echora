@@ -2202,6 +2202,36 @@ Two runs per configuration averaged 16.19 FPS with the control and 16.13
 FPS with the option, measured over the same 200 forest presents. Each
 run played the full opening movie.
 
+## Direct register access in calling windows (opt-in)
+
+With `direct-call-regs`, a split window that calls `Core::call` or
+`Core::call_indirect` reads and writes the general registers in the
+core throughout the window. This removes the initial register copies,
+stores before calls, reloads after calls and final stores for those
+registers. A call can return through a trap or resume at another arm.
+Both paths see the registers the callee left in the core.
+
+SP, flags and floating-point status retain their usual handling.
+Windows without these calls and separately emitted functions keep their
+register locals. Use `ECHORA_LIFT_OPTIONS_REGIONS` to try the option on
+[profiled regions](research.md#direct-register-access-in-calling-windows).
+
+## Forward dispatch (opt-in)
+
+`forward-dispatch` gives each arm in a split window a labelled block.
+The entry match breaks to the selected arm. An earlier arm can reach
+the same code by breaking to that label after setting the PC and
+finishing its block. This keeps one copy of each instruction and all
+the original resume points. The exit compares the actual PC with the
+constant successors or the expected return address of a call. A
+mismatch, a back edge or an indirect jump goes through the usual match.
+
+The compiler limits label nesting to 80 arms. It leaves the original
+dispatch in place for larger windows, structured trees, dense dispatch,
+cached stops, deferred charges, local step counts and windows with no
+forward targets. The [gameplay comparison](research.md#direct-forward-jumps-in-split-windows)
+uses `direct-call-regs,forward-dispatch` on selected regions.
+
 ## Options on some regions only
 
 `ECHORA_LIFT_OPTIONS_REGIONS` (a comma-separated list of region ids as in
@@ -2253,6 +2283,14 @@ functions in this example. The default is 95%. A region split across
 multiple Rust crates gets one entry. Runtime, driver and unresolved
 samples do not count toward the fraction. Ties go to the lower region
 ID. A new profile and list can target a different scene.
+
+To focus on threads delaying the next frame, add `--guest-threads 1,7,9`
+to `hot-regions`, substituting the guest IDs from your trace. The fifth
+column of each sample identifies the guest thread running on the host
+worker at that instant. The filter follows a guest thread across workers
+and applies before ranking and calculating coverage. Omit the option to
+include all guest threads. The `layout` command still uses all guest
+threads. Recheck the IDs when you change runs.
 
 The example opts into two additional optimizations on the selected
 regions. Compare frame times on the same route with sampling disabled,
@@ -2399,6 +2437,30 @@ covers a fixed left address and rotating pairs with mixed mismatch positions.
 Separate rows exercise equal keys, mismatches in the first two bytes and
 matching zero terminators in each lane. Timing includes structured dispatch
 through the supervisor call. See the [page guard measurements](research.md#checking-both-page-offsets).
+
+### Byte comparisons with separate sign branches
+
+Another form of the eight-byte loop branches to select +1 or −1 and
+branches again to copy that sign on a mismatch. The window emitter
+checks both paths through every pair, including the branches back from
+the sign assignments. A continuing pair must leave the low word of
+the result unchanged. A zero byte clears it before the mismatch test.
+
+On x86-64, one load per input finds the first mismatch or left zero.
+The emitted code charges 13 instructions per continuing pair, one
+extra instruction on the negative path and two for copying a sign.
+On reaching the eighth byte it hands control to the original final
+guard, leaving that instruction for the next block to charge.
+The original blocks handle short budgets, page edges and side entries.
+The complete sequence, including both sign arms, must be on a single
+executable page. The two data loads have separate page checks.
+
+The interpreter test includes a warm entry that crosses a dispatch
+window. It checks registers and live flags at boundaries, and all
+flags at the final supervisor call. The original scalar path can
+omit a flag write when both branches overwrite it before use. Tests
+also change individual instructions and split the code across pages
+to check that the fast path is rejected.
 
 ### Loops around comparisons
 

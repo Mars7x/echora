@@ -183,6 +183,10 @@ if resolved is not None and retained is not None:
 single = notes.get("stat: texture lookups covered by one virtual mapping")
 if single is not None:
     print(f"Texture lookups covered by one virtual mapping {single:,}")
+imported = notes.get("stat: dma-buf bytes imported", 0)
+reused_bytes = notes.get("stat: dma-buf bytes reused after pool release", 0)
+if imported or reused_bytes:
+    print(f"DMA-BUF bytes imported {imported:,}, reused after pool release {reused_bytes:,}")
 lookups = notes.get("stat: shared span index lookups")
 reused = notes.get("stat: draw input write lookups reused")
 if lookups is not None and reused is not None:
@@ -191,9 +195,13 @@ pieces = notes.get("stat: replay thread pieces")
 if pieces is not None:
     print(f"Replay pieces {pieces:,}")
 print(f"Shared buffer clears {notes.get('stat: shared buffer clears', 0):,}, bytes {notes.get('stat: shared buffer bytes cleared', 0):,}")
-print(f"CPU reads waiting for shared clears {notes.get('stat: CPU reads waiting for shared clears', 0):,}")
+print(f"Shared uniform updates {notes.get('stat: shared uniform updates', 0):,}")
+transfers = notes.get("stat: CPU reads waiting for shared transfers", notes.get("stat: CPU reads waiting for shared clears", 0))
+print(f"CPU reads waiting for shared transfers {transfers:,}")
 clears = notes.get("stat: replay deferred buffer clears", 0)
 print(f"Deferred buffer clears {clears:,}")
+updates = notes.get("stat: replay deferred uniform updates", 0)
+print(f"Deferred uniform updates {updates:,}")
 waits = notes.get("stat: CPU writes waiting for queued reads", 0)
 wait_us = notes.get("stat: CPU writes waiting for queued reads us", 0)
 print(f"CPU writes waiting for queued GPU reads {waits:,} in {wait_us / 1e6:.3f} s")
@@ -201,6 +209,7 @@ prefix = "stat: queued read waits before "
 for name, count in sorted(notes.items()):
     if name.startswith(prefix):
         print(f"Queued read waits before {name[len(prefix):]} {count:,}")
+print(f"Memory pool wait preemptions {notes.get('stat: pool wait preemptions', 0):,}")
 # These timers overlap across threads. Keep them separate from frame times.
 for label, micros in [
     ("GPU replay", notes.get("stat: replay thread us")),
@@ -211,6 +220,9 @@ for label, micros in [
 ]:
     if micros is not None:
         print(f"{label} {micros / 1_000_000:.3f} s over the measured window")
+if "stat: replay thread ns waiting for inputs" in notes:
+    seconds = notes["stat: replay thread ns waiting for inputs"] / 1e9
+    print(f"Replay input wait {seconds:.3f} s over the measured window")
 submissions = notes.get("stat: submissions")
 if submissions:
     print(f"GPU submissions {submissions:,}")
@@ -246,6 +258,9 @@ if "stat: texture pool rewrite wait ns" in notes or "stat: texture pool rotation
     spare = notes.get("stat: texture pool waits for older spare", 0)
     print(f"Texture pool rewrite waits {rewrite_ns / 1e9:.3f} s "
           f"({active:,} active, {spare:,} older spare)")
+copies = notes.get("stat: padded GPU uniform copies", 0)
+if copies:
+    print(f"Padded GPU uniform copies {copies:,}")
 reads = notes.get("stat: replay deferred mapped uniform reads")
 if reads is not None:
     print(f"Deferred uniform reads {reads}")

@@ -12,8 +12,16 @@
 #![allow(unsafe_code)]
 
 use std::ptr::NonNull;
+use std::sync::{Arc, Mutex, Weak};
+
+struct WatchedPages {
+    start: u64,
+    end: u64,
+    live: Arc<()>,
+}
 
 pub(crate) struct HostMemory {
+    watched: Mutex<Option<WatchedPages>>,
     fd: libc::c_int,
     size: u64,
     physical: NonNull<u8>,
@@ -109,6 +117,7 @@ impl HostMemory {
         }
         install_fault_report(guest.as_ptr() as usize, guest_reservation(size));
         Self {
+            watched: Mutex::default(),
             fd,
             size,
             physical,
@@ -199,10 +208,41 @@ impl HostMemory {
         Some(self.fd)
     }
 
+    pub(crate) fn watch_pages(&self, start: u64, end: u64) -> Option<Weak<()>> {
+        if start >= end || end > self.size || (start | end) & 4095 != 0 {
+            return None;
+        }
+        let mut watch = self
+            .watched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pages) = watch.as_ref()
+            && (pages.start, pages.end) == (start, end)
+        {
+            return Some(Arc::downgrade(&pages.live));
+        }
+        let live = Arc::new(());
+        let token = Arc::downgrade(&live);
+        *watch = Some(WatchedPages { start, end, live });
+        Some(token)
+    }
+
     /// Zero file range `[start, end)` and return its storage to the host.
     pub(crate) fn release(&mut self, start: u64, end: u64) {
         if start >= end {
             return;
+        }
+        // A pinned dma-buf would still refer to the discarded pages.
+        // Clearing the bytes in place in BackingReuse keeps them valid.
+        let watch = self
+            .watched
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if watch
+            .as_ref()
+            .is_some_and(|pages| pages.start < end && start < pages.end)
+        {
+            *watch = None;
         }
         // SAFETY: `fd` is our file; punching a hole only zeroes its bytes.
         let result = unsafe {
@@ -274,6 +314,10 @@ fn outside_guest_view(address: u64) -> ! {
 
 impl Drop for HostMemory {
     fn drop(&mut self) {
+        *self
+            .watched
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // SAFETY: both views and the descriptor are ours and unused now.
         unsafe {
             libc::munmap(self.physical.as_ptr().cast(), self.size as usize);

@@ -1739,6 +1739,17 @@ fn localize_registers<'a>(line: &'a str, used: &BTreeSet<u8>) -> Cow<'a, str> {
 }
 
 impl RegisterLocals {
+    fn for_window(cases: &str, direct_call_regs: bool) -> Self {
+        let mut locals = Self::of(cases);
+        // Calls can change every GPR. Keep their values in the Core across
+        // the whole window, including arms that resume after a call.
+        if direct_call_regs && (cases.contains("m.call(") || cases.contains("m.call_indirect(")) {
+            locals.used.clear();
+            locals.written.clear();
+        }
+        locals
+    }
+
     fn of(cases: &str) -> Self {
         let mut locals = Self {
             used: BTreeSet::new(),
@@ -2049,7 +2060,11 @@ impl RegisterLocals {
         let mut depth = 0usize;
         let mut tracked = true;
         for line in cases.lines() {
-            let mut line = localize_registers(line, &self.used);
+            let mut line = if self.used.is_empty() {
+                Cow::Borrowed(line)
+            } else {
+                localize_registers(line, &self.used)
+            };
             if fp_status {
                 for (cpu, local) in [("m.cpu.fpcr", "r.fpcr"), ("m.cpu.fpsr", "r.fpsr")] {
                     if line.contains(cpu) {
@@ -2426,6 +2441,79 @@ fn successors(rest: &str) -> Option<Vec<u64>> {
     Some(vec![hex(taken)?, hex(other)?])
 }
 
+/// Lower a plain window to one labelled block per arm. Breaking out of
+/// a block reaches its body, so both dispatch and earlier arms can enter
+/// it without copying guest instructions. Back edges and unpredicted
+/// targets still use the original match, including its two default arms.
+fn forward_dispatch(body: &str) -> Option<String> {
+    // Bound lexical nesting even in windows with many tiny blocks.
+    const MAX_ARMS: usize = 80;
+    let default = body.find("            pc if pc >> ")?;
+    let (cases, fallback) = body.split_at(default);
+    let mut arms = Vec::new();
+    let mut rest = cases;
+    while !rest.is_empty() {
+        let (head, tail) = rest.split_once('\n')?;
+        let pc = arm_label(head)?;
+        let (code, next) = tail.split_once("\n            }\n")?;
+        if arms.len() == MAX_ARMS || arms.last().is_some_and(|&(last, _)| last >= pc) {
+            return None;
+        }
+        arms.push((pc, code));
+        rest = next;
+    }
+    let mut edges = Vec::new();
+    for &(pc, code) in &arms {
+        let mut targets = BTreeSet::new();
+        for line in code.lines() {
+            let line = line.trim();
+            if let Some(values) = line.strip_prefix("next_pc = ").and_then(successors) {
+                targets.extend(values);
+            }
+            // A call can also return to a different PC. The guard below
+            // checks its actual result before taking the shortcut.
+            for call in ["let called = m.call(0x", "let called = m.call_indirect(0x"] {
+                if let Some((_, tail)) = line.split_once(call)
+                    && let Some((value, _)) = tail.split_once([',', ')'])
+                    && let Ok(address) = u64::from_str_radix(value, 16)
+                {
+                    targets.insert(address);
+                }
+            }
+        }
+        targets.retain(|&to| to > pc && arms.binary_search_by_key(&to, |&(pc, _)| pc).is_ok());
+        edges.push(targets);
+    }
+    if edges.iter().all(BTreeSet::is_empty) {
+        return None;
+    }
+    let mut out = String::with_capacity(body.len());
+    // A trap-only arm leaves its common epilogue unreachable.
+    out.push_str("#[allow(unreachable_code)]\n'dispatch: loop {\n");
+    for (pc, _) in arms.iter().rev() {
+        writeln!(out, "'arm{pc:#x}: {{").unwrap();
+    }
+    out.push_str("match next_pc {\n");
+    for (pc, _) in &arms {
+        writeln!(out, "{pc:#x} => break 'arm{pc:#x},").unwrap();
+    }
+    out.push_str(fallback);
+    out.push_str("}\n");
+    for ((_, code), targets) in arms.into_iter().zip(edges) {
+        writeln!(
+            out,
+            "}}\n{{\n{code}\n}}\nm.cpu.pc = next_pc;\nm.finish_block()?;"
+        )
+        .unwrap();
+        for to in targets {
+            writeln!(out, "if next_pc == {to:#x} {{ break 'arm{to:#x}; }}").unwrap();
+        }
+        out.push_str("continue 'dispatch;\n");
+    }
+    out.push_str("}\n");
+    Some(out)
+}
+
 /// The line a summarized call is emitted as (`emit_summarized_call`),
 /// which `RegisterLocals::rewrite` replaces.
 const SUMMARIZED_CALL: &str = "if let Err(trap) = m.call_summarized(";
@@ -2587,21 +2675,24 @@ fn without_strings(line: &str) -> Cow<'_, str> {
 }
 
 /// `text` without each `m.cpu.pc = X;` line that another `m.cpu.pc = `
-/// line follows with only constants moved into locals between: nothing
+/// line follows with only constants moved into registers between: nothing
 /// can read the first.
 fn without_overwritten_pc(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let constant_move = |line: &str| {
-        let Some(rest) = line.strip_prefix("r.x") else {
+        let Some((dest, value)) = line.split_once(" = 0x") else {
             return false;
         };
-        let digits = rest.chars().take_while(char::is_ascii_digit).count();
-        let Some(value) = rest[digits..].strip_prefix(" = 0x") else {
+        let index = dest
+            .strip_prefix("r.x")
+            .or_else(|| dest.strip_prefix("m.cpu.regs[")?.strip_suffix(']'));
+        // A constant in-bounds index cannot trap or observe the PC.
+        if !matches!(index.and_then(|i| i.parse::<u8>().ok()), Some(0..=30)) {
             return false;
-        };
+        }
         let value = value.strip_suffix(';').unwrap_or(value);
         let value = value.strip_suffix("u64").unwrap_or(value);
-        digits > 0 && !value.is_empty() && value.chars().all(|c| c.is_ascii_hexdigit())
+        !value.is_empty() && value.chars().all(|c| c.is_ascii_hexdigit())
     };
     let pc_store = |line: &str| line.starts_with("m.cpu.pc = ") && line.ends_with(';');
     let mut text = String::with_capacity(text.len());
@@ -6061,7 +6152,14 @@ fn emit_function(
 ) {
     let mut cases = String::new();
     let outer = IN_FUNCTION.replace(true);
-    emit_split_cases(&mut cases, blocks, inlined, spin_heads, &BTreeMap::new());
+    emit_split_cases(
+        &mut cases,
+        blocks,
+        inlined,
+        spin_heads,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
     IN_FUNCTION.set(outer);
     cases.push_str("            _ => return Ok(()),\n");
     let locals = RegisterLocals::of(&cases);
@@ -6280,6 +6378,7 @@ fn emit_split_cases(
     inlined: &BTreeSet<u64>,
     spin_heads: &BTreeSet<u64>,
     runs: &BTreeMap<u64, byte_runs::Run>,
+    branched: &BTreeMap<u64, String>,
 ) {
     let mut bodies: BTreeMap<u64, String> = blocks
         .iter()
@@ -6361,6 +6460,10 @@ fn emit_split_cases(
         // The fast arm covers the entire comparison run. Preserve the
         // ordinary arm for short budgets and the original entry points
         // for branches or boundary restarts in the middle of the run.
+        let fast = branched.get(&block.start);
+        if let Some(fast) = fast {
+            output.push_str(fast);
+        }
         let run = runs.get(&block.start);
         if let Some(run) = run {
             writeln!(output,"                if m.steps + {} <= m.stop.load(std::sync::atomic::Ordering::Relaxed) {{",run.longest).unwrap();
@@ -6385,7 +6488,7 @@ fn emit_split_cases(
         } else {
             expand_block_copying(output, &bodies, inlined, block.start, &mut copying);
         }
-        if run.is_some() {
+        if run.is_some() || fast.is_some() {
             output.push_str("                }\n");
         }
         if entered.is_some() {
@@ -7268,6 +7371,11 @@ pub struct EmitOptions {
     /// assignment at each site: the same machine code, much less Rust for
     /// rustc's front end.
     pub shared_reloads: bool,
+    /// Access general registers directly in split windows containing
+    /// Core calls. SP, flags and FP status keep their usual locals.
+    pub direct_call_regs: bool,
+    /// Jump directly to known later arms in ordinary split windows.
+    pub forward_dispatch: bool,
     /// With `regalloc`: the blocks a structured function's own calls
     /// return to outside its loops are entries of the function (window
     /// arms there run it), not only resume points.
@@ -8655,15 +8763,18 @@ pub fn emit_rust_split_to_regions<E>(
         // straight back. Inspect its instructions too. Keep the comparison
         // itself within its dispatch window so both successors retain
         // exactly their original entry points or inline expansions.
+        let mut branched = BTreeMap::new();
         let runs = if SPLIT_TICKS.get()
             && UNTAGGED_BLOCKS.get()
             && !DEFERRED_CHARGES.get()
             && !STEPS_LOCAL.get()
             && !CACHED_STOP.get()
         {
-            let mut runs = byte_runs::runs(
+            let mut runs = byte_runs::window_runs(
                 region_windows.iter().flat_map(|(_, blocks)| blocks.iter()),
                 &spin_heads,
+                &inlined,
+                &mut branched,
             );
             runs.retain(|pc, run| pc >> SPLIT_WINDOW_BITS == (run.next - 4) >> SPLIT_WINDOW_BITS);
             runs
@@ -8739,7 +8850,7 @@ pub fn emit_rust_split_to_regions<E>(
                     .collect();
                 emit_structured_cases(&mut cases, blocks, analysis, tree, &spin_heads, &skip);
             } else {
-                emit_split_cases(&mut cases, blocks, &inlined, &spin_heads, &runs);
+                emit_split_cases(&mut cases, blocks, &inlined, &spin_heads, &runs, &branched);
             }
             // Dense dispatch: each arm is the block's offset in the window in
             // instructions; the matched value is the offset rotated right by
@@ -8786,7 +8897,7 @@ pub fn emit_rust_split_to_regions<E>(
                 // stays inside one window still yields to the host scheduler.
                 cases.push_str("            pc => return Err(Trap::MissingBlock { pc }),\n");
             }
-            let locals = RegisterLocals::of(&cases);
+            let locals = RegisterLocals::for_window(&cases, options.direct_call_regs);
             // Structured trees leave dead code after their `break`s.
             let dead = if structured.is_some() {
                 ", unreachable_code"
@@ -8839,28 +8950,37 @@ pub fn emit_rust_split_to_regions<E>(
                 "    #[inline(always)]\n    fn body(m: &mut Machine, r: &mut R) -> Result<(), Trap> {\n    let mut next_pc = m.cpu.pc;\n"
             },
         );
-            let header = if dense {
-                format!(
-                    "    loop {{\n        match next_pc.wrapping_sub({base:#x}).rotate_right(2) {{\n"
-                )
-            } else {
-                "    loop {\n        match next_pc {\n".to_owned()
-            };
-            if WINDOW_MEMORY.get() {
-                // Plain guest loads and stores through the window's copy of the
-                // access path (exclusive, atomic and wider accesses stay on
-                // `m.memory`).
+            let body = if WINDOW_MEMORY.get() {
                 output.push_str("    let wmem = m.memory.window_memory();\n");
-                output.push_str(&header);
-                output.push_str(
-                    &body
-                        .replace("m.memory.load_u", "wmem.load_u")
-                        .replace("m.memory.store_u", "wmem.store_u"),
-                );
+                body.replace("m.memory.load_u", "wmem.load_u")
+                    .replace("m.memory.store_u", "wmem.store_u")
             } else {
-                output.push_str(&header);
-                output.push_str(&body);
+                body
+            };
+            if options.forward_dispatch
+                && !dense
+                && structured.is_none()
+                && !CACHED_STOP.get()
+                && !DEFERRED_CHARGES.get()
+                && !STEPS_LOCAL.get()
+                && let Some(forward) = forward_dispatch(&body)
+            {
+                output.push_str(&forward);
+                output.push_str("}\nlet result = body(m, &mut r);\n");
+                output.push_str(&locals.store());
+                output.push_str("    result\n}\n");
+                continue;
             }
+            if dense {
+                writeln!(
+                    output,
+                    "    loop {{\n        match next_pc.wrapping_sub({base:#x}).rotate_right(2) {{"
+                )
+                .unwrap();
+            } else {
+                output.push_str("    loop {\n        match next_pc {\n");
+            }
+            output.push_str(&body);
             if STEPS_LOCAL.get() && !DEFERRED_CHARGES.get() {
                 // The local count goes back before anything after the window
                 // sees the steps. `Core::finish_block` reads no step count
@@ -9338,6 +9458,50 @@ pub fn emit_rust(translation: &Translation) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overwritten_pc_can_skip_a_direct_link_register_write() {
+        let before = "m.cpu.pc = 0x100;\n";
+        let after = "m.cpu.pc = 0x200;\n";
+        let link = "m.cpu.regs[30] = 0x104;\n";
+        assert_eq!(
+            without_overwritten_pc(&format!("{before}{link}{after}")),
+            format!("{link}{after}")
+        );
+        for assignment in [
+            "m.cpu.regs[0] = m.cpu.pc;",
+            "m.cpu.regs[n] = 0x104;",
+            "m.cpu.regs[99] = 0x104;",
+        ] {
+            let text = format!("{before}{assignment}\n{after}");
+            assert_eq!(without_overwritten_pc(&text), text);
+        }
+    }
+
+    #[test]
+    fn direct_call_regs_only_bypasses_gprs_in_calling_windows() {
+        let body = "m.cpu.regs[10] = m.cpu.regs[1];\nm.cpu.sp = m.cpu.regs[10];\n";
+        assert!(
+            RegisterLocals::for_window(body, true)
+                .rewrite(body)
+                .contains("r.x10 = r.x1")
+        );
+        for call in ["m.call(0x1000)", "m.call_indirect(0x1000, &CALL_SITE)"] {
+            let cases = format!("{body}if let Err(trap) = {call} {{ return Err(trap); }}\n");
+            let direct = RegisterLocals::for_window(&cases, true);
+            assert!(!direct.load().contains("m.cpu.regs"));
+            assert!(!direct.store().contains("m.cpu.regs"));
+            let text = direct.rewrite(&cases);
+            assert!(text.contains("m.cpu.regs[10] = m.cpu.regs[1]"));
+            assert!(text.contains("r.sp = m.cpu.regs[10]"));
+            assert!(!text.contains("r.x"));
+            assert!(
+                RegisterLocals::for_window(&cases, false)
+                    .rewrite(&cases)
+                    .contains("r.x10 = r.x1")
+            );
+        }
+    }
 
     #[test]
     fn localize_registers_matches_whole_register_indices() {
@@ -9826,6 +9990,62 @@ mod tests {
         assert!(window[..call].rfind("m.cpu.nzcv = r.fl.nzcv;").is_some());
         assert!(window[call..].contains("r.fl.nzcv = m.cpu.nzcv;"));
         assert!(window.ends_with("m.cpu.nzcv = r.fl.nzcv;\nresult\n}\n"));
+    }
+
+    #[test]
+    fn forward_dispatch_keeps_one_copy_of_the_join_and_checks_each_exit() {
+        // CBZ to the second ADD. Both paths reach the RET at 0x1010.
+        let translation = discover(
+            &[region(&[
+                0xb400_0060,
+                0x9100_0421,
+                0x1400_0002,
+                0x9100_0442,
+                0xd65f_03c0,
+            ])],
+            &[0x1000],
+            8,
+        )
+        .unwrap();
+        let options = EmitOptions {
+            forward_dispatch: true,
+            ..Default::default()
+        };
+        let (_, regions) = emit_rust_split_with(&translation, SPLIT_WINDOW_BITS, options);
+        let window = regions[0].1.split("fn run_window_").nth(1).unwrap();
+        assert!(window.contains("0x1010 => break 'arm0x1010,"));
+        assert_eq!(window.matches("m.tick_block_at(0x1010, 1)?;").count(), 1);
+        assert_eq!(
+            window
+                .matches("m.cpu.pc = next_pc;\nm.finish_block()?;")
+                .count(),
+            2
+        );
+        assert!(window.contains("if next_pc == 0x1010 { break 'arm0x1010; }"));
+        assert!(window.contains("pc => return Err(Trap::MissingBlock { pc })"));
+        assert!(!window.contains("if next_pc == 0x1000"));
+    }
+
+    #[test]
+    fn forward_dispatch_guards_returns_and_leaves_loop_edges_to_dispatch() {
+        // BL to 0x1008, B back to the call, RET.
+        let translation = discover(
+            &[region(&[0x9400_0002, 0x17ff_ffff, 0xd65f_03c0])],
+            &[0x1000],
+            3,
+        )
+        .unwrap();
+        let options = EmitOptions {
+            forward_dispatch: true,
+            direct_call_regs: true,
+            ..Default::default()
+        };
+        let (_, regions) = emit_rust_split_with(&translation, SPLIT_WINDOW_BITS, options);
+        let window = regions[0].1.split("fn run_window_").nth(1).unwrap();
+        assert!(window.contains("let called = m.call(0x1004);"));
+        assert!(window.contains("if next_pc == 0x1004 { break 'arm0x1004; }"));
+        assert!(!window.contains("if next_pc == 0x1000"));
+        assert!(window.contains("continue 'dispatch;"));
     }
 
     #[test]
