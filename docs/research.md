@@ -5829,6 +5829,34 @@ submissions or timed out on synchronization. Every frame exceeded
 16.67 ms. The checkpoint hashes matched and the installed translation
 kept its previous options.
 
+### Splitting cold machine code in profiled regions
+
+We rebuilt the first 48 regions from the
+[200-region build](#extending-foreground-profile-feedback-to-200-regions)
+using their original 3,125-function [profile](codegen-speed.md#profiling-translated-regions).
+We passed `-enable-split-machine-functions`, `-split-machine-functions`
+and `-mfs-count-threshold=1` as separate rustc `-Cllvm-args` options.
+The five changed libraries ran beside a byte-identical host runner.
+
+LLVM separated 2,188 cold fragments totaling 44,430,728 bytes.
+The functions on the order lists shrank from 178,917,303 to
+150,507,391 bytes. Total library text grew by 66,304 bytes.
+The table follows run order.
+
+| Route | Build | FPS | p95 ms | Foreground instructions/µs | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Split | 34.145 | 40.442 | 239.31 | 22.302 |
+| Forest | Installed | 33.915 | 40.786 | 241.20 | 22.648 |
+| Room | Installed | 35.186 | 33.799 | 267.17 | 15.119 |
+| Room | Split | 35.297 | 33.889 | 268.19 | 14.950 |
+
+Both mean FPS changes were under 1%. Foreground throughput fell in
+the forest and rose in the room. A single pair per route gives little
+evidence for adopting the flags. Every interval exceeded 16.67 ms.
+All runs reported zero skipped GPU operations, stale submissions and
+sync timeouts. Both checkpoint manifests passed. We retained the
+installed build.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
