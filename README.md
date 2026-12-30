@@ -17,23 +17,25 @@ the village. **Expect slowdowns, rendering errors and occasional hangs or
 crashes.** A full playthrough is still unverified. Please hold off on
 reporting gameplay bugs for now.
 
-The opening movie reaches 60 pictures per second. Gameplay is still
-well short of 60 FPS. These [headless Radeon runs](docs/research.md#padding-gpu-written-uniforms-without-a-cpu-wait)
-used a Ryzen 7 5800X3D and Radeon RX 9070 XT. Every measured interval
-exceeded 16.67 ms.
+The opening movie reaches 60 pictures per second. **Gameplay still
+falls short of 60 FPS.** These [headless gameplay runs](docs/research.md#extending-foreground-profile-feedback-to-200-regions)
+used a Ryzen 7 5800X3D and Radeon RX 9070 XT at 1280 × 720.
 
 | Saved route | Average FPS | 95th percentile frame time |
 | --- | ---: | ---: |
-| Starting room after the cutscene | 25.69–26.06 | 44.84–46.08 ms |
-| Kokiri Forest ladder | 25.22–25.53 | 55.93–62.04 ms |
+| Starting room after the cutscene | 35.40–35.59 | 33.36–33.70 ms |
+| Kokiri Forest ladder | 33.51–33.95 | 39.74–41.04 ms |
 
-The [benchmark script](docs/development.md#repeatable-gameplay-benchmarks)
-uses a copy of each save. The ranges cover two runs per route with
-[host compiler feedback](docs/codegen-speed.md#profile-guided-host-builds)
-from the forest. The GPU can now copy a uniform buffer that ends
-partway through a vector and leave the remaining bytes zero. This cut
-deferred uniform reads by about 65% on the forest route. The room
-didn’t use this path.
+Each range covers two [benchmark runs](docs/development.md#repeatable-gameplay-benchmarks)
+on checkpoint copies. Every measured interval exceeded the 16.67 ms
+budget. Neither route skipped GPU operations. The forest averaged
+35.75–36.00 FPS after its first 100 frames.
+
+These results use a locally tuned translation. We trained the compiler on
+both routes for the [host](docs/codegen-speed.md#profile-guided-host-builds)
+and [200 translated regions](docs/codegen-speed.md#profiling-translated-regions).
+A fresh installation does not include those profiles. Performance in
+other scenes may differ.
 
 On Linux, Echora can [reuse a GPU memory import](docs/research.md#reusing-dma-buf-imports-after-pool-release)
 when the same physical pages survive a pool release. A [fourth texture descriptor set](docs/research.md#four-texture-pool-sets)
@@ -203,7 +205,7 @@ averaged 28.5 FPS before the player gains control. On a longer
 profile feedback.
 
 I'm working toward sustained 60 FPS in gameplay, or 16.67 ms per frame.
-Here’s how two saved routes have changed on the same PC.
+The table below records an [earlier comparison](docs/research.md#checking-global-shader-accesses) on the same PC. The latest tuned results are at the top of this page.
 
 | Gameplay at 1280 × 720 | Early FPS | Repeat average FPS | Gain |
 | --- | ---: | ---: | ---: |

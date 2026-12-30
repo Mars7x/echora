@@ -5642,6 +5642,32 @@ build repeated at 33.505 FPS in the forest (35.745 after present
 ms/frame respectively. There were no skipped GPU operations, stale
 submissions or sync timeouts. Every interval still exceeded 16.67 ms.
 
+### Draw costs with 200 profiled regions
+
+The [200-region build](#extending-foreground-profile-feedback-to-200-regions)
+used [separate compiler profiles for three batches](codegen-speed.md#profiling-translated-regions).
+On the installed build, the full forest window spent 12.821 of its
+22.600 ms/frame of replay in draws. The first 100 intervals averaged
+23.288 FPS. The following 700 averaged 35.745 FPS.
+
+Separate runs with `ECHORA_GPU_TIME=1` gave the following breakdown in
+ms/frame. Texture source resolution is included in texture binding,
+which is included in all bindings. Replay includes the renderer and
+bindings. Instrumentation adds overhead.
+
+| Route | Replay | Renderer | All bindings | Texture binding | Texture sources |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 24.330 | 5.299 | 5.485 | 3.986 | 2.444 |
+| Room | 16.081 | 3.083 | 3.366 | 2.563 | 1.684 |
+
+We also tried compiling the runtime as one code generation unit
+instead of 16. The previous host profile gave 335 compiler warnings.
+Training again on both routes eliminated the warnings. Without timing
+instrumentation the trial reached 34.052 FPS in the forest and 35.428
+in the room, with 22.392 and 14.707 ms/frame of replay respectively.
+The small changes in opposite directions did not justify switching
+the installed runner.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

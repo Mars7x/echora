@@ -2529,6 +2529,45 @@ ordering alone, replay with `ECHORA_HUGE_TEXT=0`. To undo the layout,
 move the generated order and size files out of `layout/` and repeat the build.
 Host profile feedback is a separate setting.
 
+## Profiling translated regions
+
+The [200-region experiment](research.md#extending-foreground-profile-feedback-to-200-regions)
+uses a local compiler wrapper in addition to host tuning. The standard
+`echora tune` command only profiles the host. The measurements include
+the routes used to train the compiler and do not establish a speedup
+for other games or scenes.
+
+To repeat the experiment on a prepared translation, keep a separate copy
+of the cache and preserve its original runner and layout for comparison.
+The [selection method](research.md#profile-feedback-on-foreground-guest-code)
+weights each gameplay route equally. It also gives extra weight to the
+two foreground threads sharing a core on the test PC. Identify the
+corresponding threads from a fresh profile if the scheduler changes.
+
+1. Keep the host profile fixed and rank translated regions using the
+   foreground samples. The tested batches were ranks 1–48, 49–120 and
+   121–200. Each batch retained the optimized libraries from earlier
+   batches as its starting point.
+2. For each selected `gen_r_*` crate append `-Copt-level=3` and
+   `-Cprofile-generate=DIR` to rustc. Pass the generation flag to each
+   containing `echora_bundle_*` link too. Use a fresh absolute directory
+   for each batch. Force Cargo to rebuild the selected regions when
+   wrapper flags change, since changing a wrapper alone can leave
+   previous artifacts in place.
+3. Run both [saved routes](development.md#repeatable-gameplay-benchmarks)
+   to completion. Merge the resulting raw counters with the same
+   toolchain's `llvm-profdata merge`. Replace the generation flag with
+   `-Cprofile-use=FILE` on those crates and rebuild.
+4. Refresh the ordered symbol sizes from the linked libraries, dropping
+   symbols that no longer exist. Relink and verify that the final
+   libraries contain no LLVM profile counters. Time both routes again
+   without instrumentation. Compare full windows, including loading
+   stalls, and check for skipped GPU work and synchronization errors.
+
+Keep the profiles and translation artifacts local. A clean build loses
+this tuning. The [first eleven-region experiment](research.md#feedback-on-selected-guest-regions)
+shows why a faster individual thread can leave gameplay unchanged.
+
 ## Profile-guided host builds
 
 After preparing the game, you can optimize the runner on the same
