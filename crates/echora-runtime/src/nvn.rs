@@ -1215,7 +1215,19 @@ impl StorageMemo {
 /// Recorded fixed-function state, shared by commands binding the same
 /// snapshots. Commands with no state use one empty pointer value.
 #[derive(Clone, Debug, Default)]
-pub struct StateSnapshots(Option<std::sync::Arc<Vec<BTreeMap<String, Args>>>>);
+pub struct StateSnapshots(Option<std::sync::Arc<SnapshotData>>);
+
+/// Keep the guest word immutable at record time. Only inspection and
+/// capture need the equivalent property map for packed raster states.
+#[derive(Debug)]
+enum SnapshotData {
+    Named(Vec<BTreeMap<String, Args>>),
+    Packed {
+        kind: PackedState,
+        bits: u64,
+        properties: std::sync::OnceLock<[BTreeMap<String, Args>; 1]>,
+    },
+}
 
 /// Store the latest command and report whether its immutable state changed.
 /// Equal snapshots can keep their decoded fields, but diagnostic arguments
@@ -1246,6 +1258,13 @@ fn replace_snapshot(
 }
 
 impl StateSnapshots {
+    fn packed(&self) -> Option<(PackedState, u64)> {
+        match self.0.as_deref()? {
+            SnapshotData::Packed { kind, bits, .. } => Some((*kind, *bits)),
+            SnapshotData::Named(_) => None,
+        }
+    }
+
     pub(super) fn ptr_eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
@@ -1257,7 +1276,7 @@ impl StateSnapshots {
 
 impl From<Vec<BTreeMap<String, Args>>> for StateSnapshots {
     fn from(states: Vec<BTreeMap<String, Args>>) -> Self {
-        Self((!states.is_empty()).then(|| std::sync::Arc::new(states)))
+        Self((!states.is_empty()).then(|| std::sync::Arc::new(SnapshotData::Named(states))))
     }
 }
 
@@ -1265,7 +1284,15 @@ impl std::ops::Deref for StateSnapshots {
     type Target = [BTreeMap<String, Args>];
 
     fn deref(&self) -> &Self::Target {
-        self.0.as_deref().map_or(&[], Vec::as_slice)
+        match self.0.as_deref() {
+            None => &[],
+            Some(SnapshotData::Named(states)) => states,
+            Some(SnapshotData::Packed {
+                kind,
+                bits,
+                properties,
+            }) => properties.get_or_init(|| [packed_properties(*bits, *kind)]),
+        }
     }
 }
 
@@ -9867,7 +9894,7 @@ fn stencil_face_property<'a>(
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum PackedState {
     Blend,
     Color,
@@ -9884,8 +9911,7 @@ const POLYGON_FIELDS: [(&str, u32, u32); 4] = [
     ("PolygonOffsetEnables", 15, 15),
 ];
 
-/// Share decoded guest states across binds, retaining the property
-/// names older archived commands use.
+/// Share immutable guest state across binds on this recording thread.
 fn packed_state_snapshot(bits: u64, kind: PackedState) -> StateSnapshots {
     thread_local! {
         static SNAPSHOTS: std::cell::RefCell<[Option<(u64, StateSnapshots)>; 80]> =
@@ -9901,121 +9927,132 @@ fn packed_state_snapshot(bits: u64, kind: PackedState) -> StateSnapshots {
         {
             return snapshot.clone();
         }
-        let mut properties = BTreeMap::from([("@Offset".into(), Args::default())]);
-        match kind {
-            PackedState::Blend => {
-                for (property, shift, mask) in BLEND_FIELDS {
-                    properties.insert(
-                        property.into(),
-                        Args {
-                            x: [u64::from((word >> shift) & mask), 0, 0, 0],
-                            ..Args::default()
-                        },
-                    );
-                }
+        let snapshot = StateSnapshots(Some(std::sync::Arc::new(SnapshotData::Packed {
+            kind,
+            bits,
+            properties: Default::default(),
+        })));
+        *slot = Some((bits, snapshot.clone()));
+        snapshot
+    })
+}
+
+/// Expand a packed snapshot using the property names in archived commands.
+fn packed_properties(bits: u64, kind: PackedState) -> BTreeMap<String, Args> {
+    let word = bits as u32;
+    let upper = (bits >> 32) as u32;
+    let mut properties = BTreeMap::from([("@Offset".into(), Args::default())]);
+    match kind {
+        PackedState::Blend => {
+            for (property, shift, mask) in BLEND_FIELDS {
                 properties.insert(
-                    "BlendFunc".into(),
+                    property.into(),
                     Args {
-                        x: upper.to_le_bytes().map(|factor| u64::from(factor & 127)),
-                        ..Args::default()
-                    },
-                );
-                properties.insert(
-                    "BlendEquation".into(),
-                    Args {
-                        x: [
-                            u64::from((word >> 24) & 7),
-                            u64::from((word >> 28) & 7),
-                            0,
-                            0,
-                        ],
+                        x: [u64::from((word >> shift) & mask), 0, 0, 0],
                         ..Args::default()
                     },
                 );
             }
-            PackedState::ChannelMask => {
-                for index in 0..8 {
-                    let mask = u64::from(word >> (index * 4));
-                    // The fifth argument (alpha) is in V1 in archived binds.
-                    properties.insert(
-                        format!("ChannelMask/{index}"),
-                        Args {
-                            x: [index, mask & 1, (mask >> 1) & 1, (mask >> 2) & 1],
-                            v: [0, (mask >> 3) & 1],
-                        },
-                    );
-                }
+            properties.insert(
+                "BlendFunc".into(),
+                Args {
+                    x: upper.to_le_bytes().map(|factor| u64::from(factor & 127)),
+                    ..Args::default()
+                },
+            );
+            properties.insert(
+                "BlendEquation".into(),
+                Args {
+                    x: [
+                        u64::from((word >> 24) & 7),
+                        u64::from((word >> 28) & 7),
+                        0,
+                        0,
+                    ],
+                    ..Args::default()
+                },
+            );
+        }
+        PackedState::ChannelMask => {
+            for index in 0..8 {
+                let mask = u64::from(word >> (index * 4));
+                // The fifth argument (alpha) is in V1 in archived binds.
+                properties.insert(
+                    format!("ChannelMask/{index}"),
+                    Args {
+                        x: [index, mask & 1, (mask >> 1) & 1, (mask >> 2) & 1],
+                        v: [0, (mask >> 3) & 1],
+                    },
+                );
             }
-            PackedState::Color => {
-                for (name, value) in [
-                    ("LogicOp", (word >> 16) & 255),
-                    ("AlphaTest", (word >> 24) & 15),
-                ] {
-                    properties.insert(
-                        name.into(),
-                        Args {
-                            x: [u64::from(value), 0, 0, 0],
-                            ..Args::default()
-                        },
-                    );
-                }
-                for target in 0..8 {
-                    if word & (1 << (8 + target)) != 0 {
-                        properties.insert(
-                            format!("BlendEnable/{target}"),
-                            Args {
-                                x: [target, 1, 0, 0],
-                                ..Args::default()
-                            },
-                        );
-                    }
-                }
+        }
+        PackedState::Color => {
+            for (name, value) in [
+                ("LogicOp", (word >> 16) & 255),
+                ("AlphaTest", (word >> 24) & 15),
+            ] {
+                properties.insert(
+                    name.into(),
+                    Args {
+                        x: [u64::from(value), 0, 0, 0],
+                        ..Args::default()
+                    },
+                );
             }
-            PackedState::DepthStencil => {
-                for (name, shift, mask) in DEPTH_FIELDS {
+            for target in 0..8 {
+                if word & (1 << (8 + target)) != 0 {
                     properties.insert(
-                        name.into(),
+                        format!("BlendEnable/{target}"),
                         Args {
-                            x: [u64::from((word >> shift) & mask), 0, 0, 0],
-                            ..Args::default()
-                        },
-                    );
-                }
-                for (face, shift) in [(1, 0), (2, 16)] {
-                    let side = u64::from(upper >> shift);
-                    properties.insert(
-                        format!("StencilFunc/{face}"),
-                        Args {
-                            x: [face, side & 15, 0, 0],
-                            ..Args::default()
-                        },
-                    );
-                    properties.insert(
-                        format!("StencilOp/{face}"),
-                        Args {
-                            x: [face, (side >> 4) & 15, (side >> 12) & 15, (side >> 8) & 15],
-                            ..Args::default()
-                        },
-                    );
-                }
-            }
-            PackedState::Polygon => {
-                for (property, shift, mask) in POLYGON_FIELDS {
-                    let value = (word >> shift) & mask;
-                    properties.insert(
-                        property.into(),
-                        Args {
-                            x: [u64::from(value), 0, 0, 0],
+                            x: [target, 1, 0, 0],
                             ..Args::default()
                         },
                     );
                 }
             }
         }
-        let snapshot: StateSnapshots = vec![properties].into();
-        *slot = Some((bits, snapshot.clone()));
-        snapshot
-    })
+        PackedState::DepthStencil => {
+            for (name, shift, mask) in DEPTH_FIELDS {
+                properties.insert(
+                    name.into(),
+                    Args {
+                        x: [u64::from((word >> shift) & mask), 0, 0, 0],
+                        ..Args::default()
+                    },
+                );
+            }
+            for (face, shift) in [(1, 0), (2, 16)] {
+                let side = u64::from(upper >> shift);
+                properties.insert(
+                    format!("StencilFunc/{face}"),
+                    Args {
+                        x: [face, side & 15, 0, 0],
+                        ..Args::default()
+                    },
+                );
+                properties.insert(
+                    format!("StencilOp/{face}"),
+                    Args {
+                        x: [face, (side >> 4) & 15, (side >> 12) & 15, (side >> 8) & 15],
+                        ..Args::default()
+                    },
+                );
+            }
+        }
+        PackedState::Polygon => {
+            for (property, shift, mask) in POLYGON_FIELDS {
+                let value = (word >> shift) & mask;
+                properties.insert(
+                    property.into(),
+                    Args {
+                        x: [u64::from(value), 0, 0, 0],
+                        ..Args::default()
+                    },
+                );
+            }
+        }
+    }
+    properties
 }
 
 const BLEND_FIELDS: [(&str, u32, u32); 5] = [
@@ -15695,6 +15732,55 @@ mod tests {
     #[ignore = "manual queue replay benchmark with program changes"]
     fn replay_program_binding_cost() {
         measure_binding_replay(false, true);
+    }
+
+    #[test]
+    #[ignore = "manual packed raster state replay benchmark"]
+    fn packed_raster_binding_cost() {
+        let states = [
+            (
+                "BindDepthStencilState",
+                PackedState::DepthStencil,
+                0x1118_1118_0000_0022,
+            ),
+            ("BindBlendState", PackedState::Blend, 0x0102_0102_110c_0000),
+            ("BindColorState", PackedState::Color, 0x0003_0100),
+            (
+                "BindChannelMaskState",
+                PackedState::ChannelMask,
+                0xffff_ffff,
+            ),
+            ("BindPolygonState", PackedState::Polygon, 0x14),
+        ];
+        let mut commands = Vec::new();
+        for i in 0..128 {
+            for (name, kind, bits) in states {
+                let change = match kind {
+                    PackedState::Blend => 1 << 24,
+                    PackedState::Color => 1 << 8,
+                    _ => 1,
+                };
+                commands.push(Command {
+                    name,
+                    x: [i; 8],
+                    v: [0; 8],
+                    captured: Vec::new(),
+                    states: packed_state_snapshot(bits ^ ((i & 1) * change), kind),
+                });
+            }
+        }
+        let list = std::sync::Arc::new(commands);
+        measure_lists(vec![list.clone(); 100], |nvn| {
+            for command in list.iter().rev().take(5) {
+                let key = match command.name {
+                    "BindBlendState" => "BindBlendState/0",
+                    key => key,
+                };
+                let saved = &nvn.render.state[key];
+                assert!(saved.states.ptr_eq(&command.states));
+                assert_eq!(saved.x, command.x);
+            }
+        });
     }
 
     #[test]

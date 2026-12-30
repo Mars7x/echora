@@ -2429,7 +2429,7 @@ fn storage_contains(base: u64, size: u64, address: u64, length: u64) -> bool {
 /// Queue-local fixed-function state decoded when the guest binds it.
 /// Keep the original commands alongside it for logging and capture. The
 /// viewport, stencil reference and masks, and blend constants are dynamic.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RasterBindings {
     cull: u64,
     front_face: u64,
@@ -2488,15 +2488,18 @@ impl RasterBindings {
         state: &mut super::FastMap<&'static str, Command>,
     ) {
         static EMPTY: BTreeMap<String, super::Args> = BTreeMap::new();
-        let props = command.states.first().unwrap_or(&EMPTY);
-        let value = |name: &str, default| props.get(name).map_or(default, |args| args.x[0]);
+        use super::PackedState;
+        let properties = || command.states.first().unwrap_or(&EMPTY);
         macro_rules! keys {
             ($name:literal, $($slot:literal),*) => {
                 [$(concat!($name, "/", $slot)),*]
             };
         }
         let (key, slot) = if kind == "BindBlendState" {
-            let slot = value("BlendTarget", 0);
+            let slot = match command.states.packed() {
+                Some((PackedState::Blend, bits)) => bits & 7,
+                _ => properties().get("BlendTarget").map_or(0, |args| args.x[0]),
+            };
             let key = if slot < MAX_COLOR_TARGETS as u64 {
                 keys!("BindBlendState", 0, 1, 2, 3, 4, 5, 6, 7)[slot as usize]
             } else {
@@ -2510,6 +2513,13 @@ impl RasterBindings {
         if !super::replace_snapshot(state, key, command) {
             return;
         }
+        if let Some((packed, bits)) = command.states.packed()
+            && self.bind_packed(kind, packed, bits)
+        {
+            return;
+        }
+        let props = properties();
+        let value = |name: &str, default| props.get(name).map_or(default, |args| args.x[0]);
         match kind {
             "BindPolygonState" => {
                 self.polygon =
@@ -2544,16 +2554,83 @@ impl RasterBindings {
             }
             "BindBlendState" => {
                 if slot < MAX_COLOR_TARGETS as u64 {
-                    self.bind_blend(slot as usize, props);
+                    self.bind_blend(
+                        slot as usize,
+                        props.get("BlendFunc").map(|a| a.x),
+                        props.get("BlendEquation").map(|a| [a.x[0], a.x[1]]),
+                    );
                 }
             }
             _ => unreachable!(),
         }
     }
 
+    /// Fall back to the named properties if a command has an unexpected
+    /// snapshot kind. Each packed word uses the layout of its setters.
+    fn bind_packed(&mut self, kind: &str, packed: super::PackedState, bits: u64) -> bool {
+        use super::PackedState;
+        match (packed, kind) {
+            (PackedState::Polygon, "BindPolygonState") => {
+                let [cull, front, mode, offset] =
+                    super::POLYGON_FIELDS.map(|(_, shift, mask)| (bits >> shift) & u64::from(mask));
+                self.cull = cull;
+                self.front_face = front;
+                self.polygon = polygon_raster(mode, offset);
+                true
+            }
+            (PackedState::DepthStencil, "BindDepthStencilState") => {
+                let [test, write, stencil, compare] =
+                    super::DEPTH_FIELDS.map(|(_, shift, mask)| (bits >> shift) & u64::from(mask));
+                self.depth_test = test != 0;
+                self.depth_write = write != 0;
+                self.stencil_test = stencil != 0;
+                self.depth_compare = compare_op(compare);
+                self.stencil = std::array::from_fn(|face| {
+                    let side = bits >> (32 + face * 16);
+                    StencilFace {
+                        fail: stencil_op((side >> 4) & 15),
+                        depth_fail: stencil_op((side >> 12) & 15),
+                        pass: stencil_op((side >> 8) & 15),
+                        compare: compare_op(side & 15),
+                        compare_mask: 0,
+                        write_mask: 0,
+                        reference: 0,
+                    }
+                });
+                true
+            }
+            (PackedState::Color, "BindColorState") => {
+                self.logic_op = (bits >> 16) & 255;
+                for (index, blend) in self.blends.iter_mut().enumerate() {
+                    blend.enable = bits & (1 << (8 + index)) != 0;
+                }
+                true
+            }
+            (PackedState::ChannelMask, "BindChannelMaskState") => {
+                for (index, blend) in self.blends.iter_mut().enumerate() {
+                    blend.write_mask =
+                        vk::ColorComponentFlags::from_raw((bits >> (index * 4)) as u32 & 15);
+                }
+                true
+            }
+            (PackedState::Blend, "BindBlendState") => {
+                let factors = ((bits >> 32) as u32)
+                    .to_le_bytes()
+                    .map(|factor| u64::from(factor & 127));
+                self.bind_blend(
+                    (bits & 7) as usize,
+                    Some(factors),
+                    Some([(bits >> 24) & 7, (bits >> 28) & 7]),
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// A blend bind replaces only the selected target's factors and equations.
     /// Per-target enables and masks come from separate state objects.
-    fn bind_blend(&mut self, slot: usize, props: &BTreeMap<String, super::Args>) {
+    fn bind_blend(&mut self, slot: usize, factors: Option<[u64; 4]>, equations: Option<[u64; 2]>) {
         let blend = &mut self.blends[slot];
         *blend = Blend {
             enable: blend.enable,
@@ -2561,21 +2638,20 @@ impl RasterBindings {
             ..Default::default()
         };
         self.unknown_factors.retain(|(target, _)| *target != slot);
-        if let Some(func) = props.get("BlendFunc") {
-            if let [Some(src), Some(dst), Some(src_alpha), Some(dst_alpha)] =
-                func.x.map(blend_factor)
+        if let Some(func) = factors {
+            if let [Some(src), Some(dst), Some(src_alpha), Some(dst_alpha)] = func.map(blend_factor)
             {
                 blend.color.0 = src;
                 blend.color.1 = dst;
                 blend.alpha.0 = src_alpha;
                 blend.alpha.1 = dst_alpha;
             } else {
-                self.unknown_factors.push((slot, func.x));
+                self.unknown_factors.push((slot, func));
             }
         }
-        if let Some(equation) = props.get("BlendEquation") {
-            blend.color.2 = blend_op(equation.x[0]);
-            blend.alpha.2 = blend_op(equation.x[1]);
+        if let Some(equation) = equations {
+            blend.color.2 = blend_op(equation[0]);
+            blend.alpha.2 = blend_op(equation[1]);
         }
     }
 }
@@ -19603,6 +19679,45 @@ mod target_tests {
         raster.bind(kind, &first, &mut state);
         assert_eq!(raster.blends[3], saved);
         assert_eq!(raster.unknown_factors, [(1, [16, 6, 2, 1])]);
+    }
+
+    #[test]
+    fn packed_raster_binds_match_named_snapshots_without_expanding_them() {
+        use crate::nvn::{FastMap, PackedState, SnapshotData, packed_state_snapshot};
+
+        let mut packed = super::RasterBindings::default();
+        let mut named = packed.clone();
+        let mut packed_state = FastMap::default();
+        let mut named_state = FastMap::default();
+        let mut bits = 0u64;
+        for i in 0..256 {
+            for (name, kind) in [
+                ("BindColorState", PackedState::Color),
+                ("BindChannelMaskState", PackedState::ChannelMask),
+                ("BindBlendState", PackedState::Blend),
+                ("BindPolygonState", PackedState::Polygon),
+                ("BindDepthStencilState", PackedState::DepthStencil),
+            ] {
+                let mut command = Command {
+                    name,
+                    x: [i; 8],
+                    v: [0; 8],
+                    captured: Vec::new(),
+                    states: packed_state_snapshot(bits, kind),
+                };
+                packed.bind(name, &command, &mut packed_state);
+                let Some(SnapshotData::Packed { properties, .. }) = command.states.0.as_deref()
+                else {
+                    panic!("expected packed state")
+                };
+                assert!(properties.get().is_none());
+                command.states = command.states.to_vec().into();
+                named.bind(name, &command, &mut named_state);
+                assert_eq!(packed, named, "{name} {bits:#x}");
+            }
+            // Exercise every blend slot, both stencil faces and unknown factors.
+            bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+        }
     }
 
     #[test]

@@ -6026,6 +6026,62 @@ The forest averaged 588 ns per depth and stencil bind and 322 ns
 per blend bind. The room averaged 566 and 320 ns respectively.
 Both profiles passed the replay checks.
 
+### Replaying packed raster state directly
+
+Recording a polygon, depth and stencil, blend, color or channel mask
+bind now retains the guest word from that call. Replay decodes it
+directly. A later read for diagnostics or capture builds the original
+named properties once per immutable snapshot. Named snapshots still
+use their original path. A test compares every decoded raster field
+after 1,280 binds and checks that replay leaves the property maps
+unbuilt. The test includes separate stencil faces, all eight blend
+slots, unknown factors and changes to independent fields.
+
+For the [replay benchmarks](development.md#timing-recorded-graphics-state)
+we pinned release builds to CPU 4 with 16 code generation units and
+LTO disabled. We alternated order over 12 pairs. The table reports
+medians of run medians, in milliseconds per batch. The packed case
+uses 64,000 binds. The other cases use 65,536 commands.
+
+| Batch | Previous | Packed path |
+| --- | ---: | ---: |
+| Changing packed states | 7.876 | 2.492 |
+| Empty named snapshots changing every bind | 2.546 | 2.656 |
+| Empty named snapshots changing every other bind | 2.138 | 2.216 |
+| Empty named snapshots reused throughout | 1.832 | 1.844 |
+| Mixed bindings and scissors | 0.756 | 0.756 |
+
+All 12 packed pairs improved. The empty named cases cost up to 1.7 ns
+more per command. The mixed test stayed within 0.1%. Recording time
+and GPU work are outside these measurements.
+
+We collected a new host profile on both Radeon routes. The six
+translated libraries retained identical text and read-only data.
+Runs below used no profiling counters.
+
+| Route | New build ran | Previous FPS | New FPS | Previous replay ms/frame | New replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | First | 33.923 | 34.780 | 22.704 | 21.735 |
+| Room | Second | 35.740 | 34.592 | 14.840 | 14.072 |
+| Forest | Second | 33.937 | 34.741 | 22.470 | 21.769 |
+| Room | First | 35.305 | 35.506 | 14.692 | 14.827 |
+| Room repeat | Second | 35.101 | 35.205 | 14.409 | 14.216 |
+| Room repeat | First | 35.034 | 35.269 | 14.621 | 14.140 |
+
+The two forest runs averaged 34.761 FPS, up 2.4% from 33.930.
+From presents 3,900 to 4,600 the new runs reached 37.223 and
+36.908 FPS. Forest p95 rose from 39.168 to 40.695 ms in the first
+pair and fell from 40.714 to 38.828 ms in the second.
+
+The room results were mixed. Three pairs improved slightly, but
+the mean across four runs went from 35.295 to 35.143 FPS. In the
+first pair, aggregate foreground guest time increased from 69.358
+to 72.667 ms/frame across threads while replay time fell. Pool
+waits increased from 4.631 to 5.877 s over the same 1,600 frames.
+We kept the change for the repeatable forest and packed state gains.
+All twelve comparison runs passed the replay checks. Every interval
+exceeded 16.67 ms.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

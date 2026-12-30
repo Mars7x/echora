@@ -579,6 +579,22 @@ every state. Run `equal_vertex_arrays_share_snapshots` to check changed
 guest bytes and captured arguments. Compare the [measurements](research.md#replaying-recorded-graphics-state)
 with the two mixed workloads below.
 
+For [packed raster states](research.md#replaying-packed-raster-state-directly)
+use the same CPU and logging settings. Each batch replays the same
+640-command list 100 times. Each five-command group binds depth and
+stencil, blend, color, channel masks and polygon state. The values
+alternate between groups. The test checks the latest snapshots and
+arguments after each batch. Recording is outside the timed loop.
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  cargo test --release --frozen -p echora-runtime --lib packed_raster_binding_cost \
+  -- --ignored --nocapture
+```
+
+Run `packed_raster_binds_match_named_snapshots_without_expanding_them`
+to compare all decoded fields with the named property path.
+
 ## Checking repeated DMA-BUF imports
 
 On a Linux GPU with DMA-BUF import and access to `/dev/udmabuf`, run
@@ -1141,7 +1157,7 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 16 examples
+The common runtime and translator contain the following 17 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
@@ -1151,7 +1167,7 @@ memory layout. Only one title supplied the gameplay measurements.
 | Scheduling | [Reuse wake scans](research.md#scanning-waits-after-a-yield), [select eligible workers](research.md#selecting-workers-for-preemption), [interrupt pool waits](research.md#preempting-guest-threads-during-memory-pool-waits) | Frequent yields, priority changes or a worker waiting for replay |
 | Guest memory | [Group written pages](research.md#tracking-host-writes-in-groups-of-64-pages), [use native aligned additions and swaps](research.md#native-aligned-atomic-additions-and-swaps) | Bulk mappings or shared counters and locks |
 | Translation | [Recognize byte comparisons with separate sign branches](research.md#byte-comparisons-with-separate-sign-branches) | The guest compiler emits the matching instruction sequence |
-| NVN recording and replay | [Read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place) | Many short recordings, calls and repeated list handles |
+| NVN recording and replay | [Read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place), [replay packed raster state](research.md#replaying-packed-raster-state-directly) | Many short recordings, calls and repeated list handles |
 | Draw setup | [Share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Repeated vertex input layouts or texture sampling |
 | GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait) | Live DMA-BUF pages, partially overlapping submissions or short uniform ranges |
 | Streaming | [Compare repeated packets in guest memory](research.md#comparing-repeated-streaming-packets-in-guest-memory) | Repeated inputs to the streaming decoder |
