@@ -2228,9 +2228,25 @@ mismatch, a back edge or an indirect jump goes through the usual match.
 
 The compiler limits label nesting to 80 arms. It leaves the original
 dispatch in place for larger windows, structured trees, dense dispatch,
-cached stops, deferred charges, local step counts and windows with no
-forward targets. The [gameplay comparison](research.md#direct-forward-jumps-in-split-windows)
+cached stops, deferred charges and windows with no forward targets.
+The [gameplay comparison](research.md#direct-forward-jumps-in-split-windows)
 uses `direct-call-regs,forward-dispatch` on selected regions.
+
+Forward dispatch also works with [local instruction counts](#the-step-count-in-a-window-local-opt-in).
+With `split-ticks,steps-local`, both dispatch forms publish the local
+counter after the window body returns, including a trap or host boundary.
+The branch shortcut still runs the block finish check. Calls publish
+the counter before entering the callee and reload it on return.
+
+The [gameplay comparison](research.md#local-step-counts-with-forward-dispatch)
+showed different results across routes. To check generated calls and
+instruction budgets, run
+
+```sh
+cargo test --frozen -p echora-aot-tests \
+  --features direct-call-regs,forward-dispatch,split-ticks,steps-local \
+  --test steps_local --test steps_local_calls
+```
 
 ## Options on some regions only
 

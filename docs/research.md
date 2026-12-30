@@ -5798,6 +5798,37 @@ There were no stale submissions, sync timeouts or skipped GPU
 operations. Every interval exceeded 16.67 ms. The room scarcely
 changed and the forest slowed down. We left queue selection unchanged.
 
+### Local step counts with forward dispatch
+
+The translator can now combine [forward dispatch](codegen-speed.md#forward-dispatch-opt-in)
+with [local step counts](codegen-speed.md#the-step-count-in-a-window-local-opt-in).
+The block still publishes its PC and runs the finish check before a
+forward jump. The two dispatch paths share a window exit that writes
+back the instruction count even on early returns. Tests compare
+registers, budgets, traps, host boundaries and calls with ordinary
+charging. Neither option is on by default.
+
+We added `steps-local` to the first 48 regions from the
+[foreground ranking](#profile-feedback-on-foreground-guest-code) of
+the 200-region profile build. The trial retained all 3,011 forward
+dispatch loops in those regions. We trained those 48 regions again
+on both routes, refreshed the layout sizes and placed the five changed
+libraries beside an identical copy of the installed host runner.
+Ordered code grew from 178,917,303 to 180,417,273 bytes.
+
+| Route | Trial order | Previous FPS | Local FPS | Previous foreground instructions/µs | Local foreground instructions/µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | First | 33.803 | 33.990 | 242.26 | 242.89 |
+| Forest | Second | 33.658 | 33.549 | 241.25 | 237.41 |
+| Room | Second | 35.014 | 35.549 | 264.85 | 270.43 |
+| Room | First | 35.335 | 35.534 | 268.50 | 269.47 |
+
+Both room comparisons improved slightly. The forest gain did not
+repeat. None of the eight runs skipped GPU work, reported stale
+submissions or timed out on synchronization. Every frame exceeded
+16.67 ms. The checkpoint hashes matched and the installed translation
+kept its previous options.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

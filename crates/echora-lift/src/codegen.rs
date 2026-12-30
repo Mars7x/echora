@@ -8962,50 +8962,36 @@ pub fn emit_rust_split_to_regions<E>(
                 && structured.is_none()
                 && !CACHED_STOP.get()
                 && !DEFERRED_CHARGES.get()
-                && !STEPS_LOCAL.get()
                 && let Some(forward) = forward_dispatch(&body)
             {
                 output.push_str(&forward);
-                output.push_str("}\nlet result = body(m, &mut r);\n");
-                output.push_str(&locals.store());
-                output.push_str("    result\n}\n");
-                continue;
-            }
-            if dense {
-                writeln!(
-                    output,
-                    "    loop {{\n        match next_pc.wrapping_sub({base:#x}).rotate_right(2) {{"
-                )
-                .unwrap();
             } else {
-                output.push_str("    loop {\n        match next_pc {\n");
+                if dense {
+                    writeln!(
+                        output,
+                        "    loop {{\n        match next_pc.wrapping_sub({base:#x}).rotate_right(2) {{"
+                    )
+                    .unwrap();
+                } else {
+                    output.push_str("    loop {\n        match next_pc {\n");
+                }
+                output.push_str(&body);
+                output.push_str("}\n");
+                if CACHED_STOP.get() && !DEFERRED_CHARGES.get() && !STEPS_LOCAL.get() {
+                    // Every backward dispatch reloads the stop word.
+                    output.push_str("if next_pc <= m.cpu.pc { stop = m.stop.load(std::sync::atomic::Ordering::Relaxed); }\n");
+                }
+                output.push_str("m.cpu.pc = next_pc;\nm.finish_block()?;\n}\n");
             }
-            output.push_str(&body);
-            if STEPS_LOCAL.get() && !DEFERRED_CHARGES.get() {
-                // The local count goes back before anything after the window
-                // sees the steps. `Core::finish_block` reads no step count
-                // (host checks are the charges' since split ticks), so it needs
-                // no store of the local before it.
-                output.push_str(
-                "}\nm.cpu.pc = next_pc;\nm.finish_block()?;\n}\n}\nlet mut st = m.steps;\nlet result = body(m, &mut r, &mut st);\nm.steps = st;\n",
-            );
-            } else if DEFERRED_CHARGES.get() {
-                // The deferred blocks' instructions count before anything
-                // after the window (the host's trap settling and checks) sees
-                // the steps.
-                output.push_str(
-                "}\nm.cpu.pc = next_pc;\nm.finish_block()?;\n}\n}\nlet mut pending = 0u64;\nlet result = body(m, &mut r, &mut pending);\nm.steps += pending;\n",
-            );
-            } else if CACHED_STOP.get() {
-                // A backward dispatch reloads the stop word, so every loop
-                // sees a preemption within an iteration.
-                output.push_str(
-                "}\nif next_pc <= m.cpu.pc { stop = m.stop.load(std::sync::atomic::Ordering::Relaxed); }\nm.cpu.pc = next_pc;\nm.finish_block()?;\n}\n}\nlet result = body(m, &mut r);\n",
-            );
+            // Both dispatch forms leave through the same inlined body.
+            // Publish the exact step count even when it returned a trap.
+            output.push_str("}\n");
+            if DEFERRED_CHARGES.get() {
+                output.push_str("let mut pending = 0u64;\nlet result = body(m, &mut r, &mut pending);\nm.steps += pending;\n");
+            } else if STEPS_LOCAL.get() {
+                output.push_str("let mut st = m.steps;\nlet result = body(m, &mut r, &mut st);\nm.steps = st;\n");
             } else {
-                output.push_str(
-                "}\nm.cpu.pc = next_pc;\nm.finish_block()?;\n}\n}\nlet result = body(m, &mut r);\n",
-            );
+                output.push_str("let result = body(m, &mut r);\n");
             }
             output.push_str(&locals.store());
             output.push_str("    result\n}\n");
@@ -10024,6 +10010,27 @@ mod tests {
         assert!(window.contains("if next_pc == 0x1010 { break 'arm0x1010; }"));
         assert!(window.contains("pc => return Err(Trap::MissingBlock { pc })"));
         assert!(!window.contains("if next_pc == 0x1000"));
+    }
+
+    #[test]
+    fn forward_dispatch_publishes_local_steps_on_every_exit() {
+        let translation = discover(
+            &[region(&[0x9400_0002, 0x17ff_ffff, 0xd65f_03c0])],
+            &[0x1000],
+            3,
+        )
+        .unwrap();
+        let options = EmitOptions {
+            split_ticks: true,
+            steps_local: true,
+            forward_dispatch: true,
+            direct_call_regs: true,
+            ..Default::default()
+        };
+        let (_, regions) = emit_rust_split_with(&translation, SPLIT_WINDOW_BITS, options);
+        let window = regions[0].1.split("fn run_window_").nth(1).unwrap();
+        assert!(window.contains("if next_pc == 0x1004 { break 'arm0x1004; }"));
+        assert!(window.contains("let result = body(m, &mut r, &mut st);\nm.steps = st;"));
     }
 
     #[test]
