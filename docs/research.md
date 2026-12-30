@@ -5913,7 +5913,8 @@ checkpoint manifests verified.
 ### Profiling five more regions for thread 85
 
 On the installed [200-region build](#extending-foreground-profile-feedback-to-200-regions)
-we sampled host user time across each full run, including startup.
+we sampled host user time over the benchmark windows. The sampler
+restarts at the profile boundary, excluding startup.
 Among samples in generated region functions on guest thread 85,
 5,545 of 6,782 in the forest and 10,607 of 14,049 in the room landed
 in the 200 selected regions. The next five regions for that thread
@@ -5980,6 +5981,50 @@ reached 33.845 FPS in the forest (36.305 after present 3,900) and
 All ten comparison and verification runs reported zero skipped GPU
 operations, stale submissions and synchronization timeouts. Every
 interval exceeded 16.67 ms. Both original checkpoint hashes matched.
+
+### Longer replay pieces after foreground tuning
+
+On the [texture lookup build](#ruling-out-render-targets-before-decoding-texture-properties)
+we doubled `ECHORA_REPLAY_CHUNK` from 96 to 192. This also raised the
+earliest handoff to another waiting NVN caller from 24 to 48 commands.
+The same runner processed all commands. Times below cover the full
+800 forest intervals or 1,600 room intervals.
+
+| Route | Limit | FPS | Pieces | Replay lock wait s | Combined worker lock wait s | CPU writes waiting for reads | Write wait s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 192 | 33.615 | 208,097 | 1.827 | 5.671 | 113 | 0.362 |
+| Forest | 96 | 33.930 | 351,658 | 1.947 | 5.495 | 0 | 0 |
+| Room | 96 | 35.384 | 431,036 | 1.174 | 11.724 | 0 | 0 |
+| Room | 192 | 34.968 | 235,910 | 1.142 | 11.240 | 263 | 0.787 |
+
+The longer pieces reduced replay lock wait, but both runs encountered
+writes waiting for queued GPU reads and lost about 1% in mean FPS.
+We kept 96. Every interval exceeded 16.67 ms. All four runs reported
+zero skipped GPU operations, stale submissions and sync timeouts.
+
+### Command timings on the texture lookup build
+
+On the same runner, `ECHORA_NVN_PROFILE=1` timed 20,886,302 replayed
+commands in the forest and 31,978,350 in the room. The timer starts
+inside `execute`, so the totals exclude queue traversal, descriptor
+selection and the cost of recording timings. Profiling routes single
+bindings through the general command handler. Compare times within
+these runs. They include instrumentation overhead.
+
+| Command or group | Forest ms/frame | Room ms/frame |
+| --- | ---: | ---: |
+| Replay pieces including queue work | 24.420 | 16.370 |
+| All timed commands | 18.291 | 12.017 |
+| DrawElementsInstanced | 10.418 | 6.030 |
+| DispatchCompute | 1.302 | 1.135 |
+| DispatchComputeIndirect | 0.430 | 0.328 |
+| ReportCounter | 0.967 | 0.513 |
+| BindDepthStencilState | 0.204 | 0.182 |
+| BindBlendState | 0.150 | 0.140 |
+
+The forest averaged 588 ns per depth and stencil bind and 322 ns
+per blend bind. The room averaged 566 and 320 ns respectively.
+Both profiles passed the replay checks.
 
 ### Moving eight-byte clears onto the Radeon
 
