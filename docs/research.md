@@ -6082,6 +6082,27 @@ We kept the change for the repeatable forest and packed state gains.
 All twelve comparison runs passed the replay checks. Every interval
 exceeded 16.67 ms.
 
+The installed runner
+(`0070e39501d5b8cfb01d701a1a492e541f8955e92aca665c7a595e9485b0e063`)
+verified at 34.911 FPS in the forest (37.056 after present 3,900)
+and 35.446 FPS in the room. Replay took 21.741 and 14.499 ms/frame.
+All 2,400 intervals exceeded 16.67 ms.
+
+We repeated the [command profiling runs](#command-timings-on-the-texture-lookup-build)
+separately. Across the five affected commands, mean host time per
+bind fell by 69% in the forest and 70% in the room. Command counts
+vary between runs. These times include profiling overhead.
+
+| Route | Build | Binds | ns/bind | ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Previous | 1,547,225 | 327.39 | 0.633 |
+| Forest | Packed | 1,532,161 | 101.86 | 0.195 |
+| Room | Previous | 2,861,912 | 320.94 | 0.574 |
+| Room | Packed | 2,917,281 | 97.53 | 0.178 |
+
+All verification and profiling runs reported zero skipped GPU work,
+stale submissions and sync timeouts. The checkpoint hashes matched.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
