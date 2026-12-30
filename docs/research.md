@@ -5910,6 +5910,31 @@ opposite directions. We kept the existing dispatch path. All runs
 passed the GPU checks, every interval exceeded 16.67 ms and both
 checkpoint manifests verified.
 
+### Profiling five more regions for thread 85
+
+On the installed [200-region build](#extending-foreground-profile-feedback-to-200-regions)
+we sampled host user time across each full run, including startup.
+Among samples in generated region functions on guest thread 85,
+5,545 of 6,782 in the forest and 10,607 of 14,049 in the room landed
+in the 200 selected regions. The next five regions for that thread
+accounted for 1,143 and 3,224 samples respectively, bringing coverage
+to 98.6% and 98.4%. We trained those five regions on both routes
+(325 functions) and replaced only the first translated library and
+its ordered byte count in a copy of the installed build.
+
+| Route | Regions | FPS | p95 ms | Thread 85 billion instructions | Instructions/µs | Guest ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 205 | 33.589 | 41.295 | 38.182 | 2,717 | 17.568 |
+| Forest | 200 | 34.150 | 38.578 | 34.284 | 2,525 | 16.974 |
+| Room | 200 | 35.335 | 33.651 | 67.520 | 2,542 | 16.603 |
+| Room | 205 | 35.623 | 33.668 | 66.642 | 2,582 | 16.134 |
+
+The forest thread executed 7.6% more instructions per microsecond
+but ran 11.4% more instructions, as in [earlier trials](#feedback-on-selected-guest-regions).
+The room improved by less than 1% in mean FPS. We retained 200 regions.
+All intervals exceeded 16.67 ms. Both original checkpoints verified
+and all runs reported zero skips, stale submissions and sync timeouts.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
