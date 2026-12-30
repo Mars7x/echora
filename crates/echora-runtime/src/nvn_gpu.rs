@@ -10740,18 +10740,14 @@ impl Nvn {
                 let mut current = piece_offset.max(backing_offset);
                 while current < end {
                     let length = (end - current).min(CHUNK);
-                    let address =
-                        backend
-                            .renderer
-                            .address_span(file, at + current - piece_offset, length)?;
-                    if let Some(address) = address {
+                    let address = backend.renderer.address_pages(
+                        file,
+                        at + current - piece_offset,
+                        length,
+                    )?;
+                    if let Some((address, bytes)) = address {
                         let first_page = (gpu + current - backing_offset) >> PAGE_SHIFT;
-                        Self::fill_page_run(
-                            entries,
-                            (first_page - first) as usize,
-                            address,
-                            length,
-                        );
+                        Self::fill_page_run(entries, (first_page - first) as usize, address, bytes);
                     }
                     current += length;
                 }
@@ -10772,7 +10768,7 @@ impl Nvn {
                     .shared_span(base + backing_offset + offset, length)
             }) {
                 Some((file, at)) => {
-                    let address = backend.renderer.address_span(file, at, length)?;
+                    let address = backend.renderer.address_pages(file, at, length)?;
                     if !recorded_span && address.is_some() {
                         backend
                             .provisional_shares
@@ -10784,9 +10780,9 @@ impl Nvn {
                 }
                 None => None,
             };
-            if let Some(address) = address {
+            if let Some((address, bytes)) = address {
                 let first_page = (gpu + offset) >> PAGE_SHIFT;
-                Self::fill_page_run(entries, (first_page - first) as usize, address, length);
+                Self::fill_page_run(entries, (first_page - first) as usize, address, bytes);
             } else {
                 // A fragmented import may still have individual runs.
                 let mut runs: Vec<(u64, u64, i32, u64)> = Vec::new();
@@ -10813,8 +10809,8 @@ impl Nvn {
                 let has_runs = !runs.is_empty();
                 let mut mapped_in_runs = false;
                 for (at, run_length, file, file_at) in runs {
-                    let mapped = backend.renderer.address_span(file, file_at, run_length)?;
-                    if let Some(mapped) = mapped {
+                    let mapped = backend.renderer.address_pages(file, file_at, run_length)?;
+                    if let Some((mapped, bytes)) = mapped {
                         backend
                             .provisional_shares
                             .entry(base)
@@ -10825,7 +10821,7 @@ impl Nvn {
                             entries,
                             (first_page - first) as usize,
                             mapped,
-                            run_length,
+                            bytes,
                         ) != 0;
                     }
                 }

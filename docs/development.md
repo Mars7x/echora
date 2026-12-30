@@ -852,6 +852,14 @@ or resizing the table. The renderer checks these fields even when the
 diagnostic scan is disabled. The local reduction path checks the guest
 binding before substituting its own one-page table.
 
+Run `cargo test -p echora-gpu --lib shared_page_tail` to check
+[unaligned file offsets](research.md#shared-pages-at-unaligned-file-offsets).
+The arithmetic test covers all 4,096 starting offsets. The Vulkan test
+needs buffer device addresses and uses a local allocation to stand in
+for an import. It skips when the device is unavailable. The counter
+`stat: short shared page tails omitted` counts attempts to map a range
+whose last shader page would exceed the rounded file span.
+
 Set `ECHORA_CHECK_PAGE_TABLE=1` for a diagnostic run. After each NVN
 page table build, Echora checks every nonzero entry against the active
 resident buffers, individual imports, retained imports and packed

@@ -422,7 +422,9 @@ now collects deferred reads in submission order, even when the GPU
 finishes several batches during a poll. A [Radeon regression test](docs/research.md#private-pages-and-larger-host-visible-mirrors)
 also caught a stale page address when a larger CPU-visible pool shared
 storage with a private pool. Echora now preserves the private data
-when growing that buffer. The cause of the earlier Radeon faults
+when growing that buffer. Echora also [checks the last shared page](docs/research.md#shared-pages-at-unaligned-file-offsets)
+before giving a shader access to it. A short final page without enough
+backing stays unmapped. The cause of the earlier Radeon faults
 remains open. The
 [page table check](docs/development.md#checking-gpu-page-mappings)
 can stop a diagnostic run if a new table points outside known allocations.

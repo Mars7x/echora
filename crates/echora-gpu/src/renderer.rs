@@ -5398,6 +5398,29 @@ impl Renderer {
         Ok(Some((imported.0, offset - start)))
     }
 
+    /// Device address and byte count usable by whole GPU page table entries.
+    pub fn address_pages(
+        &mut self,
+        file: i32,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<(u64, u64)>, String> {
+        // File imports round the end up from file offset zero. Shader
+        // pages start at the requested byte, so their last page may
+        // extend beyond that rounded end. Never rely on a wider import
+        // from an unrelated pool to make the last page addressable.
+        let bytes = shared_page_bytes(offset, length)?;
+        if bytes < length {
+            self.stat("stat: short shared page tails omitted", 1);
+        }
+        if bytes == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .address_span(file, offset, bytes)?
+            .map(|address| (address, bytes)))
+    }
+
     /// The device address of `length` bytes of guest memory's file `file`
     /// at `offset`, shared in place (a udmabuf, as `import_file`) for the
     /// GPU page table, at most `MAX_SHARED_SPAN` bytes. The span stays until
@@ -10543,6 +10566,16 @@ impl RecycledPageTable {
     }
 }
 
+/// Keep the longest prefix whose shader pages fit in the file import.
+fn shared_page_bytes(offset: u64, length: u64) -> Result<u64, String> {
+    use echora_shader_abi::PAGE_SIZE;
+    let end = offset
+        .checked_add(length)
+        .and_then(|end| end.checked_next_multiple_of(PAGE_SIZE))
+        .ok_or("shared page range overflows")?;
+    Ok(length.min((end - offset) & !(PAGE_SIZE - 1)))
+}
+
 /// Check CPU bookkeeping only, including after a device loss. A page
 /// must fit inside one allocation, even if another starts immediately
 /// after it. Overlapping ranges can have different end addresses.
@@ -12130,6 +12163,73 @@ mod tests {
         renderer.end_buffer_bindings();
         renderer.flush().unwrap();
         assert!(renderer.slot.retired_buffers.is_empty());
+    }
+
+    #[test]
+    fn shared_page_tail_matches_import_bounds_at_every_start_offset() {
+        use echora_shader_abi::PAGE_SIZE as P;
+        for at in 0..P {
+            for length in [0, 1, P - at, P - at + 1, P - 1, P, 2 * P - at, 2 * P] {
+                let bytes = super::shared_page_bytes(at, length).unwrap();
+                let end = (at + length).next_multiple_of(P);
+                assert!(bytes <= length);
+                assert!(at + bytes.next_multiple_of(P) <= end);
+                if bytes < length {
+                    assert!(bytes.is_multiple_of(P));
+                    assert!(at + bytes + P > end);
+                }
+            }
+        }
+        assert!(super::shared_page_bytes(u64::MAX, 2).is_err());
+        assert!(super::shared_page_bytes(u64::MAX - 1, 1).is_err());
+    }
+
+    #[test]
+    fn shared_page_tail_stays_inside_the_import() {
+        use echora_shader_abi::PAGE_SIZE as P;
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        if !renderer.gpu.buffer_device_address {
+            return;
+        }
+        // Stand in for a completed two-page import without requiring DMA-BUF.
+        renderer.resident_buffer(1, 2 * P).unwrap();
+        let (buffer, memory, size) = renderer.resident.remove(&1).unwrap();
+        renderer.report_buffers.remove(&buffer);
+        let address = renderer.buffer_address(buffer).unwrap();
+        let file = 21;
+        renderer.addressed.push(AddressedSpan {
+            file,
+            start: 0,
+            size,
+            buffer,
+            memory,
+            address,
+            #[cfg(target_os = "linux")]
+            imported: 0,
+        });
+        let (start, bytes) = renderer
+            .address_pages(file, 24, 2 * P - 24)
+            .unwrap()
+            .unwrap();
+        let pages: Vec<_> = (0..bytes.div_ceil(P)).map(|i| start + i * P).collect();
+        renderer.set_page_table(0, &pages).unwrap();
+        renderer.check_page_table().unwrap();
+        assert_eq!(pages, [address + 24]);
+        assert_eq!(renderer.address_pages(file, 24, P - 24).unwrap(), None);
+        assert_eq!(
+            renderer.address_pages(file, 24, P - 23).unwrap(),
+            Some((address + 24, P - 23))
+        );
+        assert_eq!(
+            renderer.address_pages(file, 0, P + 1).unwrap(),
+            Some((address, P + 1))
+        );
+        assert_eq!(
+            renderer.address_span(file, 24, 8).unwrap(),
+            Some(address + 24)
+        );
     }
 
     #[test]

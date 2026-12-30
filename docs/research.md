@@ -4162,6 +4162,27 @@ address does not establish that the underlying pages are still the
 same or that queued work no longer needs them. We kept the wait and
 removed the tracing before the next tests.
 
+### Shared pages at unaligned file offsets
+
+File imports round their ends up to a 4,096-byte file boundary. The
+shader reads a full page starting at the requested byte offset. For
+example, a pool starting at byte 24 and ending at byte 8,192 has
+8,168 bytes. Its second shader page would end at byte 8,216, beyond
+the allocation. On Lavapipe the page table checker rejected this
+second entry before the fix. The [regression test](development.md#checking-gpu-page-mappings)
+uses a Vulkan buffer in place of a completed file import.
+
+Echora now maps the longest prefix whose shader pages fit the rounded
+file span. A short final page stays mapped if the import covers it.
+Otherwise that entry stays zero and shader reads there return zero,
+including reads of any valid bytes in that partial page. Byte-range
+bindings still use their exact lengths. The guard applies to whole
+pools, recorded pieces and contiguous runs found during replay.
+
+The earlier Radeon failures passed their table checks. This example
+establishes a separate bounds issue. Its frequency in gameplay and
+effect on device loss remain unknown.
+
 ### Releasing imported buffer ranges
 
 Finalizing a pool previously built fresh lists of removed and surviving
