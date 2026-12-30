@@ -15578,6 +15578,39 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual render queue switching benchmark"]
+    fn render_queue_switch_cost() {
+        let mut nvn = Nvn::default();
+        nvn.gpu_checked = true;
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        for queue in 1..=4 {
+            nvn.switch_render_queue(queue, &mut guest).unwrap();
+            nvn.render.colors = vec![queue];
+        }
+        println!("render state bytes {}", size_of::<RenderState>());
+        for pass in 0..10 {
+            let mut sum = 0;
+            let start = std::time::Instant::now();
+            for i in 0..100_000 {
+                let queue = std::hint::black_box(1 + i % 4);
+                nvn.switch_render_queue(queue, &mut guest).unwrap();
+                sum += nvn.render.colors[0];
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(sum, 250_000);
+            if pass != 0 {
+                println!("ns/switch {:.2}", elapsed.as_secs_f64() * 10_000.0);
+            }
+        }
+    }
+
+    #[test]
     fn draw_depth_mode_follows_the_replay_queue_device() {
         let mut nvn = Nvn::default();
         for address in [0x1000, 0x2000] {

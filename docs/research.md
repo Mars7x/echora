@@ -5759,6 +5759,45 @@ passed replay checks. We retained the shared uniform benchmark and
 removed the extra graphics state tracking. A different workload with
 frequent repeated offsets could benefit from this approach.
 
+### Switching render queues by pointer
+
+The active queue's render state occupied 1,656 bytes on the test host.
+A prototype boxed each state so the queue switch moved pointers. Frame
+captures still cloned the state. In the [four-queue benchmark](development.md#timing-render-queue-switches)
+on CPU 4, 18 alternating pairs after two warm-up pairs gave medians of
+115.18 ns per switch before and 31.99 ns after. The prototype was faster
+in every pair. The benchmark excludes GPU condition changes.
+
+| Route | State | FPS | p95 ms | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Boxed | 33.766 | 38.974 | 22.878 |
+| Forest | Inline | 34.434 | 39.260 | 22.168 |
+| Room | Inline | 35.463 | 33.547 | 14.970 |
+| Room | Boxed | 34.922 | 33.775 | 14.508 |
+
+The prototype used a fresh host profile. The isolated gain did not
+translate to faster frames on either route. We kept the inline state
+and the benchmark.
+
+### Filtering drained queues during replay
+
+A paused replay can leave an empty queue in the pending map. We tried
+excluding those queues from each pass until new work arrived. A test
+drained one queue, paused another twice, then added new commands to
+the first. Each queue recovered the expected scissor rectangle. The
+trial retained inline queue state and used a new host profile.
+
+| Route | Queue selection | FPS | p95 ms | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Nonempty | 33.606 | 43.242 | 22.611 |
+| Forest | All | 34.376 | 39.128 | 22.179 |
+| Room | All | 35.450 | 33.058 | 14.916 |
+| Room | Nonempty | 35.490 | 33.513 | 14.717 |
+
+There were no stale submissions, sync timeouts or skipped GPU
+operations. Every interval exceeded 16.67 ms. The room scarcely
+changed and the forest slowed down. We left queue selection unchanged.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

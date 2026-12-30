@@ -170,6 +170,20 @@ per size. Compare the medians with the submit thread enabled and
 again with `ECHORA_SUBMIT_THREAD=0`. Run the `partial_flush` tests
 under synchronization validation to check read ordering separately.
 
+### Timing render queue switches
+
+```sh
+cargo test --frozen -p echora-runtime --lib \
+  --config 'profile.test.package.echora-runtime.opt-level=3' \
+  render_queue_switch_cost -- --ignored --nocapture
+```
+
+The benchmark rotates between four queues and checks that each queue
+recovers its own color target. It omits GPU work and initial allocations.
+Each process discards the first pass and reports nine passes of 100,000
+switches. Use the median per process and alternate build order on the
+same CPU. See [the comparison](research.md#switching-render-queues-by-pointer).
+
 ### Timing indexed draws
 
 Use the same Vulkan driver for both builds. Run without validation
