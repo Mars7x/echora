@@ -6103,6 +6103,31 @@ vary between runs. These times include profiling overhead.
 All verification and profiling runs reported zero skipped GPU work,
 stale submissions and sync timeouts. The checkpoint hashes matched.
 
+### Sampling the replay worker after packed state changes
+
+With the [packed state build](#replaying-packed-raster-state-directly)
+we set `ECHORA_GPU_TIME=1` and `ECHORA_HOST_PROFILE` on each saved
+route. These runs include timing overhead. The forest profile recorded
+6,163 CPU samples on the replay worker and the room profile 6,922.
+The guest texture upload and validation function accounted for 381
+and 432 samples respectively. In both runs its four most frequently
+sampled host instructions read the second half of a 64-byte chunk in
+the AVX2 texture sampling loop.
+
+| Phase | Forest ms/frame | Room ms/frame |
+| --- | ---: | ---: |
+| Replay | 23.008 | 15.588 |
+| Texture binding | 3.844 | 2.494 |
+| Texture pool entries | 0.470 | 0.250 |
+| Renderer commands | 1.728 | 1.440 |
+| Renderer uniforms, storage and textures | 1.041 | 0.604 |
+| Renderer views and sizes | 0.796 | 0.480 |
+| Renderer descriptor set | 0.517 | 0.362 |
+
+Each phase is part of replay. The table lists selected phases only.
+Both profiles passed replay checks and missed the frame budget on
+every interval.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
