@@ -5668,6 +5668,28 @@ in the room, with 22.392 and 14.707 ms/frame of replay respectively.
 The small changes in opposite directions did not justify switching
 the installed runner.
 
+### Looking up initialized NVN objects by address
+
+We tried replacing the ordered object table with the same hash map
+used for cached bindings. Device fallback still chose the lowest
+address. Serialization and diagnostic dumps sorted objects explicitly.
+The runtime suite passed 637 tests with 24 ignored. We collected new
+host profiles on both routes to account for the changed code.
+
+| Route | Object table | Draws | µs/draw | Replay ms/frame | FPS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Hash map | 1,100,187 | 9.298 | 22.453 | 34.003 |
+| Forest | Tree | 1,136,819 | 9.239 | 22.859 | 33.231 |
+| Room | Tree | 1,374,074 | 8.960 | 14.657 | 35.105 |
+| Room | Hash map | 1,375,176 | 9.045 | 14.662 | 35.352 |
+
+The forest runs differed by 36,632 draws. After the first 100 frames
+they averaged 36.180 and 36.082 FPS respectively. Neither route
+improved per-draw cost. With different amounts of work and a refreshed
+profile, we could not attribute the FPS differences to the lookup.
+We retained the tree. All four runs passed replay checks and the
+original checkpoint hashes matched.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
