@@ -694,6 +694,21 @@ on a Vulkan device with buffer device addresses and shader objects.
 The vertex test compares pixels from aligned positions with those from
 an unaligned stream crossing a page. Unsupported devices can skip it.
 
+## Timing texture source lookups
+
+Run the [source lookup benchmark](research.md#ruling-out-render-targets-before-decoding-texture-properties)
+with a Vulkan device. The fixture first samples a 32 × 32 cached upload,
+then clears a render target for the same texture and checks that the
+next sample selects that target. Each result is the median of eleven
+batches of 100,000 lookups. The benchmark times CPU source selection
+without recording draws.
+
+```sh
+ECHORA_GPU=1 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  cargo test --release --frozen -p echora-runtime --lib texture_source_lookup_cost \
+  -- --ignored --nocapture
+```
+
 ## Timing texture binding eviction
 
 Run the [binding eviction benchmark](research.md#checking-changed-texture-bindings)
@@ -1126,8 +1141,8 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 15 examples
-from the performance work through `b933e22`. Each applies when a game
+The common runtime and translator contain the following 16 examples
+from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
 
@@ -1137,7 +1152,7 @@ memory layout. Only one title supplied the gameplay measurements.
 | Guest memory | [Group written pages](research.md#tracking-host-writes-in-groups-of-64-pages), [use native aligned additions and swaps](research.md#native-aligned-atomic-additions-and-swaps) | Bulk mappings or shared counters and locks |
 | Translation | [Recognize byte comparisons with separate sign branches](research.md#byte-comparisons-with-separate-sign-branches) | The guest compiler emits the matching instruction sequence |
 | NVN recording and replay | [Read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place) | Many short recordings, calls and repeated list handles |
-| Draw setup | [Share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample) | Repeated vertex input layouts or texture sampling |
+| Draw setup | [Share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Repeated vertex input layouts or texture sampling |
 | GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait) | Live DMA-BUF pages, partially overlapping submissions or short uniform ranges |
 | Streaming | [Compare repeated packets in guest memory](research.md#comparing-repeated-streaming-packets-in-guest-memory) | Repeated inputs to the streaming decoder |
 

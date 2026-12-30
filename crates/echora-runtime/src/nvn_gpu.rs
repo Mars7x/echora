@@ -5837,6 +5837,17 @@ impl Nvn {
         levels: u32,
         initialized_only: bool,
     ) -> Option<(u64, u32)> {
+        let own = self.gpu.as_ref()?.renderer.target_info(texture);
+        self.resolve_target_candidates(texture, levels, initialized_only, own)
+    }
+
+    fn resolve_target_candidates(
+        &self,
+        texture: u64,
+        levels: u32,
+        initialized_only: bool,
+        own: Option<TargetInfo>,
+    ) -> Option<(u64, u32)> {
         let renderer = &self.gpu.as_ref()?.renderer;
         // Its own format (or its sRGB twin): a texture object
         // reinterpreting the memory in another format (RGB9E5 over the HDR
@@ -5859,7 +5870,7 @@ impl Nvn {
         // applications rotate texture objects through a ring and initialize
         // one again over other storage or in another format (the target
         // the object last named is then another texture).
-        if renderer.target_info(texture).is_some_and(|target| {
+        if own.is_some_and(|target| {
             (format.is_none() || same_format(target.format))
                 && extent.is_none_or(|extent| (target.width, target.height) == extent)
                 && covers_levels(target, 0)
@@ -6292,6 +6303,19 @@ impl Nvn {
         backing: Option<&TextureBacking>,
     ) -> Result<TextureSource, String> {
         self.refresh_target_index();
+        // A sample can name its own target, an alias at the storage base,
+        // or a mip of another target. With the index up to date, rule out
+        // all three before decoding the texture's shape and format.
+        let backend = self.gpu.as_ref().unwrap();
+        let own = backend.renderer.target_info(texture);
+        if own.is_none()
+            && self.texture_storage(texture).is_none_or(|base| {
+                !backend.target_index.storage.contains_key(&base)
+                    && !backend.target_index.mips.contains_key(&base)
+            })
+        {
+            return self.guest_texture_with_backing(core, texture, backing);
+        }
         // The render target this texture is (its format and size, at its
         // address), or a mip level of one. Engines reuse transient memory
         // for textures of other formats within a frame (an RGB9E5 image
@@ -6300,7 +6324,7 @@ impl Nvn {
         let levels = self.texture_levels(texture);
         // A fresh allocation has no texels. Read a populated alias or
         // the guest backing until work writes that allocation.
-        if let Some((key, level)) = self.resolve_target_with_levels(texture, levels, true) {
+        if let Some((key, level)) = self.resolve_target_candidates(texture, levels, true, own) {
             if level > 0
                 || (key != texture
                     && self
@@ -6323,14 +6347,7 @@ impl Nvn {
         }
         // Otherwise a target over the same memory in another format (a
         // depth target sampled as R32F, say).
-        if self
-            .gpu
-            .as_ref()
-            .unwrap()
-            .renderer
-            .target_info(texture)
-            .is_some_and(|target| target.initialized)
-        {
+        if own.is_some_and(|target| target.initialized) {
             return Ok(TextureSource::Target(texture));
         }
         // Another texture object over the same storage may be the one the
@@ -17103,6 +17120,55 @@ mod target_tests {
             .map(base, size, READ | WRITE, STATE_NORMAL, "texture storage")
             .unwrap();
         Some((nvn, memory, base, texture))
+    }
+
+    #[test]
+    #[ignore = "manual texture source lookup benchmark"]
+    fn texture_source_lookup_cost() {
+        use super::{TextureSource, vk};
+        use std::hint::black_box;
+
+        let (mut nvn, mut memory, _, texture) =
+            texture_cache_fixture_of_size(0x24, 32, 32).expect("Vulkan backend");
+        let mut cpu = Cpu::default();
+        let core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        for rendered in [false, true] {
+            if rendered {
+                nvn.ensure_render_target(texture).unwrap();
+                nvn.gpu
+                    .as_mut()
+                    .unwrap()
+                    .renderer
+                    .clear_color(texture, None, vk::ClearColorValue { float32: [0.5; 4] })
+                    .unwrap();
+            }
+            let source = nvn.texture_source_resolved(&core, texture, None).unwrap();
+            if rendered {
+                assert!(matches!(source, TextureSource::Target(key) if key == texture));
+            } else {
+                assert!(matches!(source, TextureSource::Upload { .. }));
+            }
+            let mut times = [0; 11];
+            for time in &mut times {
+                let start = std::time::Instant::now();
+                for _ in 0..100_000 {
+                    black_box(
+                        nvn.texture_source_resolved(&core, black_box(texture), None)
+                            .unwrap(),
+                    );
+                }
+                *time = start.elapsed().as_nanos();
+            }
+            times.sort_unstable();
+            eprintln!(
+                "rendered={rendered} median {:.2} ns/lookup",
+                times[5] as f64 / 100_000.
+            );
+        }
     }
 
     #[test]

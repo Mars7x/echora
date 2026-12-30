@@ -5935,6 +5935,52 @@ The room improved by less than 1% in mean FPS. We retained 200 regions.
 All intervals exceeded 16.67 ms. Both original checkpoints verified
 and all runs reported zero skips, stale submissions and sync timeouts.
 
+### Ruling out render targets before decoding texture properties
+
+After refreshing the target index, the runtime checks the texture's
+own live or archived target, storage base and mip addresses. If none
+can name a target, it goes straight to the normal guest upload path.
+This still checks dirty ranges, backing changes and texture revisions.
+A possible match retains format, shape, initialization and alias checks.
+The initial target lookup also supplies the object's information to
+those checks.
+
+We ran the [source lookup benchmark](development.md#timing-texture-source-lookups)
+on Lavapipe in release mode with 16 code generation units and LTO off.
+Each build ran six times in three groups of previous, new, new, previous.
+The table gives the median of the six run medians in ns per lookup.
+
+| Case | Previous | New |
+| --- | ---: | ---: |
+| Cached upload | 80.93 | 32.57 |
+| Render target | 25.17 | 23.38 |
+
+The 42 render target tests passed with Lavapipe enabled. For gameplay,
+we trained a fresh host profile on both Radeon routes and verified
+the six translated libraries had identical text and read-only data
+sections across builds. Each pair ran in both orders.
+
+| Route | New build ran | Previous FPS | New FPS | Previous replay ms/frame | New replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | First | 34.100 | 34.169 | 22.241 | 22.322 |
+| Forest | Second | 33.393 | 34.356 | 22.640 | 22.174 |
+| Room | Second | 35.443 | 35.573 | 15.003 | 14.978 |
+| Room | First | 35.379 | 35.529 | 15.021 | 14.947 |
+
+The FPS direction repeated, though the forest control varied by more
+than the gain in the first pair. Replay time improved in three of the
+four pairs. The lookup benchmark isolates a much larger relative change
+than the one seen in a full frame. We kept the change in the common
+runtime. It uses no game or thread identifiers.
+
+The installed runner
+(`57ef88c173c60335e91c212e96a0d2af76b1748847d023045987709eb04cd91d`)
+reached 33.845 FPS in the forest (36.305 after present 3,900) and
+36.115 FPS in the room. Replay took 22.411 and 14.134 ms/frame.
+All ten comparison and verification runs reported zero skipped GPU
+operations, stale submissions and synchronization timeouts. Every
+interval exceeded 16.67 ms. Both original checkpoint hashes matched.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
