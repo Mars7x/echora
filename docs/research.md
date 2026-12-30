@@ -5886,6 +5886,30 @@ in the forest. We kept the existing calling-window rule. Every frame
 missed the 16.67 ms budget. All four runs passed the GPU checks and
 both original checkpoint manifests verified.
 
+### Sharing call dispatch within a region
+
+In the first 48 [foreground regions](#profile-feedback-on-foreground-guest-code)
+we redirected 29,762 generated `m.call(return_to)` sites through one
+`#[inline(never)]` wrapper per region. Each wrapper ran the existing
+`Core::call` with the same machine and return PC. The trial retained
+the caller's register transfers, depth limit, window lookup and trap
+handling. Both training routes together produced 3,173 profiled
+functions. The 48 wrappers occupied 7,476 bytes and total library text
+fell by 4,444,672 bytes. Both builds used the same host binary.
+
+| Route | Dispatch | FPS | p95 ms | Foreground instructions/µs | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Shared | 33.681 | 41.142 | 240.26 | 22.574 |
+| Forest | Installed | 33.873 | 39.530 | 239.81 | 22.690 |
+| Room | Installed | 35.436 | 33.629 | 269.98 | 15.281 |
+| Room | Shared | 35.640 | 33.625 | 269.34 | 14.915 |
+
+From presents 3,900 to 4,600 the forest ran at 36.005 and 36.002 FPS
+respectively. Neither full route moved by 1% and the changes were in
+opposite directions. We kept the existing dispatch path. All runs
+passed the GPU checks, every interval exceeded 16.67 ms and both
+checkpoint manifests verified.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
