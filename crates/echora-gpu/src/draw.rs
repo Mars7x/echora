@@ -2824,6 +2824,21 @@ pub(crate) mod tests {
             return;
         }
         if benchmark {
+            let buffer = std::env::var_os("ECHORA_BENCH_SHARED_UNIFORMS").map(|_| {
+                renderer
+                    .host_buffer(512, vk::BufferUsageFlags::UNIFORM_BUFFER)
+                    .unwrap()
+            });
+            let shared;
+            if let Some(source) = &buffer {
+                source.write(0, &black[&(1, 0)]);
+                source.write(256, &black[&(1, 3)]);
+                shared = crate::FastMap::from_iter([
+                    ((1, 0), (source.buffer, 0, 16)),
+                    ((1, 3), (source.buffer, 256, 16)),
+                ]);
+                draw.uniforms_in_place = &shared;
+            }
             for pass in 0..11 {
                 renderer.draw(&draw).unwrap();
                 let start = std::time::Instant::now();
@@ -2835,6 +2850,9 @@ pub(crate) mod tests {
                 if pass > 0 {
                     println!("record ns/draw {}", elapsed.as_nanos() / 1024);
                 }
+            }
+            if let Some(buffer) = buffer {
+                buffer.destroy(&renderer.gpu.device);
             }
             indices.destroy(&renderer.gpu.device);
             renderer.destroy_program(program).unwrap();

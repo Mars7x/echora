@@ -185,6 +185,12 @@ in nanoseconds per draw. Each batch starts with one untimed draw, times
 1,024 more and flushes after the timer stops. Compare the medians across
 alternating runs. See the [recording results](research.md#repeated-indexed-draws).
 
+To repeat the same two uniform bindings across draws, set
+`ECHORA_BENCH_SHARED_UNIFORMS=1` on the indexed draw benchmark.
+The default benchmark copies both uniforms into the ring on every
+draw. Compare both modes with the same device. See the
+[descriptor binding results](research.md#reusing-graphics-descriptor-bindings).
+
 ### Timing vertex layout setup
 
 Run the [layout benchmark](research.md#remembering-parsed-vertex-layouts)

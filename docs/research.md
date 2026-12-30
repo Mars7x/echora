@@ -5690,6 +5690,75 @@ profile, we could not attribute the FPS differences to the lookup.
 We retained the tree. All four runs passed replay checks and the
 original checkpoint hashes matched.
 
+### Replay overlap after foreground tuning
+
+We captured 40 presents starting at 4,160 in the forest and 4,600 in
+the room on the 200-region build. We merged intervals on each thread
+before measuring intersections as in the [earlier trace](#guest-and-replay-overlap).
+The foreground column counts time inside guest spans on thread 1 or
+62–72 once, even when multiple threads were running. All times are
+ms/frame and include instrumentation overhead.
+
+| Route | Thread 85 guest | Replay | Both | Either | Foreground | Foreground and replay |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 18.940 | 23.528 | 15.021 | 27.446 | 28.768 | 21.818 |
+| Room | 16.089 | 16.674 | 9.339 | 23.423 | 25.531 | 14.843 |
+
+The replay worker waited 3.011 and 0.899 ms/frame for the NVN lock.
+Much of replay already overlaps guest execution. Saving a millisecond
+in replay alone may leave the end of the frame unchanged.
+
+### Matching shader inputs by vertex format
+
+A trial replaced the program cache's attribute snapshot identity
+check with a comparison of the first 32 formats. Stream numbers and
+offsets still came from each current layout. With a fresh host profile
+it ran at 33.922 FPS against 34.263 for the installed build in the
+forest, and 35.501 against 35.284 in the room. Draw time changed from
+9.112 to 9.213 µs and from 9.223 to 9.200 µs respectively. We kept the
+original snapshot check.
+
+### Reusing graphics descriptor bindings
+
+A trial reused the previous binding of graphics descriptor set zero
+when the set handle and the complete ordered vector of dynamic
+offsets matched. Changing programs or starting a command buffer reset
+the binding. The texture pool stayed independent. Draw calls,
+page table tracking and resource lifetime checks still ran.
+
+The [indexed draw benchmark](development.md#timing-indexed-draws)
+ran on Lavapipe with one software worker on CPU 4. After two warm-up
+pairs we alternated run order for 16 pairs. Both builds included the
+same benchmark option. Each value is the median of 16 process medians.
+
+| Uniform source | Previous ns/draw | Reuse ns/draw | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Same shared buffer and offsets | 5,026.5 | 1,191.5 | 16/16 |
+| Fresh ring offsets every draw | 5,045.5 | 5,046.0 | 6/16 |
+
+A trial pixel test drew twice with the same binding, then changed the
+first uniform's offset and drew into one column. It checked for two
+binds and read back both colors. It passed with Vulkan validation
+and with dynamic uniforms enabled and disabled. The microbenchmark
+measures CPU recording time on a software driver.
+
+On the RX 9070 XT, ten alternating pairs after two warm-up pairs gave
+963.75 versus 840.25 ns/draw for stable offsets (10/10 faster) and
+980 versus 978 for moving offsets (3/10 faster). In gameplay, each
+descriptor set can be reused with different dynamic offsets. We
+counted how often the complete binding matched in separate runs.
+
+| Route | Draws | Set reused | Bind avoided | Previous FPS | Trial FPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 1,098,034 | 647,666 | 62 | 34.204 | 34.122 |
+| Room | 1,372,623 | 734,538 | 0 | 35.517 | 35.209 |
+
+The timing runs had no counter for avoided binds. They used the same
+guest machine code and a fresh host profile for the trial. Both routes
+passed replay checks. We retained the shared uniform benchmark and
+removed the extra graphics state tracking. A different workload with
+frequent repeated offsets could benefit from this approach.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
