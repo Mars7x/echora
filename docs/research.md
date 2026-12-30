@@ -6128,6 +6128,23 @@ Each phase is part of replay. The table lists selected phases only.
 Both profiles passed replay checks and missed the frame budget on
 every interval.
 
+### Grouping live texture sample reads
+
+An x86-64 AVX2 trial prefetched four pairs of 64-byte chunks together for
+contiguous textures over 16 KiB through 16 MiB. Sample bytes and readability
+masks matched across 14 sizes and 64 alignments. In ten alternating pairs
+of 8,192 checks over a 512 MiB buffer, the median 2 MiB check fell from
+2,079 to 1,966 ns. The runtime saw much less benefit.
+
+| Route | Baseline → grouped µs/check | Baseline → grouped FPS |
+| --- | ---: | ---: |
+| Forest | 2.720 → 2.700 | 34.909 → 35.022 |
+| Room | 2.686 → 2.668 | 35.281 → 35.086 |
+
+At the observed check counts the saving was about 0.01 ms per frame.
+Both routes missed every 60 Hz deadline. Keep the existing loop and
+extend the unaligned sampling tests above 1 MiB.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
