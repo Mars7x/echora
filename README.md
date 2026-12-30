@@ -35,7 +35,7 @@ These results use a locally tuned translation. We trained the compiler on
 both routes for the [host](docs/codegen-speed.md#profile-guided-host-builds)
 and [200 translated regions](docs/codegen-speed.md#profiling-translated-regions).
 A fresh installation does not include those profiles. Performance in
-other scenes may differ.
+other scenes may differ. See [which optimizations carry over to other games](docs/development.md#reusing-optimizations-across-games).
 
 On Linux, Echora can [reuse a GPU memory import](docs/research.md#reusing-dma-buf-imports-after-pool-release)
 when the same physical pages survive a pool release. A [fourth texture descriptor set](docs/research.md#four-texture-pool-sets)

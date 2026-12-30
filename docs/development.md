@@ -1104,6 +1104,38 @@ frame to investigate. They cannot identify which instruction failed.
 Omit the two marker options to order markers after preceding work and
 close open rendering passes. Keep both modes out of timing comparisons.
 
+## Reusing optimizations across games
+
+The common runtime and translator contain the following 15 examples
+from the performance work through `b933e22`. Each applies when a game
+exercises the relevant path. Some require a particular platform or
+memory layout. Only one title supplied the gameplay measurements.
+
+| Area | Shared behavior | When it helps |
+| --- | --- | --- |
+| Scheduling | [Reuse wake scans](research.md#scanning-waits-after-a-yield), [select eligible workers](research.md#selecting-workers-for-preemption), [interrupt pool waits](research.md#preempting-guest-threads-during-memory-pool-waits) | Frequent yields, priority changes or a worker waiting for replay |
+| Guest memory | [Group written pages](research.md#tracking-host-writes-in-groups-of-64-pages), [use native aligned additions and swaps](research.md#native-aligned-atomic-additions-and-swaps) | Bulk mappings or shared counters and locks |
+| Translation | [Recognize byte comparisons with separate sign branches](research.md#byte-comparisons-with-separate-sign-branches) | The guest compiler emits the matching instruction sequence |
+| NVN recording and replay | [Read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place) | Many short recordings, calls and repeated list handles |
+| Draw setup | [Share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample) | Repeated vertex input layouts or texture sampling |
+| GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait) | Live DMA-BUF pages, partially overlapping submissions or short uniform ranges |
+| Streaming | [Compare repeated packets in guest memory](research.md#comparing-repeated-streaming-packets-in-guest-memory) | Repeated inputs to the streaming decoder |
+
+Two additional [translator options](codegen-speed.md#direct-register-access-in-calling-windows-opt-in)
+are opt-in. Select regions separately for each executable. The 250 regions
+chosen for direct register access and forward dispatch can overlap the
+200 chosen for compiler feedback. These are two different selections.
+
+For a new title, start with a fresh translation and baseline. Identify
+the foreground threads from that run, collect representative gameplay
+profiles, then measure both training scenes and a scene held out of
+training. Recreate the [layout](codegen-speed.md#profile-guided-code-layout),
+[host profile](codegen-speed.md#profile-guided-host-builds) and
+[region profiles](codegen-speed.md#profiling-translated-regions) for
+the new build. Keep game-specific input sequences and save checkpoints
+in the benchmark setup. Record any title-specific workaround separately
+so its effect can be measured independently of shared changes.
+
 ## Repeatable gameplay benchmarks
 
 From the checkout root, prepare the game once and build the timing tool.
