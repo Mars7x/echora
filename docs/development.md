@@ -555,10 +555,14 @@ export LD_LIBRARY_PATH="$release:$(rustc --print target-libdir)"
 ldd work/bench-simd | grep libechora_guest_shared
 taskset -c 4 work/bench-simd words
 taskset -c 4 work/bench-simd transfers
+taskset -c 4 work/bench-simd roots
 ```
 
 Each line gives a case, total nanoseconds and a checksum. Divide by
-500,000 calls for `words` or 250,000 for `transfers`. Transfer names
+500,000 calls for `words` or [`roots`](research.md#vector-square-roots-on-positive-normal-inputs)
+and 250,000 for `transfers`. For roots, false selects two lanes and
+true selects four. The number after the checksum is the final FPSR.
+The inputs are positive normal single-precision values. Transfer names
 give register count, interleave, element bits, full-width flag and
 load flag in order. For a comparison, confirm the resolved library
 path and compare checksums before timing. Use matching compiler and

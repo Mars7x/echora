@@ -4,7 +4,7 @@
 use echora_guest_shared::{
     cpu::Cpu,
     memory::{Memory, READ, STATE_NORMAL, WRITE},
-    simd::{VecIntOp::*, transfer_multiple, vec_int},
+    simd::{FpSize, VecFpUnaryOp, VecIntOp::*, transfer_multiple, vec_fp_unary, vec_int},
 };
 use std::time::Instant;
 
@@ -12,7 +12,8 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("words") => words(),
         Some("transfers") => transfers(),
-        _ => panic!("expected words or transfers"),
+        Some("roots") => roots(),
+        _ => panic!("expected words, transfers or roots"),
     }
 }
 
@@ -78,6 +79,32 @@ fn transfers() {
                 sum = sum.rotate_left(7) ^ u128::from(b);
             }
             println!("{regs}-{layout}-{bits}-{q}-{load} {ns} {sum}");
+        }
+    }
+}
+
+fn roots() {
+    let mut cpu = Cpu::default();
+    for r in 1..32 {
+        for lane in 0..4 {
+            let x = (r * 4 + lane) as f32 / 16.0;
+            cpu.vectors[r] |= u128::from(x.to_bits()) << (lane * 32);
+        }
+    }
+    for op in [VecFpUnaryOp::Sqrt, VecFpUnaryOp::RSqrtEstimate] {
+        for q in [false, true] {
+            let mut sum = 0u128;
+            cpu.fpsr = 0;
+            let start = Instant::now();
+            for i in 0..500_000 {
+                vec_fp_unary(&mut cpu, op, FpSize::S, q, false, 0, 1 + (i % 31) as u8, 0).unwrap();
+                sum = sum.wrapping_add(cpu.vectors[0]);
+            }
+            println!(
+                "{op:?}-{q} {} {sum}-{}",
+                start.elapsed().as_nanos(),
+                cpu.fpsr
+            );
         }
     }
 }

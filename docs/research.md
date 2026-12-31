@@ -6512,6 +6512,46 @@ changed by at most 0.051 ms per frame. We kept the existing code.
 Every measured interval exceeded 16.667 ms. No run reported skipped
 GPU operations, stale submissions or sync timeouts.
 
+### Vector square roots on positive normal inputs
+
+The [operation samples](#comparing-four-32-bit-lanes-together) included
+1,695 two-lane square roots and 1,056 reciprocal square-root estimates
+in the forest, and 3,202 and 1,713 in the room. We tested a shared
+helper that checked all active lanes for positive normal inputs before
+computing the result. It squared each root in double precision to check
+the inexact flag and used the existing estimate table for FRSQRTE.
+Other inputs used the general path. Scalar comparisons of values and
+flags covered every normal exponent and table bucket, exceptional
+inputs and inactive lanes.
+
+The [library benchmark](development.md#timing-shared-vector-operations)
+used CPU 4 and alternating order. All 12 measured pairs had matching
+checksums and flags and favored the trial. Times are median ns/call.
+
+| Operation | Lanes | Control | Trial |
+| --- | ---: | ---: | ---: |
+| FSQRT | 2 | 22.28 | 10.36 |
+| FSQRT | 4 | 32.65 | 12.04 |
+| FRSQRTE | 2 | 20.77 | 10.43 |
+| FRSQRTE | 4 | 30.08 | 12.30 |
+
+Only the guest shared library changed for gameplay. Each cell shows
+control → trial. Foreground time sums guest execution on threads 1
+and 62–72, which can overlap.
+
+| Route | Trial ran | FPS | p95 ms | Foreground ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | First | 35.421 → 34.999 | 39.021 → 37.992 | 72.820 → 73.789 |
+| Forest | Second | 35.299 → 35.078 | 38.678 → 38.293 | 73.351 → 73.720 |
+| Room | Second | 35.736 → 35.728 | 32.889 → 32.963 | 70.077 → 69.215 |
+| Room | First | 36.011 → 36.184 | 33.073 → 32.583 | 68.997 → 68.231 |
+
+We retained the benchmark and dropped the implementation. Foreground
+time improved in the room but increased in the forest, where both runs
+also lost FPS. All 9,600 intervals exceeded 16.667 ms. Both checkpoints
+matched their hashes and all runs reported zero skipped GPU operations,
+stale submissions and sync timeouts.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
