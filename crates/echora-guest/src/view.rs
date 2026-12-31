@@ -54,9 +54,15 @@ fn element_size(bytes: u8, what: &str) -> Result<(), Trap> {
     if matches!(bytes, 1 | 2 | 4 | 8) {
         Ok(())
     } else {
-        Err(Trap::InvalidState {
-            message: format!("unsupported {what} element size {bytes}"),
-        })
+        Err(invalid_element(bytes, what))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_element(bytes: u8, what: &str) -> Trap {
+    Trap::InvalidState {
+        message: format!("unsupported {what} element size {bytes}"),
     }
 }
 
@@ -70,10 +76,16 @@ fn aligned(address: u64, bytes: u8, what: &str) -> Result<(), Trap> {
     if naturally_aligned(address, bytes) {
         Ok(())
     } else {
-        Err(Trap::MemoryFault {
-            address,
-            access: format!("unaligned {bytes}-byte {what}"),
-        })
+        Err(unaligned(address, bytes, what))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn unaligned(address: u64, bytes: u8, what: &str) -> Trap {
+    Trap::MemoryFault {
+        address,
+        access: format!("unaligned {bytes}-byte {what}"),
     }
 }
 
@@ -85,10 +97,16 @@ fn within_block(address: u64, bytes: u8, what: &str) -> Result<(), Trap> {
     if (address & 15) + u64::from(bytes) <= 16 {
         Ok(())
     } else {
-        Err(Trap::MemoryFault {
-            address,
-            access: format!("{bytes}-byte {what} crossing a 16-byte boundary"),
-        })
+        Err(crossing(address, bytes, what))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn crossing(address: u64, bytes: u8, what: &str) -> Trap {
+    Trap::MemoryFault {
+        address,
+        access: format!("{bytes}-byte {what} crossing a 16-byte boundary"),
     }
 }
 
@@ -330,8 +348,35 @@ impl GuestView {
         }
     }
 
-    /// Compare-and-swap; returns the observed value (equal to `expected`
-    /// exactly when the swap happened).
+    fn unaligned_cas(
+        &self,
+        address: u64,
+        bytes: u8,
+        expected: u64,
+        new: u64,
+        orders: (Ordering, Ordering),
+    ) -> u64 {
+        let (block, shift, mask) = self.block(address, bytes, true);
+        let expected = expected & mask as u64;
+        let mut current = block.load(Ordering::Relaxed);
+        loop {
+            let observed = ((current >> shift) & mask) as u64;
+            if observed != expected {
+                return observed;
+            }
+            let next = current & !(mask << shift) | (u128::from(new) & mask) << shift;
+            match block.compare_exchange_weak(current, next, orders.0, orders.1) {
+                Ok(_) => return observed,
+                Err(seen) => current = seen,
+            }
+        }
+    }
+
+    /// Return the observed element. A match with the low bits of
+    /// `expected` means the swap happened.
+    /// The native casts truncate aligned operands. The block path must
+    /// truncate the expected value explicitly before its comparison.
+    #[inline(always)]
     fn atomic_cas(
         &self,
         address: u64,
@@ -341,19 +386,7 @@ impl GuestView {
         orders: (Ordering, Ordering),
     ) -> u64 {
         if !naturally_aligned(address, bytes) {
-            let (block, shift, mask) = self.block(address, bytes, true);
-            let mut current = block.load(Ordering::Relaxed);
-            loop {
-                let observed = ((current >> shift) & mask) as u64;
-                if observed != expected {
-                    return observed;
-                }
-                let next = current & !(mask << shift) | (u128::from(new) & mask) << shift;
-                match block.compare_exchange_weak(current, next, orders.0, orders.1) {
-                    Ok(_) => return observed,
-                    Err(seen) => current = seen,
-                }
-            }
+            return self.unaligned_cas(address, bytes, expected, new, orders);
         }
         let pointer = self.access.atomic(address, true);
         let (success, failure) = orders;
@@ -408,12 +441,11 @@ impl GuestView {
     ) -> Result<u64, Trap> {
         element_size(bytes, "CAS")?;
         within_block(address, bytes, "atomic compare-and-swap")?;
-        let mask = u64::MAX >> (64 - u32::from(bytes) * 8);
         Ok(self.atomic_cas(
             address,
             bytes,
-            expected & mask,
-            desired & mask,
+            expected,
+            desired,
             orderings(acquire, release),
         ))
     }
@@ -830,7 +862,7 @@ mod tests {
     }
 
     #[test]
-    fn add_and_swap_preserve_lane_boundaries_and_truncate_operands() {
+    fn atomics_preserve_lane_boundaries_and_truncate_operands() {
         let memory = memory();
         let mut view = memory.view();
         for bytes in [1u8, 2, 4, 8] {
@@ -868,12 +900,55 @@ mod tests {
                         )
                         .unwrap();
                     assert_eq!(old, sum);
-                    expected[lane].copy_from_slice(&value.to_le_bytes()[..width]);
+                    expected[lane.clone()].copy_from_slice(&value.to_le_bytes()[..width]);
                     memory.read(0x1000, &mut actual).unwrap();
                     assert_eq!(actual, expected);
+
+                    // The high bits of both operands are ignored, including
+                    // on the unaligned block path. A miss must change nothing.
+                    for compare in [value ^ 1, value] {
+                        let old = view
+                            .compare_exchange_single_thread(
+                                address, bytes, compare, !value, acquire, release,
+                            )
+                            .unwrap();
+                        assert_eq!(old, value & mask);
+                        if compare == value {
+                            expected[lane.clone()]
+                                .copy_from_slice(&(!value).to_le_bytes()[..width]);
+                        }
+                        memory.read(0x1000, &mut actual).unwrap();
+                        assert_eq!(actual, expected);
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn invalid_atomic_accesses_preserve_the_original_faults() {
+        let memory = memory();
+        let mut view = memory.view();
+        view.write(0x1000, &[0x55; 32]).unwrap();
+        for bytes in [0, 3, 5, 16, 255] {
+            assert!(matches!(
+                view.compare_exchange_single_thread(0x100f, bytes, 0, 1, true, true),
+                Err(crate::Trap::InvalidState { message }) if message == format!("unsupported CAS element size {bytes}")
+            ));
+        }
+        for bytes in [2, 4, 8] {
+            assert!(matches!(
+                view.compare_exchange_single_thread(0x100f, bytes, 0, 1, true, true),
+                Err(crate::Trap::MemoryFault { address: 0x100f, access }) if access == format!("{bytes}-byte atomic compare-and-swap crossing a 16-byte boundary")
+            ));
+            assert!(matches!(
+                view.load_acquire_rcpc_single_thread(0x1001, bytes),
+                Err(crate::Trap::MemoryFault { address: 0x1001, access }) if access == format!("unaligned {bytes}-byte LDAPR without LSE2 alignment relaxation")
+            ));
+        }
+        let mut actual = [0; 32];
+        memory.read(0x1000, &mut actual).unwrap();
+        assert_eq!(actual, [0x55; 32]);
     }
 
     #[test]

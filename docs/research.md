@@ -7295,6 +7295,67 @@ one CPU write waiting 3 ms for queued GPU reads. All others recorded
 none. There were no skipped GPU operations, stale submissions or sync
 timeouts. Both checkpoint hashes matched.
 
+### Streamlining guest atomic checks
+
+In both [uniform reuse](#rechecking-guest-uniforms-across-draws)
+profiles, compare-and-swap, fetch-add and acquire loads appeared among
+the shared guest library's busiest helpers on threads 62–66. The room
+profile overlapped compiler activity. We used it only to identify
+functions and measured gameplay separately.
+
+The compiler prepared formatting arguments on the successful path of
+width and alignment checks. The error cases now construct the same traps
+in cold functions. The compare-and-swap entry point inlines the native
+operation. Native casts truncate the operands to the element width.
+The unaligned path masks the expected value before comparing it with
+the extracted lane and masks the replacement before merging it. The
+access widths, memory orders and 16-byte boundary check are unchanged.
+
+The [shared library benchmark](development.md#timing-shared-atomic-operations)
+ran on CPU 4 of the Ryzen 7 5800X3D. After two warmup pairs, we alternated
+order for 16 pairs. Values are medians of the process medians. Each case
+ran faster in all 16 pairs.
+
+| 32-bit operation | Aligned ns before → after | Offset one ns before → after |
+| --- | ---: | ---: |
+| Successful compare-and-swap | 6.79 → 4.72 | 9.88 → 8.17 |
+| Failed compare-and-swap | 6.75 → 4.70 | 8.34 → 5.96 |
+| Fetch-add | 5.59 → 4.74 | 11.58 → 9.05 |
+| Swap | 5.66 → 4.72 | 12.35 → 11.25 |
+| Acquire load | 3.09 → 2.43 | Requires alignment |
+
+We compared the original uniform reuse runner with a copy in which
+only the shared guest library changed. All six translation bundles
+and the runner matched byte for byte. Both builds used the same
+linker order files. Only 25 of the 100 guest library entries matched
+symbols in each build, so the intended profile layout was incomplete.
+
+We used 100 items per submission and measured presents 3800–4600 in
+the forest and 4000–5600 in the room. Guest throughput counts millions
+of guest instructions per second of guest execution summed across
+threads 1 and 62–72. Those threads can overlap.
+
+| Route in run order | Library | Draws | Guest MIPS | Replay ms/frame | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | New | 1,101,645 | 252.94 | 21.307 | 35.433 | 38.303 |
+| Forest | Original | 1,104,773 | 248.84 | 21.420 | 35.526 | 37.214 |
+| Room | Original | 1,374,783 | 273.06 | 13.782 | 36.012 | 32.536 |
+| Room | New | 1,374,865 | 275.63 | 14.262 | 36.242 | 32.150 |
+| Room | New | 1,379,780 | 272.54 | 13.934 | 36.019 | 33.083 |
+| Room | Original | 1,384,028 | 274.15 | 13.885 | 35.956 | 32.608 |
+| Forest | Original | 1,095,309 | 249.23 | 20.989 | 35.450 | 38.554 |
+| Forest | New | 1,130,947 | 248.68 | 22.014 | 35.162 | 39.099 |
+
+Both forest pairs lost FPS and had longer p95 intervals. The larger
+loss coincided with 3.3% more draws and 1.025 ms more replay per frame.
+Both room pairs gained slightly in mean FPS, with mixed p95 results.
+Guest throughput improved in the first two pairs and fell in the
+reversed pairs. We kept the cheaper individual operations in the shared
+library. These runs do not establish a gameplay speedup.
+
+All 9,600 intervals exceeded 16.67 ms. No GPU operations were skipped,
+no submissions were stale and no sync timed out. Both save hashes matched.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

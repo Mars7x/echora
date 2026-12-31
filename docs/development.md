@@ -552,6 +552,32 @@ toolchain and dependency features as the runner. Select each matching
 library directory via `LD_LIBRARY_PATH` and confirm the path with
 `ldd` before timing.
 
+## Timing shared atomic operations
+
+On Linux use the Rust toolchain and dependency features that built the
+runner. Set `release` to the absolute path of its generated
+`target/release` directory. Choose an available logical CPU.
+
+```sh
+mkdir -p work
+rustc --edition=2024 -C opt-level=3 -C target-cpu=native -C prefer-dynamic \
+    --extern echora_guest_shared="$release/libechora_guest_shared.so" \
+    -L dependency="$release/deps" scripts/bench-atomics.rs -o work/bench-atomics
+export LD_LIBRARY_PATH="$release:$(rustc --print target-libdir)"
+ldd work/bench-atomics | grep libechora_guest_shared
+taskset -c 4 work/bench-atomics
+```
+
+The columns give the byte offset from an aligned address, operation and
+median ns per call over nine batches of 200,000 calls. All operands are
+32 bits. The address and width pass through `black_box` each time.
+`cas` matches on every call and `miss` never matches. Addition, swap and
+compare-and-swap use acquire-release ordering. The acquire load requires
+natural alignment. Each batch checks both the sum of returned values and
+the final memory word. To compare matching library builds, alternate
+their release directories in `LD_LIBRARY_PATH` with the same executable.
+See the [atomic helper measurements](research.md#streamlining-guest-atomic-checks).
+
 ## Timing shared vector operations
 
 On Linux set `release` to the absolute path of the generated
@@ -1257,7 +1283,7 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 26 examples
+The common runtime and translator contain the following 27 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
@@ -1265,7 +1291,7 @@ memory layout. Only one title supplied the gameplay measurements.
 | Area | Shared behavior | When it helps |
 | --- | --- | --- |
 | Scheduling | [Reuse wake scans](research.md#scanning-waits-after-a-yield), [count waiting children](research.md#counting-waiting-children-under-the-machine-lock), [select eligible workers](research.md#selecting-workers-for-preemption), [avoid repeat notifications](research.md#one-targeted-notification-per-worker-wait), [interrupt pool waits](research.md#preempting-guest-threads-during-memory-pool-waits) | Frequent yields, priority changes or a worker waiting for replay |
-| Guest memory | [Group written pages](research.md#tracking-host-writes-in-groups-of-64-pages), [use native aligned additions and swaps](research.md#native-aligned-atomic-additions-and-swaps) | Bulk mappings or shared counters and locks |
+| Guest memory | [Group written pages](research.md#tracking-host-writes-in-groups-of-64-pages), [use native aligned additions and swaps](research.md#native-aligned-atomic-additions-and-swaps), [streamline atomic checks](research.md#streamlining-guest-atomic-checks) | Bulk mappings or shared counters and locks |
 | SIMD | [Compare four 32-bit lanes together](research.md#comparing-four-32-bit-lanes-together), [process unary operations and widening adds](research.md#integer-vector-operations-on-words), [replicate loaded elements](research.md#replicating-loaded-elements-across-vector-lanes), [transfer consecutive registers and interleaved elements](research.md#transferring-multiple-vector-registers) | Integer comparisons, bit operations, ADDW, LD1R–LD4R, LD1–LD4 or ST1–ST4 through shared vector helpers |
 | Translation | [Recognize byte comparisons with separate sign branches](research.md#byte-comparisons-with-separate-sign-branches) | The guest compiler emits the matching instruction sequence |
 | NVN recording and replay | [Read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place), [replay packed raster state](research.md#replaying-packed-raster-state-directly) | Many short recordings, calls and repeated list handles |
