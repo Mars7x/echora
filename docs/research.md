@@ -7172,6 +7172,56 @@ against 1,125,218 for its control. All 9,600 intervals exceeded 16.67 ms.
 Both checkpoint hashes matched. No run skipped GPU work, used stale
 submissions or timed out on synchronization.
 
+### Comparing graphics inputs before encoding push constants
+
+The [uniform reuse build](#rechecking-guest-uniforms-across-draws)
+recorded 42 of 5,309 forest replay worker samples and 45 of 7,142 room
+samples at the same vector store in a 128-byte block copy in draw setup.
+The room sample collection overlapped a build. We used these profiles
+to locate the copy and ran the timing comparisons separately.
+
+We tried comparing the vertex fetch parameters, the page table and the
+resolution scale's exact bits before encoding the graphics ABI block.
+The translator prefix stays zero in this block. Texture rescaling keeps
+its own push range. A new program or command buffer still invalidates
+both ranges. Each draw still records its page table use.
+
+The byte test covered both halves of the device addresses, the instance
+base, attribute mask, five scales and their inverses, the page range
+and all 80 prefix bytes. The triangle test passed on the Radeon and
+on Lavapipe with Vulkan validation enabled.
+
+On CPU 4 and the Radeon, we alternated the order of the two release
+builds for 16 pairs after two warmup pairs. Each value is the median of
+the process medians from the [indexed draw benchmark](development.md#timing-indexed-draws).
+
+| Uniform source | Original ns/draw | Trial ns/draw | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Fresh ring offsets | 980.75 | 971.0 | 12/16 |
+| Shared offsets | 945.0 | 929.0 | 11/16 |
+
+We trained a fresh host profile on both routes. Code and read-only data
+matched the control in all six translated libraries. The first two rows
+cover 800 forest intervals each, the last two 1,600 room intervals each.
+
+| Route | Build in run order | FPS | p95 ms | Replay ms/frame | Draw µs/draw |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Trial | 34.940 | 41.387 | 21.557 | 8.752 |
+| Forest | Control | 35.238 | 39.223 | 21.310 | 8.712 |
+| Room | Control | 35.666 | 33.488 | 13.959 | 8.774 |
+| Room | Trial | 35.857 | 32.744 | 13.927 | 8.715 |
+
+The steady forest section ran at 37.620 versus 37.552 FPS. Room replay
+cost 16.259 versus 16.247 µs per draw, with 4,138 fewer draws in the
+trial. The isolated improvement did not carry through consistently.
+We dropped the new representation and kept the byte comparison. The
+triangle test now isolates page table changes from stream stride changes
+and checks that changing, repeating and restoring the first instance
+requires exactly two ABI pushes.
+
+All 4,800 intervals exceeded 16.67 ms. Both save checksums matched.
+No run skipped GPU work, used stale submissions or timed out on sync.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

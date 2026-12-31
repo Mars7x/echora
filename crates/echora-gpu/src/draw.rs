@@ -3071,7 +3071,15 @@ pub(crate) mod tests {
 
         renderer.take_stats();
         renderer.draw(&draw).unwrap();
+        // A page change alone updates the ABI. A later stream stride
+        // change alone updates vertex input without another ABI push.
         draw.page_table.first_page = 255;
+        renderer.draw(&draw).unwrap();
+        let stats = renderer.take_stats();
+        assert_eq!(stats["stat: graphics ABI pushes"], 2);
+        assert_eq!(stats["stat: graphics rescaling pushes"], 1);
+        assert_eq!(stats["stat: graphics vertex input sets"], 1);
+
         let stream = &mut draw.streams[0];
         stream.data = stream
             .data
@@ -3082,9 +3090,20 @@ pub(crate) mod tests {
         renderer.draw(&draw).unwrap();
         renderer.draw(&draw).unwrap();
         let stats = renderer.take_stats();
-        assert_eq!(stats["stat: graphics vertex input sets"], 2);
+        assert_eq!(stats["stat: graphics vertex input sets"], 1);
+        assert!(!stats.contains_key("stat: graphics ABI pushes"));
+        assert!(!stats.contains_key("stat: graphics rescaling pushes"));
+
+        // Changing the first instance and restoring it each need a push.
+        // Repeating the same value must leave the block alone.
+        for first in [1, 1, 0] {
+            draw.first_instance = first;
+            renderer.draw(&draw).unwrap();
+        }
+        let stats = renderer.take_stats();
         assert_eq!(stats["stat: graphics ABI pushes"], 2);
-        assert_eq!(stats["stat: graphics rescaling pushes"], 1);
+        assert!(!stats.contains_key("stat: graphics rescaling pushes"));
+        assert!(!stats.contains_key("stat: graphics vertex input sets"));
 
         let serial = renderer.recorded_serial();
         renderer.guest_barrier(0x12).unwrap();
