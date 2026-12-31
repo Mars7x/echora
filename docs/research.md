@@ -6145,6 +6145,28 @@ At the observed check counts the saving was about 0.01 ms per frame.
 Both routes missed every 60 Hz deadline. Keep the existing loop and
 extend the unaligned sampling tests above 1 MiB.
 
+### Spinning briefly on the NVN lock
+
+The forest CPU profile included 197 samples returning from
+`sched_yield` in the slow path of the NVN mutex on guest threads 1
+and 62–72. We let the first waiter announce itself to replay and try
+the lock up to 32 more times, with eight processor pauses between
+attempts. Another waiter ended the spin. We trained the host build
+on both routes and kept all six translated libraries' code identical.
+
+| Route | Build | FPS | p95 ms | Replay lock wait ms/frame | Combined worker NVN wait ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Spin | 35.026 | 38.828 | 2.211 | 5.518 |
+| Forest | Baseline | 34.656 | 38.582 | 2.391 | 5.594 |
+| Room | Baseline | 35.285 | 33.920 | 0.673 | 1.731 |
+| Room | Spin | 35.187 | 33.514 | 0.647 | 1.804 |
+
+Worker waits use `parallel_lock.nvn_wait_us` and can overlap. Replay
+waited less on both routes but mean FPS and worker waits moved in
+opposite directions across routes. We kept the existing lock behavior.
+All 4,800 intervals exceeded 16.67 ms. Both checkpoint hashes verified
+and all four runs reported zero skips, stale submissions and sync timeouts.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
