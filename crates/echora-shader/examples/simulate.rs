@@ -520,14 +520,14 @@ fn main() {
         let misses: u32 = report.unmapped_pages.values().sum();
         for (&page, &count) in &report.unmapped_pages {
             println!(
-                "  note: guest page {:#x} (address {:#x}) is not mapped: {count} accesses",
+                "  note: guest page {:#x} (address {:#x}) is not mapped: {count} failed lookups",
                 page,
                 page << echora_shader_abi::PAGE_SHIFT
             );
         }
         if misses > 0 {
             println!(
-                "  note: {misses} accesses to {} unmapped pages",
+                "  note: {misses} failed lookups across {} unmapped pages",
                 report.unmapped_pages.len()
             );
         }

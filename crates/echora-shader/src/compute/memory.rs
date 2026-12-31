@@ -896,8 +896,8 @@ impl Emitter {
 
     /// `mapped` for an address relative to base `key`: the page's
     /// lookup is reused when the last page looked up through that base is
-    /// the same (it was inside the table and mapped, and the table does
-    /// not change during the program), else made and kept.
+    /// the same, including an unmapped page. Alignment and predicate
+    /// checks still apply individually on every hit.
     #[allow(clippy::too_many_arguments)]
     fn mapped_cached(
         &mut self,
@@ -927,14 +927,13 @@ impl Emitter {
         self.when(lookup, |e| {
             let base = e.page_entry(table, relative);
             e.function.emit(op::STORE, &[found, base]);
-            let mapped = e.value(op::I_NOT_EQUAL, e.bool, &[base, zero]);
-            e.when(mapped, |e| {
-                e.function.emit(op::STORE, &[page_variable, page]);
-                e.function.emit(op::STORE, &[base_variable, base]);
-                Ok(())
-            })
+            Ok(())
         })?;
         let base = self.value(op::LOAD, u64, &[found]);
+        // The table is immutable for the duration of the invocation.
+        // Zero is also a valid cached result, including outside the table.
+        self.function.emit(op::STORE, &[page_variable, page]);
+        self.function.emit(op::STORE, &[base_variable, base]);
         let mut mapped = self.value(op::I_NOT_EQUAL, self.bool, &[base, zero]);
         if let Some(extra) = extra {
             mapped = self.value(op::LOGICAL_AND, self.bool, &[mapped, extra]);

@@ -665,9 +665,9 @@ pub struct Report {
     /// The uniform buffer bytes the run read: (descriptor set, binding,
     /// byte offset), each a 4-byte word.
     pub uniform_reads: std::collections::BTreeSet<(u32, u32, u32)>,
-    /// Guest pages accessed that the page table does not map (outside it,
-    /// or a zero entry), with how many accesses: the translation reads 0
-    /// from them and drops stores, as on the GPU.
+    /// Failed page lookups by guest page. Count each failed bounds
+    /// check and each zero table entry read. Reusing a cached zero
+    /// requires no table read. Loads return zero and stores are dropped.
     pub unmapped_pages: BTreeMap<u64, u32>,
     /// Where each invocation ended: the index of the instruction (in the
     /// entry function) it returned at, or stopped at on a problem.
@@ -11922,13 +11922,13 @@ mod tests {
     #[test]
     fn loads_relative_to_a_uniform_base_reuse_the_last_page_s_lookup_exactly() {
         use echora_shader_abi::{PAGE_SHIFT, PUSH_PAGE_TABLE_OFFSET};
-        // R2UR UR4, R10 (the base, 0x10 pages up); then for each offset
-        // MOV R0, offset; LDG.E R(2 + n), [R0 + UR4]: pages 0x10, 0x10,
-        // 0x11, 0x10 again, 0x12 (unmapped: zero), 0x10. Each word read is
-        // the device word at its page's base plus the offset within it,
-        // whether its page's lookup was reused or made.
+        // Loads through UR4 first fill the cache, hit, then change pages.
+        // Repeat a zero table entry and an out-of-range page. Return
+        // to a mapped page after each pair to check cache replacement.
         let base = 0x10u32 << PAGE_SHIFT;
-        let offsets = [0x0u32, 0x8, 0x1004, 0x10, 0x2000, 0x14];
+        let offsets = [
+            0x0u32, 0x8, 0x1004, 0x10, 0x2000, 0x2004, 0x14, 0x3000, 0x3004, 0x18,
+        ];
         let r2ur = word(&[(0, 12, 0x3c2), (16, 8, 4), (24, 8, 10)]);
         let mut program = vec![mov(10, base), r2ur];
         for (n, &offset) in offsets.iter().enumerate() {
@@ -11971,12 +11971,17 @@ mod tests {
             ..Inputs::default()
         });
         assert!(report.problems.is_empty(), "{:?}", report.problems);
-        let expected = [0x0u32, 0x8, 0x1004, 0x10, 0, 0x14];
+        let expected = [0x0u32, 0x8, 0x1004, 0x10, 0, 0, 0x14, 0, 0, 0x18];
         for (n, &value) in expected.iter().enumerate() {
             let got = report.invocations[0][&registers[&(12 + n as u8)]][0] as u32;
             assert_eq!(got, value, "load {n} at offset {:#x}", offsets[n]);
         }
-        assert_eq!(report.unmapped_pages, BTreeMap::from([(0x12, 1)]));
+        assert_eq!(
+            report.unmapped_pages,
+            BTreeMap::from([(0x12, 1), (0x13, 2)])
+        );
+        // Six table reads and six mapped data reads.
+        assert_eq!(report.physical_reads, 12);
     }
 
     #[test]
@@ -12062,6 +12067,18 @@ mod tests {
             let values: Vec<_> = (1..=4u32).flat_map(u32::to_le_bytes).collect();
             expected[..width as usize].copy_from_slice(&values[..width as usize]);
             assert!(report.memory[&page] == expected, "store width {width}");
+
+            // The same loads and stores now see an unmapped page. In
+            // particular the aligned store at offset zero hits cached zero.
+            let mut unmapped = inputs.clone();
+            unmapped.memory.insert(table, vec![0; 8]);
+            let report = Machine::new(&translated.spirv).simulate(&unmapped);
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            assert_eq!(report.memory, unmapped.memory);
+            assert_eq!(report.physical_reads, 1);
+            for lane in 0..width.div_ceil(4) as u8 {
+                assert_eq!(report.invocations[0][&registers[&(12 + lane)]][0], 0);
+            }
         }
     }
 

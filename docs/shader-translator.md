@@ -73,6 +73,14 @@ That makes three goals first-class, next to correctness:
   unmapped page. Reads return zero and writes have no effect. This
   models a guest fault conservatively without raising an exception.
   See the [page boundary test](research.md#checking-global-shader-accesses).
+  Repeated global accesses through one base can reuse the last page
+  and its device address within an invocation. The page table stays
+  fixed, so the [cache can also retain zero](research.md#caching-zero-page-table-entries)
+  for an unmapped page. Each access still checks its predicate and
+  alignment. The simulator's `unmapped_pages` counts failed bounds
+  checks and reads of zero entries. Two accesses that share one zero
+  entry lookup contribute one miss. Two out-of-range accesses still
+  fail the bounds check twice.
 - **Vertex pulling**: a vertex program fetches its generic inputs from
   guest memory itself, through the page table, so one translation serves
   every attribute format. Bytes 80-96 of the push-constant block

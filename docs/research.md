@@ -5835,6 +5835,69 @@ timed and ordinary pairs had no skipped GPU operations, stale
 submissions, sync timeouts or double dispatches. We kept the compiler
 change and left the installed runner untouched.
 
+### Caching zero page table entries
+
+The [marker trace](#what-keeps-marker-waits-open) highlighted a
+compute shader that performs 73 global accesses. For 69 of those
+accesses, the translator generated a branch to update a last-page
+cache only when the device address was nonzero. The table stays
+fixed throughout the invocation. We can cache the page and result
+after the lookup, including a zero result, without that branch.
+The table read still requires a valid index and a bound table.
+The data access still requires a nonzero device address, natural
+alignment and any applicable predicate.
+
+The shader went from 215 to 146 conditional branches and from
+150,092 to 145,124 bytes. All 78 compute modules captured during
+one room frame passed Vulkan 1.3 validation. Of the 77 modules with
+a matching key in the earlier capture, 51 changed, saving 164,736
+bytes in total. Simulator tests cover repeated misses inside and
+outside the table, returning to a valid page and dropping stores
+on cached zero entries. The simulator now labels the diagnostic
+as failed lookups because a cached zero avoids another entry read.
+
+A private switch selected either translation in the same executable.
+Compiler feedback produced 198 control-flow mismatch warnings. The
+six translated bundles and guest library matched the previous build.
+We used 100 items per submission. With per-item GPU timestamps, the
+first trial runs compiled 62 programs during the forest window and
+five during the room window. We repeated both. The repeats compiled
+one program in the forest (84 ms) and none in the room. Both controls
+had zero compilations. Times below use exclusive GPU intervals in
+ms/frame. Each pair shows control → repeat.
+
+| Route | Highlighted dispatch | All compute dispatches | All items |
+| --- | ---: | ---: | ---: |
+| Forest | 0.774 → 0.773 | 6.192 → 6.084 | 17.781 → 17.588 |
+| Room | 0.870 → 0.867 | 6.192 → 6.094 | 15.371 → 15.277 |
+
+The highlighted dispatch barely changed. The larger difference
+came from other programs. One looping shader took 0.482 ms/frame
+on the first room trial and 0.183 ms/frame on repeat, against
+0.197 ms/frame in the control. The first trial alone would have
+suggested a substantial regression.
+
+With timestamps off, the first forest trial went first and the
+second went last. The trials compiled one program each in 173 ms
+and 9 ms respectively. Both controls and both room runs used
+cached programs throughout the measured windows.
+
+| Route | Control FPS | Cached zero FPS | Control p95 ms | Cached zero p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Forest A | 35.284 | 34.438 | 37.818 | 40.301 |
+| Forest B | 34.965 | 34.837 | 40.392 | 38.733 |
+| Room | 36.865 | 37.149 | 31.799 | 31.440 |
+
+The smaller shaders and lower aggregate compute time justified
+keeping the shared translator change. The two forest comparisons
+lost FPS and the room gained slightly. These runs establish no
+overall frame rate gain. The installed runner stayed unchanged.
+
+Across the capture run, six timestamp runs and six ordinary runs,
+all 15,200 intervals exceeded 16.667 ms. Neither checkpoint changed.
+No run skipped GPU work, submitted stale lists, timed out on a sync
+or recorded a double dispatch.
+
 ### Direct forward jumps in split windows
 
 [Forward dispatch](codegen-speed.md#forward-dispatch-opt-in) on the 36
