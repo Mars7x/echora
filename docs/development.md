@@ -407,6 +407,15 @@ totals with the interpreter before timing 2,048 passes over 256 pairs.
 Compare the same row across builds with identical compiler settings.
 Run the regular `byte_runs` tests too for individual exits and slicing.
 
+Use `byte_search_cost` in place of `byte_comparison_cost` to time
+[dependent comparisons](research.md#testing-the-other-word-for-a-terminator).
+Each translated comparison selects the next probe in a binary search
+over 262,144 synthetic eight-byte keys spaced 64 bytes apart. The
+host drives the search and checks every insertion point, including
+both ends of the table. Each row covers 128 passes over 256 queries.
+The label names the side holding the fixed search key. The time is
+nanoseconds per complete search, including dispatch and the host loop.
+
 Use `branched_byte_cost` for the [eight-byte form with separate sign
 branches](codegen-speed.md#byte-comparisons-with-separate-sign-branches).
 It times window dispatch across a window boundary. Run the ordinary

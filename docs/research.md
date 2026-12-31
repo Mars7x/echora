@@ -7040,6 +7040,51 @@ on thread 85. The top individual function on threads 1 and 62–72
 accounted for 452 of 27,702 such samples. These counts exclude time
 outside translated libraries and include work overlapping replay.
 
+### Testing the other word for a terminator
+
+On thread 85 in an earlier room capture, two translated functions
+accounted for 3,939 of 16,582 host samples. Both compared an indexed
+value on the left with a search key on the right. We tested the right
+word for a zero byte so that computation could overlap the indexed
+load. Either operand identifies the same first exit when combined
+with the difference mask. Before the first mismatch both inputs
+agree, and a mismatch already stops the comparison. The selected
+left and right bytes still determine the flags and instruction count.
+
+We ran the [comparison tests](development.md#timing-byte-comparisons)
+on CPU 4 with 14 alternating pairs after two warmup pairs. Both
+operands passed interpreter checks, and both builds retired the same
+guest instruction counts. Each search checked its insertion point.
+These are medians across measured runs.
+
+| Fixed key | Original ns/search | Trial ns/search | Trial faster |
+| --- | ---: | ---: | ---: |
+| Left | 993.06 | 998.69 | 0/14 |
+| Right | 989.96 | 987.16 | 10/14 |
+
+The five independent eight-byte cases each took 0.06–0.24 ns longer
+per comparison in the trial. For gameplay we changed only the two
+sampled functions in a private translation. Both builds reused the
+same compiler feedback without warnings. Ten bytes differed in the
+first translated library's text section, all in the two functions.
+The other five libraries, shared guest library and runner matched.
+
+Each pair shows original → trial. Instruction counts and rates refer
+to thread 85. The GPU submission limit was 100 items.
+
+| Route | Trial ran | FPS | p95 ms | Billion instructions | Instructions/µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | First | 35.417 → 35.568 | 39.773 → 38.005 | 35.757 → 33.447 | 2,652 → 2,519 |
+| Forest | Second | 35.599 → 36.517 | 37.893 → 38.383 | 35.525 → 33.161 | 2,662 → 2,580 |
+| Room | Second | 36.818 → 35.665 | 32.011 → 33.084 | 66.426 → 68.600 | 2,596 → 2,610 |
+| Room | First | 36.721 → 35.956 | 31.724 → 32.345 | 64.010 → 66.070 | 2,519 → 2,525 |
+
+Forest throughput rose with fewer guest instructions per run and a
+lower instruction rate. Both room pairs lost FPS and had higher p95.
+We kept the original emitter. All 9,600 intervals exceeded 16.67 ms.
+Both checkpoints matched their checksums. No run skipped GPU operations,
+submitted stale commands or timed out on synchronization.
+
 ### Reusing the comparison exit mask
 
 The [two hot comparison functions](#scalar-conversions-and-pairwise-sums)

@@ -261,6 +261,112 @@ fn branched_byte_cost() {
     time_comparison(lifted::BRANCHED, 8);
 }
 
+#[inline(always)]
+fn compare(core: &mut Core, dispatch: Dispatch, entry: u64, left: u64, right: u64) {
+    core.cpu.pc = entry;
+    core.cpu.regs[0] = left;
+    core.cpu.regs[1] = right;
+    core.cpu.regs[5] = 1;
+    core.cpu.regs[10] = 0;
+    loop {
+        match dispatch(core) {
+            Ok(()) => continue,
+            Err(Trap::SupervisorCall { number: 7 }) => break,
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    core.settle_block_trap();
+}
+
+// A search makes the next load depend on the preceding comparison.
+// Use one cache line per sorted key and probe both operand orders.
+#[test]
+#[ignore = "manual dependent comparison timing"]
+fn byte_search_cost() {
+    use std::hint::black_box;
+    const COUNT: usize = 1 << 18;
+    const STRIDE: usize = 64;
+    const PASSES: usize = 128;
+    fn key(n: usize) -> [u8; 8] {
+        // Big-endian base 128, with a common prefix and no embedded zero.
+        [
+            b'k',
+            b'e',
+            b'y',
+            b'-',
+            1 + (n >> 14) as u8,
+            1 + ((n >> 7) & 127) as u8,
+            1 + (n & 127) as u8,
+            0,
+        ]
+    }
+    structured::install();
+    let code = WORDS
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect::<Vec<_>>();
+    let mut m = Machine::with_layout(BASE, &code, 0x3000, DATA, (COUNT * STRIDE) as u64 + 4096);
+    let mut table = vec![0; COUNT * STRIDE];
+    for (i, slot) in table.as_chunks_mut::<STRIDE>().0.iter_mut().enumerate() {
+        slot[..8].copy_from_slice(&key(2 * i));
+    }
+    m.memory.write(DATA, &table).unwrap();
+    let queries = DATA + table.len() as u64;
+    let mut random = Random(0x984e13);
+    let mut expected = [0usize; 256];
+    for (i, position) in expected.iter_mut().enumerate() {
+        let n = match i {
+            0 => 0,
+            1 => 2 * COUNT - 1,
+            _ => random.next() as usize % (2 * COUNT),
+        };
+        m.memory.write(queries + 8 * i as u64, &key(n)).unwrap();
+        // Even keys exist. Odd keys fall just after the preceding even key.
+        *position = n.div_ceil(2);
+    }
+    let core = &mut m.core;
+    core.max_steps = u64::MAX;
+    core.host_check_at = u64::MAX;
+    for fixed_left in [false, true] {
+        core.steps = 0;
+        core.rearm();
+        let mut digest = 0usize;
+        let start = std::time::Instant::now();
+        for _ in 0..PASSES {
+            for (i, &position) in expected.iter().enumerate() {
+                let needle = black_box(queries + 8 * i as u64);
+                let (mut lo, mut hi) = (0, COUNT);
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    let probe = DATA + (mid * STRIDE) as u64;
+                    let (left, right) = if fixed_left {
+                        (needle, probe)
+                    } else {
+                        (probe, needle)
+                    };
+                    compare(core, structured::dispatch, ENTRIES[7], left, right);
+                    let sign = core.cpu.regs[10] as i32;
+                    let less = if fixed_left { sign > 0 } else { sign < 0 };
+                    if less {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                assert_eq!(lo, position);
+                digest += lo;
+            }
+        }
+        let elapsed = start.elapsed();
+        let side = if fixed_left { "left" } else { "right" };
+        println!(
+            "{side} {:.3} ns/search {} {digest}",
+            elapsed.as_nanos() as f64 / (256 * PASSES) as f64,
+            core.steps
+        );
+    }
+}
+
 fn time_comparison(entry: u64, width: usize) {
     let dispatch = if entry == lifted::BRANCHED {
         windows::install();
@@ -334,19 +440,7 @@ fn time_comparison(entry: u64, width: usize) {
         for _ in 0..PASSES {
             for &pair in &addresses {
                 let (left, right) = black_box(pair);
-                core.cpu.pc = entry;
-                core.cpu.regs[0] = left;
-                core.cpu.regs[1] = right;
-                core.cpu.regs[5] = 1;
-                core.cpu.regs[10] = 0;
-                loop {
-                    match dispatch(core) {
-                        Ok(()) => continue,
-                        Err(Trap::SupervisorCall { number: 7 }) => break,
-                        Err(other) => panic!("{other:?}"),
-                    }
-                }
-                core.settle_block_trap();
+                compare(core, dispatch, entry, left, right);
                 digest = digest.wrapping_add(core.cpu.regs[10] ^ u64::from(core.cpu.nzcv));
             }
         }
