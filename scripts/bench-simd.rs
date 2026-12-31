@@ -1,0 +1,83 @@
+//! Time the exported SIMD calls in a generated guest shared library.
+//! See docs/development.md for build and comparison instructions.
+
+use echora_guest_shared::{
+    cpu::Cpu,
+    memory::{Memory, READ, STATE_NORMAL, WRITE},
+    simd::{VecIntOp::*, transfer_multiple, vec_int},
+};
+use std::time::Instant;
+
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("words") => words(),
+        Some("transfers") => transfers(),
+        _ => panic!("expected words or transfers"),
+    }
+}
+
+fn words() {
+    let mut cpu = Cpu::default();
+    let mut v = 0x8000_0000_7fff_ffff_0000_0000_ffff_ffff_u128;
+    for r in 1..32 {
+        cpu.vectors[r] = v;
+        v = v.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+    }
+    for op in [Smin, Smax, CmEq, CmGt, CmGe, Add] {
+        let mut sum = 0u128;
+        let start = Instant::now();
+        for i in 0..500_000 {
+            vec_int(
+                &mut cpu,
+                op,
+                32,
+                true,
+                false,
+                0,
+                1 + (i % 31) as u8,
+                1 + ((i / 31) % 31) as u8,
+            );
+            sum = sum.wrapping_add(cpu.vectors[0]);
+        }
+        println!("{op:?} {} {}", start.elapsed().as_nanos(), sum);
+    }
+}
+
+fn transfers() {
+    let mut memory = Memory::new(1 << 24);
+    memory
+        .map(0x1000, 8192, READ | WRITE, STATE_NORMAL, "vectors")
+        .unwrap();
+    let data: Vec<u8> = (0..8192).map(|i| (i * 47 + 23) as u8).collect();
+    memory.write(0x1000, &data).unwrap();
+    let mut view = memory.view();
+    let mut cpu = Cpu::default();
+    for (regs, layout, bits, q) in [
+        (4, 4, 32, true),
+        (3, 3, 32, false),
+        (4, 1, 32, true),
+        (1, 1, 8, false),
+        (2, 2, 16, true),
+    ] {
+        for load in [true, false] {
+            let mut sum = 0u128;
+            let start = Instant::now();
+            for i in 0..250_000 {
+                let address = 0x1000 + ((i * 31) & 4095);
+                let rt = (i % 32) as u8;
+                let moved = transfer_multiple(
+                    &mut cpu, &mut view, address, rt, regs, layout, bits, q, load,
+                )
+                .unwrap();
+                sum = sum.wrapping_add(cpu.vectors[rt as usize] ^ u128::from(moved));
+            }
+            let ns = start.elapsed().as_nanos();
+            let mut bytes = [0u8; 8192];
+            view.read(0x1000, &mut bytes).unwrap();
+            for b in bytes {
+                sum = sum.rotate_left(7) ^ u128::from(b);
+            }
+            println!("{regs}-{layout}-{bits}-{q}-{load} {ns} {sum}");
+        }
+    }
+}

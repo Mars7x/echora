@@ -6447,6 +6447,47 @@ With one source buffer the median sum of write durations went from
 to 371 µs and the prefetch cases to 386–423 µs including hints.
 The decoder keeps its original write path.
 
+### Transferring multiple vector registers
+
+The shared SIMD helper now copies consecutive registers directly
+for LD1/ST1. For interleaved transfers, each register takes one
+column of fixed-width elements. Each instruction still makes a
+single checked guest memory access. Tests cover the 53 valid
+combinations of register count, interleave, element size and vector
+width in both directions. They check unaligned page crossings,
+register wraparound, clearing upper bits and adjacent bytes. Separate
+range fault tests check that neither registers nor memory change.
+
+The [shared library benchmark](development.md#timing-shared-vector-operations)
+ran on CPU 4. All 12 alternating pairs agreed on checksums and favored
+the new helper for each case. Times are median ns/call.
+
+| Layout | Previous load | New load | Previous store | New store |
+| --- | ---: | ---: | ---: | ---: |
+| Four interleaved registers of four words | 120.63 | 19.93 | 46.31 | 15.44 |
+| Three interleaved registers of two words | 52.16 | 15.42 | 26.52 | 12.78 |
+| Four consecutive registers of four words | 120.25 | 18.47 | 48.41 | 12.20 |
+| One register of eight bytes | 66.84 | 11.33 | 27.33 | 7.51 |
+| Two interleaved registers of eight halfwords | 135.01 | 15.74 | 47.44 | 14.72 |
+
+The control used the [packed comparisons](#comparing-four-32-bit-lanes-together)
+from `170e014f`. The same runner and six translated libraries loaded
+the two versions of the guest library. The last column sums guest
+execution on threads 1 and 62–72. The threads run concurrently.
+
+| Route | New ran | FPS | p95 ms | Foreground CPU ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | First | 35.040 → 34.946 | 38.021 → 37.687 | 73.846 → 72.724 |
+| Forest | Second | 34.284 → 33.998 | 41.715 → 45.344 | 75.012 → 73.708 |
+| Room | Second | 35.756 → 36.016 | 33.258 → 33.223 | 70.317 → 69.314 |
+| Room | First | 35.705 → 36.107 | 33.260 → 32.551 | 69.408 → 68.918 |
+
+We kept the change for consistent CPU savings. Forest FPS fell in
+both comparisons and room FPS rose in both. All 9,600 intervals
+exceeded 16.67 ms. Checkpoint hashes matched. The eight runs reported
+zero skipped GPU operations, stale submissions and sync timeouts.
+The installed runner remains unchanged.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

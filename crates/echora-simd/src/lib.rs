@@ -4296,55 +4296,68 @@ pub fn transfer_multiple(
     q: bool,
     load: bool,
 ) -> Result<u64, Trap> {
-    let esize = u64::from(bits / 8);
     let per_register = if q { 16 } else { 8 };
-    let lanes = per_register / esize;
-    let total = u64::from(registers) * per_register;
-    let register = |r: u64| ((u64::from(rt) + r) % 32) as usize;
-    // At most four 128-bit registers, read or written as one access.
+    let total = usize::from(registers) * per_register;
+    let register = |r: usize| (usize::from(rt) + r) % 32;
+    // Validate the entire transfer before updating the first destination.
     let mut bytes = [0u8; 64];
-    let buffer = &mut bytes[..total as usize];
+    let buffer = &mut bytes[..total];
     if load {
         memory.read(address, buffer)?;
-        let mut values = [0u128; 4];
-        for r in 0..u64::from(registers) {
-            for lane in 0..lanes {
-                let offset = if structure == 1 {
-                    r * per_register + lane * esize
-                } else {
-                    (lane * u64::from(structure) + r) * esize
-                };
-                let mut chunk = [0u8; 8];
-                chunk[..esize as usize]
-                    .copy_from_slice(&buffer[offset as usize..(offset + esize) as usize]);
-                set_lane(
-                    &mut values[r as usize],
-                    u32::from(bits),
-                    lane as u32,
-                    u64::from_le_bytes(chunk),
-                );
+    }
+    if structure == 1 {
+        // LD1/ST1 have consecutive registers regardless of lane width.
+        for (r, chunk) in buffer.chunks_exact_mut(per_register).enumerate() {
+            let value = &mut cpu.vectors[register(r)];
+            if load {
+                let mut raw = [0; 16];
+                raw[..per_register].copy_from_slice(chunk);
+                *value = u128::from_le_bytes(raw);
+            } else {
+                chunk.copy_from_slice(&value.to_le_bytes()[..per_register]);
             }
-        }
-        for r in 0..u64::from(registers) {
-            cpu.vectors[register(r)] = values[r as usize];
         }
     } else {
-        for r in 0..u64::from(registers) {
-            let value = cpu.vectors[register(r)];
-            for lane in 0..lanes {
-                let offset = if structure == 1 {
-                    r * per_register + lane * esize
-                } else {
-                    (lane * u64::from(structure) + r) * esize
-                };
-                let lane_value = get_lane(value, u32::from(bits), lane as u32).to_le_bytes();
-                buffer[offset as usize..(offset + esize) as usize]
-                    .copy_from_slice(&lane_value[..esize as usize]);
+        // LD2–LD4/ST2–ST4 move one element per register in each group.
+        let stride = usize::from(structure);
+        debug_assert_eq!(stride, usize::from(registers));
+        for r in 0..stride {
+            let value = &mut cpu.vectors[register(r)];
+            let mut raw = if load { [0; 16] } else { value.to_le_bytes() };
+            match bits {
+                8 => transfer_column::<1>(&mut raw, buffer, r, stride, load),
+                16 => transfer_column::<2>(&mut raw, buffer, r, stride, load),
+                32 => transfer_column::<4>(&mut raw, buffer, r, stride, load),
+                64 => transfer_column::<8>(&mut raw, buffer, r, stride, load),
+                _ => unreachable!("invalid structure lane size {bits}"),
+            }
+            if load {
+                *value = u128::from_le_bytes(raw);
             }
         }
+    }
+    if !load {
         memory.write(address, buffer)?;
     }
-    Ok(total)
+    Ok(total as u64)
+}
+
+fn transfer_column<const BYTES: usize>(
+    raw: &mut [u8; 16],
+    buffer: &mut [u8],
+    column: usize,
+    stride: usize,
+    load: bool,
+) {
+    let lanes = raw.as_chunks_mut::<BYTES>().0;
+    let groups = buffer.as_chunks_mut::<BYTES>().0.chunks_exact_mut(stride);
+    for (lane, group) in lanes.iter_mut().zip(groups) {
+        if load {
+            *lane = group[column];
+        } else {
+            group[column] = *lane;
+        }
+    }
 }
 
 /// LD1-LD4/ST1-ST4 (single structure) to/from lane `index` of `registers`
@@ -5061,6 +5074,92 @@ mod vector_tests {
             cpu.vectors[2],
             u128::from(-5i64 as u64) | (u128::from(-6i64 as u64) << 64)
         );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn multiple_structures_match_lane_order_and_preserve_neighbors() {
+        let mut memory = Memory::new(0x20000);
+        memory
+            .map(0x1000, 0x2000, READ | WRITE, STATE_NORMAL, "data")
+            .unwrap();
+        let input = std::array::from_fn::<_, 64, _>(|i| (i * 37 + 1) as u8);
+        // Unaligned, crossing a page. Start at v31 to exercise wrapping.
+        memory.write(0x1ffd, &input).unwrap();
+        let mut view = memory.view();
+        for (registers, structure) in [(1, 1), (2, 1), (3, 1), (4, 1), (2, 2), (3, 3), (4, 4)] {
+            for bits in [8, 16, 32, 64] {
+                for q in [false, true] {
+                    if bits == 64 && !q && structure > 1 {
+                        continue;
+                    }
+                    let mut cpu = Cpu {
+                        vectors: [u128::MAX; 32],
+                        ..Default::default()
+                    };
+                    let mut expected = cpu.vectors;
+                    let width = if q { 16 } else { 8 };
+                    let size = usize::from(bits / 8);
+                    let total = usize::from(registers) * width;
+                    for r in 0..usize::from(registers) {
+                        let mut bytes = [0; 16];
+                        for (i, byte) in bytes[..width].iter_mut().enumerate() {
+                            let offset = if structure == 1 {
+                                r * width + i
+                            } else {
+                                (i / size * usize::from(structure) + r) * size + i % size
+                            };
+                            *byte = input[offset];
+                        }
+                        expected[(31 + r) % 32] = u128::from_le_bytes(bytes);
+                    }
+                    let mut output = [0xaa; 66];
+                    view.write(0x1100, &output).unwrap();
+                    for (load, address) in [(true, 0x1ffd), (false, 0x1101)] {
+                        let moved = transfer_multiple(
+                            &mut cpu, &mut view, address, 31, registers, structure, bits, q, load,
+                        )
+                        .unwrap();
+                        assert_eq!(moved, total as u64);
+                        assert_eq!(cpu.vectors, expected);
+                    }
+                    view.read(0x1100, &mut output).unwrap();
+                    assert_eq!(&output[1..=total], &input[..total]);
+                    assert_eq!(output[0], 0xaa);
+                    assert!(output[total + 1..].iter().all(|&byte| byte == 0xaa));
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn multiple_structures_leave_registers_and_memory_intact_on_range_fault() {
+        let mut memory = Memory::new(0x20000);
+        memory
+            .map(0x1f000, 0x1000, READ | WRITE, STATE_NORMAL, "data")
+            .unwrap();
+        let mut view = memory.view();
+        let mut cpu = Cpu {
+            vectors: [u128::MAX; 32],
+            ..Default::default()
+        };
+        let address = 0x1fff0;
+        view.write(address, &[0x55; 16]).unwrap();
+        for structure in [1, 4] {
+            for load in [true, false] {
+                let result = transfer_multiple(
+                    &mut cpu, &mut view, address, 31, 4, structure, 32, true, load,
+                );
+                assert!(
+                    matches!(result, Err(Trap::MemoryFault { address: at, .. }) if at == address)
+                );
+                assert_eq!(cpu.vectors, [u128::MAX; 32]);
+                let mut bytes = [0; 16];
+                view.read(address, &mut bytes).unwrap();
+                assert_eq!(bytes, [0x55; 16]);
+            }
+        }
     }
 
     #[cfg(any(target_os = "linux", windows))]
