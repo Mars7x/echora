@@ -6653,6 +6653,50 @@ All 14,400 intervals exceeded 16.667 ms. Both saves retained their
 checksums. The runs reported no skipped GPU operations, stale
 submissions or sync timeouts.
 
+### Adaptive Vulkan batching
+
+The [fixed limit comparison](#testing-128-items-per-vulkan-submission)
+favored larger batches in the forest but found longer input waits in
+the room. To try adjusting to the workload, set
+`ECHORA_SUBMIT_ITEMS=adaptive` when starting the runner. Each renderer
+starts at 100 draws or dispatches per submission. Every 128 submissions
+it counts how many reached the current limit. At least 72 full batches
+select 128 items for the next group. At most 56 select 100. Between
+those thresholds the limit stays unchanged. The gap reduces switching
+when raising the limit makes full batches less common.
+
+The rule uses no title, address or scene identifiers. It leaves capacity
+checks, early submissions for CPU dependencies and synchronization in
+place. The setting is read at renderer creation. Numeric limits remain
+fixed and the default stays at 100. The profile reset clears reported
+counts while the renderer keeps its current limit and history.
+
+The first two pairs per route used the same executable at fixed 100
+and adaptive settings in opposite orders. The last pair used the
+unmodified runner as the fixed control. We trained the adaptive build
+on both routes and verified that all six translated libraries matched
+the control in code and read-only data. Expanded gives the percentage
+of adaptive submissions that used the 128-item limit. Timing and
+submission columns show fixed → adaptive.
+
+| Route | Control build | Adaptive ran | Expanded | FPS | p95 ms | Replay ms/frame | Submissions/frame |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Same | First | 100.0% | 34.187 → 34.921 | 38.775 → 40.887 | 22.489 → 21.592 | 18.50 → 16.05 |
+| Forest | Same | Second | 100.0% | 35.507 → 35.790 | 38.142 → 37.858 | 21.413 → 21.350 | 18.39 → 15.96 |
+| Forest | Original | First | 100.0% | 34.976 → 35.126 | 39.332 → 38.136 | 21.437 → 21.956 | 18.45 → 15.93 |
+| Room | Same | Second | 0.0% | 34.649 → 35.752 | 34.040 → 33.226 | 14.010 → 14.171 | 13.36 → 13.36 |
+| Room | Same | First | 1.8% | 36.101 → 36.096 | 33.104 → 33.371 | 14.417 → 14.753 | 13.62 → 13.70 |
+| Room | Original | Second | 0.0% | 35.478 → 35.779 | 33.401 → 33.141 | 14.274 → 14.257 | 13.37 → 13.36 |
+
+Forest throughput rose by 0.150–0.734 FPS. Replay time rose in the
+comparison with the original build, and p95 increased in the first
+pair. Both room runs in the first pair used 100 throughout the measured
+window, yet differed by 1.103 FPS. The data support a reduction in
+forest submissions. They do not establish a room speedup or a benefit
+on other titles. All 14,400 timed intervals exceeded 16.667 ms. Both
+checkpoint hashes matched. No timed run reported skipped GPU work,
+stale submissions or synchronization timeouts.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

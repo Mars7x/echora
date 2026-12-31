@@ -801,6 +801,7 @@ pub struct Renderer {
     labels: Vec<String>,
     /// Draws and dispatches recorded since the last submission.
     work_items: u32,
+    batch: SubmissionBatch,
     samplers: FastMap<SamplerKey, vk::Sampler>,
     filter_minmax_formats: FastMap<vk::Format, bool>,
     /// Additional views retired with their image, by image and then by
@@ -1270,6 +1271,52 @@ const SUBMIT_ITEMS: u32 = 100;
 /// Draws and dispatches one submission may hold (see `bound_submission`).
 const MAX_WORK_ITEMS: u32 = 1000;
 
+/// Draw and dispatch limit for the next batch. In adaptive mode only
+/// completed recordings influence the limit. Resource limits and explicit
+/// synchronization can always end a batch sooner.
+struct SubmissionBatch {
+    limit: u32,
+    history: Option<BatchHistory>,
+}
+
+#[derive(Default)]
+struct BatchHistory {
+    submissions: u32,
+    full: u32,
+}
+
+impl SubmissionBatch {
+    const EXPANDED: u32 = 128;
+
+    fn new(setting: Option<&str>) -> Self {
+        Self {
+            limit: setting
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(SUBMIT_ITEMS)
+                .clamp(1, MAX_WORK_ITEMS),
+            history: (setting == Some("adaptive")).then(BatchHistory::default),
+        }
+    }
+
+    fn submitted(&mut self, items: u32) {
+        let Some(history) = &mut self.history else {
+            return;
+        };
+        history.submissions += 1;
+        history.full += u32::from(items >= self.limit);
+        // Leave a gap around half full to avoid switching back and forth
+        // when raising the limit itself reduces the number of full batches.
+        if history.submissions == 128 {
+            if history.full >= 72 {
+                self.limit = Self::EXPANDED;
+            } else if history.full <= 56 {
+                self.limit = SUBMIT_ITEMS;
+            }
+            *history = BatchHistory::default();
+        }
+    }
+}
+
 /// Ring size: everything recorded between flushes must fit.
 const RING_SIZE: u64 = 64 << 20;
 /// Descriptor sets per flush.
@@ -1561,6 +1608,7 @@ impl Renderer {
             texel_buffers: FastMap::default(),
             labels: Vec::new(),
             work_items: 0,
+            batch: SubmissionBatch::new(std::env::var("ECHORA_SUBMIT_ITEMS").ok().as_deref()),
             samplers: FastMap::default(),
             filter_minmax_formats: FastMap::default(),
             extra_views: FastMap::default(),
@@ -4871,6 +4919,13 @@ impl Renderer {
         self.graphics.reset();
         self.flushes += 1;
         self.slot.serial = self.flushes;
+        if self.work_items >= self.batch.limit {
+            self.stat("stat: submissions at item limit", 1);
+        }
+        if self.batch.history.is_some() && self.batch.limit == SubmissionBatch::EXPANDED {
+            self.stat("stat: adaptive submissions at expanded limit", 1);
+        }
+        self.batch.submitted(self.work_items);
         self.work_items = 0;
         let labels = std::mem::take(&mut self.labels);
         // The one before stays beside it (`.prev`): with two submissions in
@@ -6957,24 +7012,10 @@ impl Renderer {
         Ok(())
     }
 
-    /// Keys of the guest render targets (not internal staging images).
-    /// Before recording a draw or dispatch: submit once a submission holds
-    /// MAX_WORK_ITEMS of them. One submission is one GPU job, and the
-    /// kernel resets the whole GPU when a job runs past its 10 s limit
-    /// (headless runs once gathered 270 frames of work into one). Smaller
-    /// submissions also let the GPU run a frame's work while the CPU still
-    /// records the rest of it, instead of all of it after the present
-    /// (`ECHORA_SUBMIT_ITEMS`, defaults to `SUBMIT_ITEMS`).
+    /// Bound GPU work per job so the GPU can start while recording
+    /// continues. A single oversized job can trigger a GPU timeout.
     pub(crate) fn bound_submission(&mut self) -> Result<(), String> {
-        static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        let limit = *LIMIT.get_or_init(|| {
-            std::env::var("ECHORA_SUBMIT_ITEMS")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(SUBMIT_ITEMS)
-                .clamp(1, MAX_WORK_ITEMS)
-        });
-        if self.work_items >= limit {
+        if self.work_items >= self.batch.limit {
             self.flush_async()?;
         }
         self.reserve_occlusion_space()?;
@@ -11034,6 +11075,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn submission_batch_keeps_fixed_limits() {
+        for (setting, expected) in [
+            (None, 100),
+            (Some("invalid"), 100),
+            (Some("0"), 1),
+            (Some("50"), 50),
+            (Some("128"), 128),
+            (Some("2000"), MAX_WORK_ITEMS),
+        ] {
+            let mut batch = SubmissionBatch::new(setting);
+            assert!(batch.history.is_none());
+            for items in [expected, 0] {
+                for _ in 0..256 {
+                    batch.submitted(items);
+                    assert_eq!(batch.limit, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn submission_batch_adapts_only_after_a_full_window() {
+        let mut batch = SubmissionBatch::new(Some("adaptive"));
+        assert_eq!(batch.limit, 100);
+        for (full, expected) in [
+            (71, 100),
+            (72, 128),
+            (57, 128),
+            (56, 100),
+            (0, 100),
+            (128, 128),
+        ] {
+            let previous = batch.limit;
+            for index in 0..128 {
+                assert_eq!(batch.limit, previous);
+                batch.submitted(if index < full { previous } else { previous - 1 });
+            }
+            assert_eq!(batch.limit, expected);
+        }
+        // A 100-item recording no longer fills an expanded batch.
+        for _ in 0..128 {
+            batch.submitted(100);
+        }
+        assert_eq!(batch.limit, 100);
+    }
+
+    #[test]
     fn page_address_check_accepts_covered_pages_and_holes() {
         let allocations = [(0x2000, 0x1000), (0x1000, 0x4000), (0x9000, 0x1000)];
         check_page_addresses(
@@ -11399,6 +11487,52 @@ mod tests {
             renderer.read_target_plane_pixel(1, 1, 1, 4, 1).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn submission_batch_preserves_early_dependencies_and_readback() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        renderer.resident_buffer(1, 4).unwrap();
+        renderer.batch = SubmissionBatch::new(Some("adaptive"));
+        for _ in 0..127 {
+            renderer.batch.submitted(100);
+        }
+        // Count items separately from a real GPU write and readback.
+        let mut tokens = Vec::new();
+        for (value, limit) in [(1u32, 100), (2, 128)] {
+            assert_eq!(renderer.batch.limit, limit);
+            renderer.fill_resident(1, 0, 4, value).unwrap();
+            for _ in renderer.work_items..limit {
+                renderer.bound_submission().unwrap();
+            }
+            tokens.push(renderer.read_resident(1, 0, 4).unwrap());
+            let before = renderer.flushes;
+            renderer.bound_submission().unwrap();
+            assert_eq!(renderer.flushes, before + 1);
+            assert_eq!(renderer.work_items, 1);
+        }
+        renderer.fill_resident(1, 0, 4, 3).unwrap();
+        tokens.push(renderer.read_resident(1, 0, 4).unwrap());
+        let before = renderer.flushes;
+        for _ in renderer.work_items..31 {
+            renderer.bound_submission().unwrap();
+        }
+        renderer.submit_for_cpu_dependency().unwrap();
+        assert_eq!(renderer.flushes, before);
+        renderer.bound_submission().unwrap();
+        renderer.submit_for_cpu_dependency().unwrap();
+        assert_eq!(renderer.flushes, before + 1);
+        renderer.flush().unwrap();
+        let reads = renderer.take_reads(&tokens);
+        for (i, token) in tokens.iter().enumerate() {
+            assert_eq!(reads[token], (i as u32 + 1).to_le_bytes());
+        }
+        let stats = renderer.take_stats();
+        assert_eq!(stats["stat: submissions at item limit"], 2);
+        assert_eq!(stats["stat: adaptive submissions at expanded limit"], 2);
+        assert_eq!(stats["stat: early CPU dependency submissions"], 1);
     }
 
     #[test]

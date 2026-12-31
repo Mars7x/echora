@@ -231,6 +231,14 @@ if submissions:
     if early is not None:
         print(f"Early GPU submissions for CPU dependencies {early:,} "
               f"({early / submissions:.1%} of submissions)")
+    for label, counter in [
+        ("GPU submissions at item limit", "stat: submissions at item limit"),
+        ("Adaptive GPU submissions with 128-item limit",
+         "stat: adaptive submissions at expanded limit"),
+    ]:
+        if counter in notes:
+            count = notes[counter]
+            print(f"{label} {count:,} ({count / submissions:.1%} of submissions)")
     submit_ns = notes.get("stat: submit thread ns in vkQueueSubmit")
     if submit_ns is not None:
         print(f"Submission thread {submit_ns / 1e9:.3f} s at "

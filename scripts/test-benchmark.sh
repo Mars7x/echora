@@ -94,6 +94,8 @@ with open("synthetic report.json", "w") as f:
             "stat: draw input write lookups reused": 6_400_000,
             "stat: submissions": 2_000,
             "stat: early CPU dependency submissions": 615,
+            "stat: submissions at item limit": 1_180,
+            "stat: adaptive submissions at expanded limit": 1_600,
             "stat: submit thread ns in vkQueueSubmit": 629_520_000,
             "before profile: stat: images retained by later texture pool users": 345,
             "before profile: stat: texture pool waits for retired views": 3,
@@ -172,6 +174,8 @@ grep -Fxq 'Queued read waits before uniform update 1,000' output
 grep -Fxq 'Queued read waits before counter report 24' output
 grep -Fxq 'GPU submissions 2,000' output
 grep -Fxq 'GPU submissions per frame 1.25' output
+grep -Fxq 'GPU submissions at item limit 1,180 (59.0% of submissions)' output
+grep -Fxq 'Adaptive GPU submissions with 128-item limit 1,600 (80.0% of submissions)' output
 grep -Fxq 'Early GPU submissions for CPU dependencies 615 (30.8% of submissions)' output
 grep -Fxq 'Submission thread 0.630 s at 314.76 µs/submit' output
 grep -Fxq 'Loading images retained by later texture pool users 345, waits 3' output
@@ -208,7 +212,7 @@ grep -q '^3800–3900 ' output
 grep -q '^3900–4600 ' output
 "$benchmark" --room rotated "start save" > output
 grep -Fxq "GPU submissions per frame 1.00" output
-if grep -q "^Early GPU submissions" output; then exit 1; fi
+if grep -Eq "^Early GPU submissions|^GPU submissions at item limit|^Adaptive GPU submissions" output; then exit 1; fi
 grep -Fxq 'Texture pool rotations 12, descriptors synchronized 1,045' output
 grep -Fxq 'Texture pool rewrite waits 0.000 s (0 active, 0 older spare)' output
 "$benchmark" --room idle "start save" > output

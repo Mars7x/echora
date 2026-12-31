@@ -327,6 +327,7 @@ read.
 | `ECHORA_NO_DMA_BUF=1` | Copy draws' storage buffers for the GPU instead of sharing guest memory with it through udmabuf (Linux). Sharing is used when `/dev/udmabuf` and the driver allow it. |
 | `ECHORA_PACK_DMA_SPANS=0` | Keep individual Linux DMA-BUF imports when rebuilding the GPU page table. Packing discontiguous ranges into fewer imports is enabled by default when the kernel and driver accept them. |
 | `ECHORA_DYNAMIC_UNIFORMS=0` | Use ordinary uniform descriptors for graphics. By default, graphics programs within the Vulkan device's dynamic uniform limit can reuse a descriptor set while changing uniform offsets. |
+| `ECHORA_SUBMIT_ITEMS=adaptive` | Opt in to [adaptive Vulkan batching](research.md#adaptive-vulkan-batching). Start at 100 and adjust between 100 and 128 based on how often batches reach the limit. |
 | `ECHORA_SUBMIT_ITEMS=N` | Change the maximum draws and dispatches per Vulkan submission. The default is 100 so the GPU can start processing work before the CPU finishes recording the frame. [Testing 128](research.md#testing-128-items-per-vulkan-submission) reduced forest replay time but increased room input waits. |
 | `ECHORA_REPLAY_INLINE=1` | Replay submitted GPU work on the submitting guest thread instead of a thread of its own. |
 | `ECHORA_REPLAY_CHUNK=N` | Let other threads access NVN state after at most N replayed commands. The default is 96. A waiting caller can take the lock after the first quarter of the chunk, rounded up. Zero disables this budget. |
@@ -1231,7 +1232,7 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 21 examples
+The common runtime and translator contain the following 22 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
@@ -1244,6 +1245,7 @@ memory layout. Only one title supplied the gameplay measurements.
 | Translation | [Recognize byte comparisons with separate sign branches](research.md#byte-comparisons-with-separate-sign-branches) | The guest compiler emits the matching instruction sequence |
 | NVN recording and replay | [Read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place), [replay packed raster state](research.md#replaying-packed-raster-state-directly) | Many short recordings, calls and repeated list handles |
 | Draw setup | [Share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [index texture descriptors in blocks](research.md#indexing-texture-descriptors-in-blocks), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Repeated vertex input layouts or texture sampling |
+| GPU submissions | [Adjust the batch limit](research.md#adaptive-vulkan-batching) (opt-in) | Long sequences of draws or dispatches that frequently fill batches |
 | GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait) | Live DMA-BUF pages, partially overlapping submissions or short uniform ranges |
 | Streaming | [Compare repeated packets in guest memory](research.md#comparing-repeated-streaming-packets-in-guest-memory) | Repeated inputs to the streaming decoder |
 
@@ -1550,6 +1552,11 @@ submissions as its denominator. A compute dispatch with bounded uniform
 writes can submit a batch of at least 32 items early so a later CPU read
 has less work to wait for. An early submission can finish before the read.
 The batch limit set by `ECHORA_SUBMIT_ITEMS` applies separately.
+A submission at the item limit held as many draws and dispatches as
+the current limit allowed. The adaptive counter includes every batch
+recorded with the 128-item limit, even those submitted early. These
+counts can overlap. The script omits counters absent from the report,
+including when no adaptive batch used the larger limit.
 Compare input waits, pool waits and frame times alongside these counters.
 
 For a before-and-after graphics measurement, use the same game data,
