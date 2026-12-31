@@ -1272,10 +1272,14 @@ impl Machine {
                     machine.result_types.insert(operands[1], operands[0]);
                 }
                 op::CONSTANT_COMPOSITE => {
-                    let value = operands[2..]
+                    let mut value: Vec<_> = operands[2..]
                         .iter()
                         .flat_map(|id| machine.constants[id].clone())
                         .collect();
+                    if matches!(machine.ty(operands[0]), Ty::Matrix { .. }) {
+                        assert_eq!(value.len(), 1);
+                        value.resize(machine.size(operands[0]), value[0]);
+                    }
                     machine.constants.insert(operands[1], value);
                     machine.result_types.insert(operands[1], operands[0]);
                 }
@@ -6853,6 +6857,24 @@ mod tests {
                     .collect();
                 (d, loads)
             };
+            // Compare RZ with explicit zero registers for a single HMMA,
+            // a packed pair and a pair with one nonzero accumulator.
+            for upper in [None, Some(255), Some(12)] {
+                let mut direct = vec![hmma(16, 4, 255)];
+                let end = if upper == Some(255) { 16 } else { 12 };
+                let mut explicit: Vec<_> = (8..end)
+                    .map(|r| word(&[(0, 12, 0x202), (16, 8, r), (32, 8, 255), (72, 4, 0xf)]))
+                    .collect();
+                explicit.push(hmma(16, 4, 8));
+                if let Some(c) = upper {
+                    direct.push(hmma(20, 6, c));
+                    explicit.push(hmma(20, 6, 12));
+                }
+                let (actual, loads) = run(&direct);
+                let (reference, baseline) = run(&explicit);
+                assert_eq!(actual, reference, "single {single}, upper {upper:?}");
+                assert_eq!(baseline - loads, if upper == Some(12) { 0 } else { 1 });
+            }
             let ((reused, fewer), (stored, all)) = (run(&chain), run(&defeated));
             assert_eq!(reused, stored, "single {single}");
             assert!(

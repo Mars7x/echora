@@ -545,6 +545,9 @@ impl Emitter {
                 .then_some(*matrix),
             _ => None,
         };
+        // RZ supplies positive zero in every component. Only splat when
+        // both packed halves (or the sole live half) agree.
+        let zero_c = halves_in.iter().all(|&(_, _, c)| c == 255);
         let c_count = if single { 4 } else { 2 };
         let c_reused = self.matrix_reuse.d.iter().flatten().find_map(|cached| {
             if cached.single != single
@@ -569,7 +572,7 @@ impl Emitter {
         });
         // The previous multiply's lanes may still be reading D: wait
         // before writing C where it was (A and B are elsewhere).
-        if c_reused.is_none() {
+        if !zero_c && c_reused.is_none() {
             self.subgroup_barrier();
         }
         let next = |base: u8, n: u8| {
@@ -620,7 +623,7 @@ impl Emitter {
         // (from word 256); a 32-bit C's element i at (g + 8 (i >> 1), 2t +
         // (i & 1) + 8 n) of the float scratch.
         for (n, &(_, _, c)) in halves_in.iter().enumerate() {
-            if c_reused.is_some() {
+            if zero_c || c_reused.is_some() {
                 break;
             }
             if single {
@@ -687,6 +690,10 @@ impl Emitter {
         );
         let c_matrix = match c_reused {
             Some(product) => product,
+            None if zero_c => {
+                let scalar = self.module.constant(accumulator_type, 0);
+                self.module.composite_constant(c_type, &[scalar])
+            }
             None => self.value(
                 op::COOPERATIVE_MATRIX_LOAD,
                 c_type,

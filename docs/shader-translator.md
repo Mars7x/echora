@@ -318,6 +318,15 @@ half C and D go as A does. A simulator test checks it gives the same D
 bits as `Cooperative`, and the movie's pictures came out identical on the
 GPU.
 
+When all live C fragments read the zero register, the packed path
+constructs a cooperative matrix constant from one positive zero of the
+accumulator type. This avoids staging C in scratch, waiting before
+overwriting the previous D and loading C back. The barrier after staging
+A and B still separates the previous D reads from the next D write.
+A pair with just one zero fragment keeps the normal staging path.
+The simulator expands the constant to every matrix element and compares
+all lanes against explicit zero registers at both precisions.
+
 CPU replays with workgroup memory advance lanes one instruction per round
 between collectives. On 6,400 samples from a captured 1440p forest resolve,
 this reduced mean absolute RGB error against the Radeon outputs from

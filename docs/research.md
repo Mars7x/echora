@@ -5629,6 +5629,70 @@ exceeded 16.67 ms. The guest library and six translated bundles matched
 the control. Both save hashes matched. No run had double dispatches,
 skipped GPU operations, stale submissions or sync timeouts.
 
+### What keeps marker waits open?
+
+We timed the last unsuccessful poll through the first successful one,
+charging the entire wait if the first poll succeeded. This puts an upper
+bound on the time lost to late detection. The room spent 3.823 ms/frame
+waiting for mapped read markers, with just 0.149 ms in those final
+intervals. The corresponding forest numbers were 0.867 and 0.076 ms
+for mapped reads and 0.980 and 0.080 ms for syncs. In the room we
+usually observed the Vulkan submit call return within the first few
+polls. More aggressive polling has little room to help here.
+
+A separate build recorded GPU item times and marked the positions of
+wait targets. For frames 4160–4219 we matched each distinct marker
+with a wait over 50 µs to its batch and summed the GPU items up to that
+marker. The 82 room mapped read targets covered 1.806 ms/frame of
+GPU work. Just two compute programs contributed 0.746 and 0.302 ms.
+For 57 forest sync targets the corresponding figures were 1.635,
+0.786 and 0.258 ms. These sums help locate expensive programs. Two
+markers can share a prefix, work can start before the wait and earlier
+batches may still be queued.
+
+Across the entire routes each program ran once per frame. The matrix
+program took 0.817 ms in the forest and 0.857 ms in the room. The
+second program took 0.776 and 0.872 ms respectively. Item timestamps
+add overhead and the two diagnostic builds had 166 and 208 control-flow
+mismatches with the host profile. Use these figures for prioritization
+only.
+
+### Zero accumulators in packed cooperative matrices
+
+Of 125 cooperative matrix products in the captured compute shader, 92
+started from zero in every live column. Supplying C as a constant kept
+all 125 multiply-adds and result stores. Matrix loads fell from 326 to
+234, barriers from 381 to 289 and ordinary stores from 3,162 to 2,874.
+Both modules passed SPIR-V validation for Vulkan 1.3. The compiler uses
+the source registers alone to make this decision.
+
+A private switch toggled the change in one release executable with
+254 control-flow mismatches against the host profile. The guest library
+and all six translated bundles matched the control. We warmed the new
+shader in the room, then ran the forest with the change first and the
+room with the control first. GPU item timestamps include barriers around
+the dispatch. Each row covers one dispatch per frame.
+
+| Route | Frames | Control ms/frame | Constant C ms/frame | Control FPS with timing | Constant C FPS with timing |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 800 | 0.820 | 0.698 | 30.455 | 28.269 |
+| Room | 1,600 | 0.860 | 0.704 | 35.780 | 35.733 |
+
+With item timing off we reversed the order on both routes.
+
+| Route | Control FPS | Constant C FPS | Control p95 ms | Constant C p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 35.487 | 35.476 | 38.442 | 38.923 |
+| Room | 36.817 | 37.528 | 31.743 | 31.042 |
+
+The measured matrix dispatch took 15–18% less GPU time. Forest
+throughput was effectively unchanged without timestamps and one room
+pair cannot establish a repeatable gain. All 4,800 gameplay intervals
+missed the 16.67 ms budget. Both saves retained their hashes. The
+timed and ordinary pairs had no skipped GPU operations, stale
+submissions, sync timeouts or double dispatches. We kept the compiler
+change and left the installed runner untouched.
+
 ### Direct forward jumps in split windows
 
 [Forward dispatch](codegen-speed.md#forward-dispatch-opt-in) on the 36
