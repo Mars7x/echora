@@ -6306,6 +6306,34 @@ All 9,600 intervals exceeded 16.67 ms. Both checkpoint hashes matched.
 All runs reported zero skipped GPU operations, stale submissions and
 sync timeouts. The installed runner remains unchanged.
 
+### Resolving single nested calls without retaining the caller
+
+A trial copied one captured handle before growing the replay deque.
+It borrowed the command registry until the lookup finished and cached
+the list logging switch with the other replay switches. Calls with
+multiple handles and calls with logging enabled kept the original path.
+
+An optimized test on CPU 4 replayed 4,096 calls to separate scissor
+lists 16 times per pass. Across ten alternating pairs, the median of
+the ten measured pass medians fell from 49.05 to 43.26 ns per call
+and scissor. The LLVM profile for both training routes recorded
+8,759,471 visits to the single-handle path over 10,200 presents.
+At the isolated rate that would save about 5 µs per present.
+
+| Route | Build in run order | FPS | p95 ms | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Single handle | 34.547 | 38.899 | 21.933 |
+| Forest | `a7487d43` | 35.149 | 37.743 | 21.541 |
+| Room | `a7487d43` | 35.424 | 33.300 | 14.354 |
+| Room | Single handle | 35.094 | 33.863 | 14.170 |
+
+Both FPS comparisons favored the existing path. The projected savings
+were small relative to run variation, so we dropped the extra branch.
+The six translated bundles matched in code and read-only data. All
+4,800 intervals exceeded 16.67 ms. Both checkpoint hashes matched and
+no run skipped GPU operations, used stale submissions or timed out
+on synchronization.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
