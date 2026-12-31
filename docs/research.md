@@ -6552,6 +6552,44 @@ also lost FPS. All 9,600 intervals exceeded 16.667 ms. Both checkpoints
 matched their hashes and all runs reported zero skipped GPU operations,
 stale submissions and sync timeouts.
 
+### Large pages for shared guest memory on Linux
+
+Two [comparison functions](#checking-both-page-offsets) accounted for
+2,158 of 7,867 host samples on guest thread 85 in the forest and 3,882
+of 17,028 in the room after the rebuild at `7866cfd5`. In the hotter
+function three instructions immediately after 64-bit guest loads
+accounted for 581 and 1,054 samples respectively. These samples alone
+cannot distinguish address translation costs from data cache misses or
+other delays. Both guest views had a base misaligned for 2 MiB pages.
+
+In an isolated test Linux promoted all 32 MiB of a shared memfd with
+`MADV_COLLAPSE`. We then aligned the guest view in a private build and
+used `mincore` to select fully resident 2 MiB spans of writable guest
+RAM. We scanned mappings once in ascending or descending address order,
+visiting spans within each mapping from low to high. Ascending runs
+stopped at 1,536 spans and descending runs at 1,024. Scan-only controls
+used ascending order. The setup column includes checking residency and
+reading process mapping statistics. It occurred before the FPS window
+in every run. Mapped sizes are process-wide `ShmemPmdMapped` totals.
+
+| Route | Setup | Promoted spans | Mapped MiB | Setup ms | FPS | Thread 85 instructions/µs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Scan only | — | 0 | 160 | 34.249 | 2,484 |
+| Forest | Ascending | 0 | 0 | 401 | 35.054 | 2,460 |
+| Forest | Descending | 28 | 56 | 7,524 | 35.077 | 2,489 |
+| Room | Scan only | — | 0 | 172 | 35.806 | 2,540 |
+| Room | Ascending | 178 | 356 | 275 | 35.862 | 2,634 |
+| Room | Descending | 227 | 454 | 4,248 | 35.941 | 2,547 |
+
+We dropped the experiment. The forest FPS increase occurred even when
+no pages were promoted. The room gained at most 0.135 FPS in single
+runs. Failed requests returned EAGAIN or ENOMEM. We did not establish
+why each failed. A concurrent build overlapped part of the forest
+scan-only run, so its timing is unsuitable for a speedup claim.
+All 7,200 measured intervals exceeded 16.667 ms. The saves retained
+their checksums. No run reported skipped GPU work, stale submissions
+or sync timeouts.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
