@@ -3016,6 +3016,14 @@ impl<'a> RecordedCall<'a> {
             || matches!(
                 rest,
                 "BindProgram"
+                    | "BindTexturesDeferred"
+                    | "ReportCounter"
+                    | "ResetCounter"
+                    | "SetRenderEnableConditional"
+                    | "SetRenderEnable"
+                    | "SetPolygonOffsetClamp"
+                    | "SetDepthClamp"
+                    | "SetDepthRange"
                     | "SetScissor"
                     | "DrawArrays"
                     | "DrawElements"
@@ -17781,6 +17789,14 @@ mod tests {
             "BindUniformBuffer",
             "BindStorageBuffer",
             "BindVertexBuffer",
+            "BindTexturesDeferred",
+            "ReportCounter",
+            "ResetCounter",
+            "SetRenderEnableConditional",
+            "SetRenderEnable",
+            "SetPolygonOffsetClamp",
+            "SetDepthClamp",
+            "SetDepthRange",
             "BindProgram",
             "SetScissor",
             "DrawArrays",
@@ -17821,6 +17837,9 @@ mod tests {
             assert!(a.states.0.is_none() && b.states.0.is_none());
         }
         for rest in [
+            "SetBlendColor",
+            "SetDepthRanges",
+            "SetViewports",
             "BindTextures",
             "BindColorState",
             "CallCommands",
@@ -17866,41 +17885,60 @@ mod tests {
             &[buffer],
         )
         .unwrap();
-        let calls = [
-            "nvnCommandBufferBindTexture",
-            "nvnCommandBufferBindUniformBuffer",
-            "nvnCommandBufferBindTexture",
-            "nvnCommandBufferBindStorageBuffer",
-            "nvnCommandBufferBindVertexBuffer",
-            "nvnCommandBufferBindProgram",
-            "nvnCommandBufferSetScissor",
-            "nvnCommandBufferDrawElementsInstanced",
-        ]
-        .map(|name| (name, RecordedCall::classify(name).unwrap()));
-        let entry = read_shared(&recorder.command_buffers)[&buffer].clone();
-        let mut samples = Vec::new();
-        for pass in 0..13 {
-            let start = std::time::Instant::now();
-            for i in 0..8192 {
-                for &(name, call) in &calls {
-                    core.cpu.regs[0] = buffer;
-                    core.cpu.regs[1] = i;
-                    assert!(recorder.call(name, call, &mut core).unwrap());
+        for (label, calls) in [
+            (
+                "register",
+                [
+                    "nvnCommandBufferBindTexture",
+                    "nvnCommandBufferBindUniformBuffer",
+                    "nvnCommandBufferBindTexture",
+                    "nvnCommandBufferBindStorageBuffer",
+                    "nvnCommandBufferBindVertexBuffer",
+                    "nvnCommandBufferBindProgram",
+                    "nvnCommandBufferSetScissor",
+                    "nvnCommandBufferDrawElementsInstanced",
+                ],
+            ),
+            (
+                "counter and state",
+                [
+                    "nvnCommandBufferBindTexturesDeferred",
+                    "nvnCommandBufferReportCounter",
+                    "nvnCommandBufferResetCounter",
+                    "nvnCommandBufferSetRenderEnableConditional",
+                    "nvnCommandBufferSetRenderEnable",
+                    "nvnCommandBufferSetPolygonOffsetClamp",
+                    "nvnCommandBufferSetDepthClamp",
+                    "nvnCommandBufferSetDepthRange",
+                ],
+            ),
+        ] {
+            let calls = calls.map(|name| (name, RecordedCall::classify(name).unwrap()));
+            let entry = read_shared(&recorder.command_buffers)[&buffer].clone();
+            let mut samples = Vec::new();
+            for pass in 0..13 {
+                let start = std::time::Instant::now();
+                for i in 0..8192 {
+                    for &(name, call) in &calls {
+                        core.cpu.regs[0] = buffer;
+                        core.cpu.regs[1] = i;
+                        assert!(recorder.call(name, call, &mut core).unwrap());
+                    }
                 }
+                let elapsed = start.elapsed();
+                let mut object = lock_shared(&entry);
+                let recording = object.recording.as_mut().unwrap();
+                assert_eq!(recording.commands.len(), 65536);
+                assert_eq!(recording.commands.last().unwrap().x[1], 8191);
+                if pass > 1 {
+                    samples.push(elapsed.as_nanos());
+                }
+                recording.commands.clear();
+                recording.command_memory = 0;
             }
-            let elapsed = start.elapsed();
-            let mut object = lock_shared(&entry);
-            let recording = object.recording.as_mut().unwrap();
-            assert_eq!(recording.commands.len(), 65536);
-            assert_eq!(recording.commands.last().unwrap().x[1], 8191);
-            if pass > 1 {
-                samples.push(elapsed.as_nanos());
-            }
-            recording.commands.clear();
-            recording.command_memory = 0;
+            samples.sort_unstable();
+            println!("{label} batch ns {}", samples[5]);
         }
-        samples.sort_unstable();
-        println!("register batch ns {}", samples[5]);
     }
 
     #[test]

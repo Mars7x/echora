@@ -552,11 +552,17 @@ checks that replacement preserves the commands held by a prior submit.
 Use the [buffer benchmark](#timing-concurrent-buffer-calls) command
 with the filter `register_recording_cost`. Keep call tracing and
 command logging disabled. A single producer writes 8,192 groups
-of eight commands to one buffer. Each group binds two textures, a
-uniform, storage, a vertex buffer and a program, then sets a scissor
-and records an instanced indexed draw. The benchmark reports the
-median nanoseconds for all 65,536 commands over eleven passes after
-two warmups. It reuses capacity and excludes list publication and
+of eight commands to one buffer in each of two workloads.
+
+* The register batch binds two textures, a uniform, storage, a vertex
+  buffer and a program, then sets a scissor and records an instanced
+  indexed draw.
+* The counter and state batch records a deferred texture array, reports
+  and resets a counter, sets conditional and unconditional rendering,
+  then sets polygon offset clamping, depth clamping and depth range.
+
+For each workload the benchmark reports median nanoseconds for all
+65,536 commands over eleven passes after two warmups. It reuses capacity and excludes list publication and
 replay. Use `register_recordings_match_full_capture` to compare the
 recorded arguments and command memory use against the full path.
 

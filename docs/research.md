@@ -6167,6 +6167,23 @@ opposite directions across routes. We kept the existing lock behavior.
 All 4,800 intervals exceeded 16.67 ms. Both checkpoint hashes verified
 and all four runs reported zero skips, stale submissions and sync timeouts.
 
+### Recording counters, deferred textures and render settings
+
+Eight more commands use the [register path](#recording-register-arguments-directly).
+The deferred texture bind stores the guest pointer until replay. Its
+immediate counterpart still captures the array while recording.
+Counter reports and resets, both render enable calls, polygon offset
+clamping, depth clamping and a single depth range also need only the
+register snapshot. The equivalence test compares all 18 commands with
+full capture and checks that array and pointer inputs such as
+`SetDepthRanges` and `SetBlendColor` still use full capture.
+
+On CPU 4, after two warmup pairs, we alternated 20 pairs of the
+[recording benchmark](development.md#timing-register-command-recording).
+For 65,536 calls to the eight newly classified commands the median
+fell from 3.081 to 1.860 ms, faster in every pair. The original batch
+went from 1.855 to 1.857 ms. Both batches exclude replay and publication.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
