@@ -6383,6 +6383,70 @@ unmap times increased. We retained forward order and added a Linux
 test covering both reuse thresholds and an odd page count. It checks
 every remapped byte and the live mappings on either side.
 
+### Comparing four 32-bit lanes together
+
+In a local build we sampled every 4,093rd call per host thread to
+each of three shared helpers for integer vectors, unary floating-point
+vectors and multiple-register transfers. We used present progress
+messages to select the benchmark windows. Signed minimum and maximum
+on four words accounted for 4,632 of 13,351 samples in the forest
+and 12,663 of 34,474 in the room. These fractions cover only the
+three sampled helpers.
+
+For 32-bit elements we now select the comparison once per vector
+and operate on four fixed-width chunks. The compiler emitted packed
+minimum, maximum and comparison instructions on the Ryzen 7 5800X3D.
+The lane implementation remains the reference for 11,520 checks of
+source and destination aliasing, signed limits, comparison masks,
+upper bits and the cumulative saturation flag.
+
+We timed 500,000 calls per operation through the actual guest shared
+libraries on CPU 4. The benchmark cycled through 31 source registers
+and summed each output. After two warmup pairs, all 12 alternating
+pairs favored the new comparisons and the sums matched. Times include
+the loop and checksum.
+
+| Operation | Previous ns/call | Packed ns/call |
+| --- | ---: | ---: |
+| Signed minimum | 28.59 | 6.30 |
+| Signed maximum | 27.45 | 6.31 |
+| Equal | 27.34 | 6.48 |
+| Signed greater | 27.34 | 6.46 |
+| Signed greater or equal | 27.35 | 6.68 |
+| Add (unchanged path) | 27.33 | 26.72 |
+
+Only the guest shared library changed between the Radeon runs.
+Throughput divides total guest instructions by total guest execution
+time for threads 1 and 62–72. Timing columns show previous → packed.
+
+| Route | Packed ran | FPS | p95 ms | Foreground instructions/µs | Threads 68–72 instructions/µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | First | 34.811 → 34.696 | 40.738 → 40.687 | 245.51 → 246.15 | 336.98 → 340.00 |
+| Forest | Second | 34.703 → 34.362 | 39.910 → 40.954 | 243.37 → 244.09 | 338.12 → 342.20 |
+| Room | Second | 35.137 → 35.304 | 33.715 → 33.861 | 264.10 → 265.37 | 341.33 → 351.61 |
+| Room | First | 35.547 → 36.455 | 33.112 → 31.581 | 268.87 → 273.16 | 349.94 → 358.01 |
+
+We kept the change for faster shared operations and higher foreground
+throughput in all four pairs. Both forest runs lost FPS. Both room runs
+gained FPS, though the last packed room run included a 452.881 ms
+interval at present 4,372. Its cause is unknown. The installed runner
+remains unchanged. All 9,600 intervals exceeded 16.67 ms. Both saves
+matched their hashes. No run skipped GPU operations, used stale
+submissions or timed out on synchronization.
+
+### Reading cached decoder output before locking
+
+The [lock traces](#scratch-page-order-and-machine-lock-waits) prompted
+a trial prefetching each immutable 1 MiB output chunk before the
+checked guest write. We ran the scratch mapping test through the same
+shared library on CPU 4, rotating among no prefetch and T0 hints at
+64, 128 or 256 byte intervals. Each variant had 150 measured cycles.
+With one source buffer the median sum of write durations went from
+222 µs to 219–220 µs. Including prefetch raised the duration from
+222 µs to 234–264 µs. Rotating among 20 buffers raised the baseline
+to 371 µs and the prefetch cases to 386–423 µs including hints.
+The decoder keeps its original write path.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

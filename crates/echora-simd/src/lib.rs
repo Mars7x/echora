@@ -2888,6 +2888,30 @@ fn shift_lane(value: u64, bits: u32, amount: i64, signed: bool) -> u64 {
     }
 }
 
+/// Dispatch once per vector. Constant lane offsets allow the compiler to
+/// use packed comparisons and min/max without host-specific intrinsics.
+fn compare_words(op: VecIntOp, n: u128, m: u128) -> Option<u128> {
+    fn zip(n: u128, m: u128, f: impl Fn(i32, i32) -> i32) -> u128 {
+        let mut result = [0; 16];
+        let n = n.to_le_bytes();
+        let m = m.to_le_bytes();
+        for (i, out) in result.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let a = i32::from_le_bytes(n.as_chunks::<4>().0[i]);
+            let b = i32::from_le_bytes(m.as_chunks::<4>().0[i]);
+            *out = f(a, b).to_le_bytes();
+        }
+        u128::from_le_bytes(result)
+    }
+    Some(match op {
+        VecIntOp::Smin => zip(n, m, i32::min),
+        VecIntOp::Smax => zip(n, m, i32::max),
+        VecIntOp::CmEq => zip(n, m, |a, b| -i32::from(a == b)),
+        VecIntOp::CmGt => zip(n, m, |a, b| -i32::from(a > b)),
+        VecIntOp::CmGe => zip(n, m, |a, b| -i32::from(a >= b)),
+        _ => return None,
+    })
+}
+
 /// Lanewise integer operation on `bits`-wide lanes.
 #[allow(clippy::too_many_arguments)]
 pub fn vec_int(
@@ -2901,6 +2925,12 @@ pub fn vec_int(
     rm: u8,
 ) {
     let (n, m) = (cpu.vectors[rn as usize], cpu.vectors[rm as usize]);
+    if bits == 32
+        && let Some(value) = compare_words(op, n, m)
+    {
+        cpu.vectors[rd as usize] = finish_vector(value, 32, q, scalar);
+        return;
+    }
     let bits = u32::from(bits);
     vec_int_values(cpu, op, bits, q, scalar, rd, n, |lane| {
         get_lane(m, bits, lane)
@@ -4442,6 +4472,46 @@ mod vector_tests {
             .iter()
             .enumerate()
             .fold(0, |acc, (i, &v)| acc | (u128::from(v) << (32 * i)))
+    }
+
+    #[test]
+    fn word_comparisons_match_integer_lanes_with_aliased_registers() {
+        let edges = lanes32([0, u32::MAX, i32::MIN as u32, i32::MAX as u32]);
+        let mut state = edges;
+        for i in 0..256 {
+            let n = state;
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            let m = match i {
+                0 => n.rotate_left(32),
+                1 => n,
+                _ => state,
+            };
+            for op in [
+                VecIntOp::Smin,
+                VecIntOp::Smax,
+                VecIntOp::CmEq,
+                VecIntOp::CmGt,
+                VecIntOp::CmGe,
+            ] {
+                for (q, scalar) in [(true, false), (false, false), (true, true)] {
+                    for rd in [0, 1, 2] {
+                        let mut expected = Cpu {
+                            fpsr: if i % 2 == 0 { FPSR_QC } else { 0 },
+                            ..Default::default()
+                        };
+                        expected.vectors[1] = n;
+                        expected.vectors[2] = m;
+                        let mut actual = expected.clone();
+                        vec_int_values(&mut expected, op, 32, q, scalar, rd, n, |lane| {
+                            get_lane(m, 32, lane)
+                        });
+                        vec_int(&mut actual, op, 32, q, scalar, rd, 1, 2);
+                        assert_eq!(actual.vectors, expected.vectors);
+                        assert_eq!(actual.fpsr, expected.fpsr);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

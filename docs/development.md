@@ -1202,7 +1202,7 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 19 examples
+The common runtime and translator contain the following 20 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
@@ -1211,6 +1211,7 @@ memory layout. Only one title supplied the gameplay measurements.
 | --- | --- | --- |
 | Scheduling | [Reuse wake scans](research.md#scanning-waits-after-a-yield), [count waiting children](research.md#counting-waiting-children-under-the-machine-lock), [select eligible workers](research.md#selecting-workers-for-preemption), [interrupt pool waits](research.md#preempting-guest-threads-during-memory-pool-waits) | Frequent yields, priority changes or a worker waiting for replay |
 | Guest memory | [Group written pages](research.md#tracking-host-writes-in-groups-of-64-pages), [use native aligned additions and swaps](research.md#native-aligned-atomic-additions-and-swaps) | Bulk mappings or shared counters and locks |
+| SIMD | [Compare four 32-bit lanes together](research.md#comparing-four-32-bit-lanes-together) | Signed minimum, maximum and integer comparisons through the shared vector helper |
 | Translation | [Recognize byte comparisons with separate sign branches](research.md#byte-comparisons-with-separate-sign-branches) | The guest compiler emits the matching instruction sequence |
 | NVN recording and replay | [Read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place), [replay packed raster state](research.md#replaying-packed-raster-state-directly) | Many short recordings, calls and repeated list handles |
 | Draw setup | [Share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [index texture descriptors in blocks](research.md#indexing-texture-descriptors-in-blocks), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Repeated vertex input layouts or texture sampling |
