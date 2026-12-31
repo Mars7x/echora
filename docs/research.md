@@ -6334,6 +6334,55 @@ The six translated bundles matched in code and read-only data. All
 no run skipped GPU operations, used stale submissions or timed out
 on synchronization.
 
+### Scratch page order and machine lock waits
+
+On `a7487d43` we recorded 40 presents starting at 4,160 in the
+forest and 4,600 in the room. We [merged overlapping spans](#guest-and-replay-overlap)
+before taking intersections. All values are ms/frame including
+instrumentation. The last two columns measure the portion of thread
+85's machine lock wait coinciding with the decoder accessing guest
+memory or SVC 0x2d unmapping physical memory.
+
+| Route | Replay | Foreground guest | Both | Thread 85 wait | Decoder | Unmap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 22.955 | 27.760 | 21.306 | 2.889 | 1.009 | 0.708 |
+| Room | 16.557 | 25.096 | 14.867 | 2.277 | 0.725 | 0.427 |
+
+We tried clearing retained scratch pages from high addresses to low.
+The [scratch benchmark](development.md#timing-scratch-mappings) ran
+on CPU 4 with native code generation. Each cell gives the median of
+12 run medians in µs after two warmup pairs, alternating order.
+
+| Build | Order | Map and write | Unmap | Total |
+| --- | --- | ---: | ---: | ---: |
+| Standalone release | Forward | 636 | 478 | 1,112 |
+| Standalone release | Reverse | 228 | 158 | 387 |
+| Gameplay library | Forward | 232 | 158 | 390 |
+| Gameplay library | Reverse | 230 | 170 | 400 |
+
+The standalone release used thin LTO and one code generation unit.
+Its forward loop became a single large memset. The shared guest
+library used 16 code generation units and called memset for each
+4 KiB page in both directions. One test executable dynamically loaded
+each gameplay library in turn. Forward won all 12 such pairs.
+
+The Radeon runs used identical runner and translated bundle code.
+Only the guest library changed. Both checkpoint hashes matched and
+all runs recorded zero skipped GPU operations, stale submissions and
+sync timeouts. All 4,800 intervals exceeded 16.67 ms.
+
+| Route | Order | FPS | SVC 0x2d µs/frame | Thread 85 lock wait µs/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Reverse | 34.894 | 742 | 2,233 |
+| Forest | Forward | 34.494 | 634 | 2,016 |
+| Room | Forward | 34.925 | 705 | 2,195 |
+| Room | Reverse | 35.115 | 772 | 2,198 |
+
+FPS rose slightly with reverse order in these two pairs, but both
+unmap times increased. We retained forward order and added a Linux
+test covering both reuse thresholds and an odd page count. It checks
+every remapped byte and the live mappings on either side.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

@@ -528,6 +528,18 @@ of up to 1 MiB and unmaps the buffer. Each reported time is the median
 in nanoseconds over 50 cycles after ten warmups. The write time includes
 mapping and the zero check.
 
+Check the generated code in the gameplay library before using these
+timings to predict a frame rate change. In the [page order trial](research.md#scratch-page-order-and-machine-lock-waits)
+the standalone build combined clears that remained separate in the
+shared library. To compare the actual libraries, compile the body of
+`dense_scratch_cost` as a local executable with
+`use echora_guest_shared::memory::*` and `-C prefer-dynamic`. Point
+`--extern echora_guest_shared` at the generated release library and
+`-L dependency` at its sibling `deps` directory. Use the same Rust
+toolchain and dependency features as the runner. Select each matching
+library directory via `LD_LIBRARY_PATH` and confirm the path with
+`ldd` before timing.
+
 ## Timing concurrent buffer calls
 
 Run the [buffer registry benchmark](research.md#parallel-buffer-registration)

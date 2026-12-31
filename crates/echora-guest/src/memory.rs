@@ -2256,6 +2256,37 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn retained_scratch_clears_every_page_between_live_neighbors() {
+        let mut memory = Memory::new(1 << 26);
+        let base = PAGE_SIZE;
+        for length in [256 << 10, (256 << 10) + PAGE_SIZE, 16 << 20] {
+            let after = base + length;
+            for guard in [0, after] {
+                memory
+                    .map(guard, PAGE_SIZE, READ | WRITE, STATE_NORMAL, "guard")
+                    .unwrap();
+                memory.write_u8(guard, 0x81).unwrap();
+            }
+            let data = vec![0x55; length as usize];
+            let zero = vec![0; length as usize];
+            for _ in 0..3 {
+                memory
+                    .map(base, length, READ | WRITE, STATE_NORMAL, "scratch")
+                    .unwrap();
+                assert!(memory.equals(base, &zero).unwrap());
+                memory.write(base, &data).unwrap();
+                memory.unmap_exact(base, length).unwrap();
+                assert_eq!(memory.read_u8(0).unwrap(), 0x81);
+                assert_eq!(memory.read_u8(after).unwrap(), 0x81);
+            }
+            assert_eq!(memory.reuse.retained, Some((base, after)));
+            memory.unmap_exact(0, PAGE_SIZE).unwrap();
+            memory.unmap_exact(after, PAGE_SIZE).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn shared_pages_expire_on_overlap_replacement_and_drop() {
         let mut memory = Memory::new(1 << 24);
         let p = PAGE_SIZE;
