@@ -1204,6 +1204,100 @@ The original path won every round. We kept it. The synthetic test
 reuses a resident destination on one core. It excludes guest scheduling
 and scratch remapping, so its timings cannot replace gameplay profiles.
 
+### Giving a blocked worker time between decoder accesses
+
+The parallel decoder releases the machine lock after each checked
+guest memory access. It can reacquire it while another worker is
+still waking. In a private build we counted callers entering the
+blocking lock path after spinning. After a decoder access lasting at
+least 10 µs with blocked callers, the trial dropped the lock and
+checked the count up to 64 times, with eight spin hints between
+checks. A drop in the count ended the pause. This does not guarantee
+which worker acquires the lock next.
+
+Both settings used the same executable and counters. Its host profile
+had 180 control-flow mismatches. The guest library and six translated
+bundles matched the control. The table follows run order. Eligible
+accesses met both conditions above. Wait measures guest thread 85's
+machine lock wait in ms/frame. The host column measures lock ownership
+for all machine-bound host calls in ms/frame, including decoder memory
+accesses.
+
+| Route | Pause | Eligible accesses | Wait | Host | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Off | 11,717 | 2.411 | 1.121 | 34.844 | 42.651 |
+| Forest | On | 11,179 | 2.279 | 1.068 | 35.352 | 37.711 |
+| Room | On | 23,946 | 2.107 | 1.066 | 36.799 | 31.898 |
+| Room | Off | 22,693 | 1.870 | 0.822 | 36.874 | 31.781 |
+| Forest | On | 10,718 | 1.968 | 0.780 | 35.642 | 37.495 |
+| Forest | Off | 11,682 | 2.324 | 1.009 | 34.986 | 38.301 |
+| Room | Off | 24,411 | 2.139 | 1.065 | 38.158 | 30.507 |
+| Room | On | 22,963 | 2.105 | 1.038 | 36.756 | 31.965 |
+
+Forest throughput rose in both pairs. Room throughput fell in both,
+including a 1.402 FPS drop in the second pair. Host lock ownership
+also varied substantially. We dropped the pause and the contention
+counter. All 9,600 intervals exceeded budget. Both checkpoint hashes
+matched. No run reported double dispatches, GPU skips, stale submissions
+or sync timeouts.
+
+### Separating decoder lock ownership from waiting
+
+With `ECHORA_PROFILE_ZSTD=1` we now report the time that parallel
+stream calls hold the machine lock for guest memory and the time
+they wait to reacquire it. These reuse the worker's existing clock
+readings. Waiting includes the final reacquisition before returning to
+the guest. The initial boundary wait precedes the stream timer. Times
+sum across calls, in ms/frame.
+
+| Route | Calls | Stream elapsed | Held for memory | Wait | All host calls held | FPS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 2,217 | 1.081 | 1.045 | 0.006 | 1.135 | 34.966 |
+| Room | 4,704 | 1.109 | 1.074 | 0.004 | 1.139 | 36.096 |
+
+Checked guest memory access accounted for about 97% of streaming
+time on both routes. The wait column measures delays to the decoder.
+It cannot tell how long other workers waited for the decoder. The
+stream hook depends on recognizing the guest build. Other titles need
+independent measurements.
+
+The benchmark totals matched the raw profile buckets on both routes.
+This diagnostic reused a host profile with 195 control-flow mismatches.
+The guest library and six bundles matched the control. Both saves
+passed their checksum checks. All 2,400 intervals exceeded 16.67 ms.
+There were no double dispatches, skipped GPU operations, stale
+submissions or sync timeouts.
+
+### Selecting waiters for SignalToAddress
+
+We tested keeping a lone waiter on the stack. When several threads
+waited and the signal requested one, a single pass selected the best
+effective priority and then the earliest arrival. The trial still
+counted the full queue for signals that modify the addressed word.
+For larger wakes it sorted by priority and arrival order. Tests covered
+zero, one and multiple waiters, ties, limited wakes and neighboring
+addresses.
+
+A private switch selected either implementation in one executable with
+208 control-flow mismatches against its compiler profile. Times include
+the timer overhead. Selection covers the address lookup and ordering.
+The lock column covers the entire scheduler boundary including selection.
+
+| Route | Selector | Signals | Lone waiter | Selection µs/frame | Lock µs/frame | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | Trial | 341,462 | 326,983 | 71.82 | 679.15 | 34.496 | 44.943 |
+| Forest | Original | 341,749 | 327,016 | 76.75 | 692.16 | 35.163 | 38.598 |
+| Room | Original | 691,029 | 660,703 | 74.65 | 691.12 | 36.885 | 31.776 |
+| Room | Trial | 690,235 | 659,776 | 69.14 | 686.26 | 36.329 | 32.461 |
+
+Only two signals had multiple waiters across all four runs. Neither
+requested a single wake. Selection saved about 5 µs per frame while
+both routes ran slower in these pairs. We kept the original selector.
+The guest library and six translated bundles matched the control.
+Both checkpoint hashes passed. All 4,800 intervals exceeded 16.67 ms
+with no skipped GPU operations, stale submissions, double dispatches
+or sync timeouts.
+
 ### Selecting the next runnable thread
 
 We tried the existing `ECHORA_NO_TIMESLICE=1` diagnostic, which can

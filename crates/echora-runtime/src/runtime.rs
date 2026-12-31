@@ -243,6 +243,10 @@ struct ProcessorQueryProfile {
 
 #[derive(Default, serde::Serialize)]
 struct ZstdCallProfile {
+    // Only parallel stream calls release and reacquire the machine lock.
+    parallel_calls: u64,
+    guest_memory_held_ns: u64,
+    machine_lock_wait_ns: u64,
     calls: u64,
     input_bytes: u64,
     elapsed_us: u64,
@@ -3220,6 +3224,7 @@ impl Machine {
         input: u64,
         size: u64,
         started: Option<std::time::Instant>,
+        parallel: Option<(std::time::Duration, u64)>,
     ) {
         if let Some((profile, started)) = self.zstd_profile.as_mut().zip(started) {
             let bucket = size.checked_next_power_of_two().unwrap_or(u64::MAX);
@@ -3229,6 +3234,11 @@ impl Machine {
             info.calls += 1;
             info.input_bytes = info.input_bytes.saturating_add(input);
             info.elapsed_us += started.elapsed().as_micros() as u64;
+            if let Some((held, wait_ns)) = parallel {
+                info.parallel_calls += 1;
+                info.guest_memory_held_ns += held.as_nanos() as u64;
+                info.machine_lock_wait_ns += wait_ns;
+            }
         }
     }
 
@@ -3276,7 +3286,7 @@ impl Machine {
                 r[6],
                 r[7],
             );
-            self.note_zstd_call("frames", r[4], r[2], started);
+            self.note_zstd_call("frames", r[4], r[2], started, None);
             self.core.cpu.regs[0] = decoded?;
             return Ok(());
         }
@@ -3299,7 +3309,7 @@ impl Machine {
                 regs[3],
             );
             let input = (regs[2] as i32).max(0) as u64;
-            self.note_zstd_call("stream", input, input, started);
+            self.note_zstd_call("stream", input, input, started, None);
             return self.finish_zstd_stream_call(site, fed);
         }
         if entry == HostEntry::InflateFinishCall {
@@ -3345,6 +3355,7 @@ impl Machine {
                 size & 0xffff_ffff,
                 capacity & 0xffff_ffff,
                 started,
+                None,
             );
             self.core.cpu.regs[0] = decoded?;
             return Ok(());
@@ -5998,15 +6009,21 @@ impl Worker {
                     machine.thread_time.entry(thread).or_default().wait_ns += wait;
                     decoder_memory_held = memory.held;
                     released = Some((started, acquired));
-                    decoded = Some((*pc, fed, input, started));
+                    decoded = Some((*pc, fed, input, started, wait));
                 }
                 let renderer_call = matches!(&result, Err(Trap::MissingBlock { pc })
                     if shared.cpu_hooks.binary_search(pc).is_err() && machine.nvn.has_entry(*pc));
                 // Host calls (a failed held call among them) swap the NVN
                 // state in for the boundary.
                 self.swap_in(&mut machine);
-                let outcome = if let Some((site, fed, input, started)) = decoded {
-                    machine.note_zstd_call("stream", input, input, Some(started));
+                let outcome = if let Some((site, fed, input, started, wait)) = decoded {
+                    machine.note_zstd_call(
+                        "stream",
+                        input,
+                        input,
+                        Some(started),
+                        Some((decoder_memory_held, wait)),
+                    );
                     machine
                         .finish_zstd_stream_call(site, fed)
                         .and_then(|()| machine.finish_host_call())
@@ -7025,6 +7042,18 @@ mod tests {
                 .map(|(_, timing)| timing.calls)
                 .sum::<u64>();
             assert_eq!(profiled_calls, 2);
+            let profile = machine.zstd_profile.as_ref().unwrap();
+            assert_eq!(
+                profile.values().map(|p| p.parallel_calls).sum::<u64>(),
+                if offlock { 2 } else { 0 }
+            );
+            if !offlock {
+                assert!(
+                    profile
+                        .values()
+                        .all(|p| p.machine_lock_wait_ns == 0 && p.guest_memory_held_ns == 0)
+                );
+            }
         }
     }
 
@@ -7064,6 +7093,26 @@ mod tests {
             assert_eq!(machine.nvn.calls["hle:zstd_stream (guest)"], 1);
             assert_eq!(machine.memory.read_u8(stream).unwrap(), 2);
         }
+    }
+
+    #[test]
+    fn parallel_decoder_profile_preserves_fractional_microseconds_across_calls() {
+        let mut machine = thread_machine();
+        machine.zstd_profile = Some(BTreeMap::new());
+        for _ in 0..3 {
+            machine.note_zstd_call(
+                "stream",
+                73,
+                73,
+                Some(std::time::Instant::now()),
+                Some((std::time::Duration::from_nanos(701), 409)),
+            );
+        }
+        let stats =
+            &machine.zstd_profile.as_ref().unwrap()[&("stream", machine.current_thread_id(), 128)];
+        assert_eq!(stats.parallel_calls, 3);
+        assert_eq!(stats.guest_memory_held_ns, 2103);
+        assert_eq!(stats.machine_lock_wait_ns, 1227);
     }
 
     #[test]

@@ -172,6 +172,15 @@ if lock.get("boundaries") and "held_us" in lock and "wait_us" in lock:
     print(f"Machine lock over {lock['boundaries']:,} boundaries "
           f"{lock['held_us'] / intervals / 1000:.3f} ms/frame held, "
           f"{lock['wait_us'] / intervals / 1000:.3f} ms/frame combined waits")
+streams = [row["timing"] for row in scheduler.get("zstd_profile") or []
+           if row.get("decoder") == "stream" and row["timing"].get("parallel_calls")]
+if streams:
+    calls = sum(row["parallel_calls"] for row in streams)
+    access = sum(row["guest_memory_held_ns"] for row in streams)
+    wait = sum(row["machine_lock_wait_ns"] for row in streams)
+    print(f"Parallel Zstd streams over {calls:,} calls "
+          f"{access / intervals / 1e6:.3f} ms/frame holding the machine lock for guest memory, "
+          f"{wait / intervals / 1e6:.3f} ms/frame waiting for the machine lock")
 held = scheduler.get("boundary_held_us", {})
 for kind, micros in sorted(held.items(), key=lambda pair: -pair[1])[:3]:
     if micros:
