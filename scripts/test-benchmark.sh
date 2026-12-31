@@ -123,9 +123,11 @@ with open("synthetic report.json", "w") as f:
         data["thread_model"] = {"scheduler": {
             "worker_notifications": 3_000,
             "worker_notifications_avoided": 7_000,
+            "boundary_held_us": {"svc 0x10": 1, "svc 0x2d": 800_000,
+                                 "host boundary": 240_000, "svc 0x21": 320_000},
             "parallel_lock": {"wait_us": 20_000_000},
             "thread_time_us": {"1": {"guest": 100, "lock_wait": 8_000_000},
-                               "42": {"guest": 2_500_000}},
+                               "42": {"guest": 2_500_000, "lock_wait": 400_000}},
             "thread_window_instructions": {"1": 6_000_000_000, "42": 4_000_000_000},
         }}
     if case == "rotated":
@@ -217,6 +219,10 @@ grep -Fxq 'Deferred uniform reads 1817' output
 grep -Fxq 'GPU replay 43.125 ms/frame (60 Hz budget 16.667 ms)' output
 grep -Fxq 'Guest thread 42 execution 3.125 ms/frame' output
 grep -Fxq 'Texture bindings per frame 2,250.00 hits, 250.00 misses (90.0% hit rate)' output
+grep -Fxq 'Guest thread 42 machine lock wait 0.500 ms/frame' output
+test "$(grep '^Machine lock held during' output)" = "Machine lock held during svc 0x2d 1.000 ms/frame
+Machine lock held during svc 0x21 0.400 ms/frame
+Machine lock held during host boundary 0.300 ms/frame"
 grep -Fxq 'Draw calls 0.015 ms/frame' output
 grep -Fxq 'GPU submissions per frame 2.50' output
 grep -Fxq 'Guest thread 42 ran 4,000,000,000 instructions in 2.500 s (1600.00 instructions/µs)' output

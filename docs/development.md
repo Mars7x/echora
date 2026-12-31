@@ -1550,6 +1550,12 @@ summary also lists draw and renderer phases in descending order within
 each group. These timings cover parts of a draw and add instrumentation
 overhead. Leave the switch unset for FPS comparisons.
 
+The machine lock wait belongs to that same busiest guest thread.
+The three largest lock hold totals group all threads by boundary type.
+For example, SVC 0x2d includes [physical memory unmapping](research.md#splitting-a-scratch-clear-between-two-threads).
+Hold and wait times can overlap. Use a timeline to establish which
+calls actually blocked a particular thread.
+
 Draw timing now sums durations before converting the total to whole
 microseconds. Earlier builds discarded up to a microsecond per draw.
 For example, three draws of 1.8 µs each used to report 3 µs combined

@@ -153,10 +153,17 @@ if times:
     micros = times[thread].get("guest", 0)
     if micros:
         print(f"Guest thread {thread} execution {micros / intervals / 1000:.3f} ms/frame")
+        wait = times[thread].get("lock_wait")
+        if wait is not None:
+            print(f"Guest thread {thread} machine lock wait {wait / intervals / 1000:.3f} ms/frame")
     count = instructions.get(thread)
     if micros and count:
         print(f"Guest thread {thread} ran {count:,} instructions in {micros / 1e6:.3f} s "
               f"({count / micros:.2f} instructions/µs)")
+held = scheduler.get("boundary_held_us", {})
+for kind, micros in sorted(held.items(), key=lambda pair: -pair[1])[:3]:
+    if micros:
+        print(f"Machine lock held during {kind} {micros / intervals / 1000:.3f} ms/frame")
 sent = scheduler.get("worker_notifications", 0)
 avoided = scheduler.get("worker_notifications_avoided", 0)
 if sent + avoided:

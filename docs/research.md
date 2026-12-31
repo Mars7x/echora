@@ -6383,6 +6383,41 @@ unmap times increased. We retained forward order and added a Linux
 test covering both reuse thresholds and an odd page count. It checks
 every remapped byte and the live mappings on either side.
 
+### Splitting a scratch clear between two threads
+
+We tested clearing 11,616,256 bytes and rewriting 11,339,576 bytes
+on a Ryzen 7 5800X3D. A synthetic test on CPU 4 using a repeated
+source buffer took a median 368 µs for both operations with one
+memset per page. CLZERO with a store fence took 1,096 µs. Rotating
+among 19 sources gave 1,209 and 1,318 µs respectively.
+
+In a separate Rust test on CPUs 3 and 4, a scoped helper cleared the
+first half while the calling thread cleared the second. Over two
+runs with 200 timed cycles per variant, the median for clearing and
+rewriting fell from 386–388 to 332–334 µs with one source buffer
+and from 537–538 to 483–484 µs with 19.
+
+We then tried this split on Linux for retained mappings of at least
+8 MiB. The caller waited for the helper before returning. Both builds
+used the same runner and six translated libraries. Only the shared
+guest library changed. The last two columns are µs per interval.
+SVC 0x2d includes all physical unmaps. Thread 85 can wait on other
+calls too.
+
+| Route | Clear | FPS | p95 ms | SVC 0x2d lock held | Thread 85 lock wait |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Room | Split | 35.944 | 32.562 | 680 | 2,179 |
+| Room | Single | 36.149 | 32.537 | 676 | 2,123 |
+| Forest | Single | 36.020 | 39.225 | 680 | 2,318 |
+| Forest | Split | 36.120 | 37.923 | 655 | 2,228 |
+
+The isolated savings did not carry over consistently. We kept the
+single-threaded clear. A regression test now covers the exact 75%
+host-written threshold and one page below it, with guest-only writes
+interspersed across bitmap boundaries. All 4,800 intervals exceeded
+16.67 ms. Both checkpoint hashes matched and no run reported skipped
+GPU operations, stale submissions or sync timeouts.
+
 ### Comparing four 32-bit lanes together
 
 In a local build we sampled every 4,093rd call per host thread to

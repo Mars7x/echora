@@ -2256,6 +2256,38 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn scratch_reuse_counts_host_writes_but_clears_guest_writes_too() {
+        // 68 pages cross a bitmap boundary and put the cutoff at 51.
+        let length = 68 * PAGE_SIZE;
+        let base = 63 * PAGE_SIZE;
+        let zero = vec![0; length as usize];
+        for written in [50, 51] {
+            let mut memory = Memory::new(1 << 24);
+            for cycle in 0..3 {
+                memory
+                    .map(base, length, READ | WRITE, STATE_NORMAL, "scratch")
+                    .unwrap();
+                assert!(memory.equals(base, &zero).unwrap());
+                // Interleave host and guest-only pages across the range.
+                // Multiplication by 3 permutes the 68 page indices.
+                for i in 0..68 {
+                    let address = base + (3 * i % 68) * PAGE_SIZE;
+                    if i < written {
+                        memory.write_u8(address, 0x55).unwrap();
+                    } else {
+                        memory.store_u32(address + PAGE_SIZE - 4, 0x12345678);
+                    }
+                }
+                assert_eq!(memory.resident_bytes(), written * PAGE_SIZE);
+                memory.unmap_exact(base, length).unwrap();
+                assert_eq!(memory.reuse.retained.is_some(), written == 51 && cycle > 0);
+                assert_eq!(memory.resident_bytes(), 0);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn retained_scratch_clears_every_page_between_live_neighbors() {
         let mut memory = Memory::new(1 << 26);
         let base = PAGE_SIZE;
