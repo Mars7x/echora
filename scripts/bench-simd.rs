@@ -4,7 +4,9 @@
 use echora_guest_shared::{
     cpu::Cpu,
     memory::{Memory, READ, STATE_NORMAL, WRITE},
-    simd::{FpSize, VecFpUnaryOp, VecIntOp::*, transfer_multiple, vec_fp_unary, vec_int},
+    simd::{
+        FpSize, VecFpUnaryOp, VecIntOp::*, load_replicate, transfer_multiple, vec_fp_unary, vec_int,
+    },
 };
 use std::time::Instant;
 
@@ -12,8 +14,9 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("words") => words(),
         Some("transfers") => transfers(),
+        Some("replicate") => replicate(),
         Some("roots") => roots(),
-        _ => panic!("expected words, transfers or roots"),
+        _ => panic!("expected words, transfers, replicate or roots"),
     }
 }
 
@@ -105,6 +108,36 @@ fn roots() {
                 start.elapsed().as_nanos(),
                 cpu.fpsr
             );
+        }
+    }
+}
+
+fn replicate() {
+    let mut memory = Memory::new(1 << 24);
+    memory
+        .map(0x1000, 8192, READ | WRITE, STATE_NORMAL, "vectors")
+        .unwrap();
+    let data: Vec<u8> = (0..8192).map(|i| (i * 47 + 23) as u8).collect();
+    memory.write(0x1000, &data).unwrap();
+    let view = memory.view();
+    let mut cpu = Cpu::default();
+    for regs in 1..=4 {
+        for bits in [8, 16, 32, 64] {
+            for q in [false, true] {
+                let mut sum = 0u128;
+                let start = Instant::now();
+                for i in 0..250_000 {
+                    let address = 0x1000 + ((i * 31) & 4095);
+                    let rt = (i % 32) as u8;
+                    let moved =
+                        load_replicate(&mut cpu, &view, address, rt, regs, bits, q).unwrap();
+                    sum = sum.wrapping_add(u128::from(moved));
+                    for r in 0..regs {
+                        sum = sum.rotate_left(7) ^ cpu.vectors[usize::from((rt + r) % 32)];
+                    }
+                }
+                println!("{regs}-{bits}-{q} {} {sum}", start.elapsed().as_nanos());
+            }
         }
     }
 }

@@ -6814,6 +6814,73 @@ results varied. We kept the original locks and buffer layout. All
 skipped GPU operations, stale submissions or sync timeouts. Both save
 checksums matched.
 
+### Replicating loaded elements across vector lanes
+
+LD1R through LD4R read one element per destination register and
+repeat it across that register. The trial specialized the read by
+element size and multiplied each element by a constant with a one
+in every lane of a 64-bit word. The products occupy disjoint bits.
+A 128-bit result uses two copies of the word. A 64-bit result clears
+the high half. The entire structure must be readable before any
+register changes.
+
+The [shared library benchmark](development.md#timing-shared-vector-operations)
+ran on CPU 4 with two warmup pairs and 12 measured pairs in alternating
+order. All 32 cases matched checksums and ran faster in all 12 pairs.
+Selected median times in ns/call follow. The benchmark includes the
+checksum loop over all written registers.
+
+| Instruction | Element bits | Vector bits | Control | Trial |
+| --- | ---: | ---: | ---: | ---: |
+| LD1R | 32 | 128 | 21.44 | 6.00 |
+| LD1R | 64 | 64 | 9.26 | 5.53 |
+| LD2R | 16 | 128 | 46.07 | 10.15 |
+| LD3R | 32 | 64 | 32.71 | 10.81 |
+| LD4R | 8 | 128 | 142.58 | 13.68 |
+
+The runner and all six translated libraries had identical hashes
+between builds. Only the guest shared library changed, with the same
+exported symbols. Each cell shows `6000b392` → trial.
+
+| Route | Trial ran | FPS | p95 ms | Forest final 700 FPS |
+| --- | --- | ---: | ---: | ---: |
+| Forest | First | 34.990 → 33.120 | 37.755 → 54.800 | 37.099 → 37.458 |
+| Room | Second | 35.348 → 36.093 | 33.501 → 32.752 | |
+| Forest | Second | 35.238 → 35.072 | 40.667 → 39.197 | 37.792 → 37.302 |
+| Room | First | 35.458 → 35.988 | 33.020 → 32.790 | |
+| Forest, sampled | First | 35.077 → 34.466 | 42.654 → 42.170 | 37.878 → 37.217 |
+| Room, sampled | Second | 35.576 → 35.005 | 33.353 → 33.526 | |
+
+The sampled runs used adaptive batching. All other runs used the
+default 100-item limit. On threads 1 and 62–72, samples in the helper
+and its exported wrapper fell from 50/15,332 to 4/15,383 in the forest
+and from 125/29,902 to 32/31,205 in the room. The first forest trial
+processed 52,509 extra draws and its opening 100 intervals fell from
+25.031 to 18.293 FPS. We dropped that implementation after all three
+full forest comparisons favored the control.
+
+A second version reads the whole structure at one call site and
+selects the element width after the read. On this build the compiled
+helper occupied 3,066 bytes, down from 4,739 originally and 3,572 in
+the first trial. It also won all 12 pairs for all 32 cases with matching
+checksums. Median LD1R time for four 32-bit lanes went from 21.47 to
+8.25 ns and LD4R for sixteen byte lanes from 142.40 to 13.46 ns.
+
+| Route | Second version ran | FPS | p95 ms | Forest final 700 FPS |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Second | 34.818 → 35.203 | 38.756 → 40.460 | 37.059 → 37.832 |
+| Forest | First | 34.877 → 35.802 | 41.904 → 37.733 | 37.600 → 38.019 |
+| Room | First | 35.542 → 36.437 | 33.168 → 32.445 | |
+| Room | Second | 35.468 → 36.140 | 33.375 → 32.577 | |
+
+We kept the second version. Both orders favored it on both routes,
+including the final 700 forest intervals. Forest p95 varied. These
+pairs cannot isolate the contribution of code placement or changes
+in the workload. Across both experiments all 24,000 measured intervals
+exceeded 16.667 ms. No run reported duplicate dispatches, skipped GPU
+operations, stale submissions or sync timeouts. Both save checksums
+matched.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

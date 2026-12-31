@@ -4456,20 +4456,38 @@ pub fn load_replicate(
     bits: u8,
     q: bool,
 ) -> Result<u64, Trap> {
-    let esize = usize::from(bits / 8);
-    let total = usize::from(registers) * esize;
-    let mut bytes = [0u8; 32];
+    // Read the complete structure before updating any destination.
+    let total = usize::from(registers) * usize::from(bits / 8);
+    let mut bytes = [0; 32];
     let buffer = &mut bytes[..total];
     memory.read(address, buffer)?;
-    for r in 0..usize::from(registers) {
-        let mut chunk = [0u8; 8];
-        chunk[..esize].copy_from_slice(&buffer[r * esize..(r + 1) * esize]);
-        let element = u64::from_le_bytes(chunk);
-        let mut value = 0u128;
-        for lane in 0..lane_count(u32::from(bits), q, false) {
-            set_lane(&mut value, u32::from(bits), lane, element);
+    let mut store = |r: usize, half: u64| {
+        let half = u128::from(half);
+        cpu.vectors[(usize::from(rt) + r) % 32] = if q { half | (half << 64) } else { half };
+    };
+    // A one in each lane copies the element without carries between lanes.
+    match bits {
+        8 => {
+            for (r, &x) in buffer.iter().enumerate() {
+                store(r, u64::from(x) * 0x0101_0101_0101_0101);
+            }
         }
-        cpu.vectors[(usize::from(rt) + r) % 32] = value;
+        16 => {
+            for (r, &x) in buffer.as_chunks::<2>().0.iter().enumerate() {
+                store(r, u64::from(u16::from_le_bytes(x)) * 0x0001_0001_0001_0001);
+            }
+        }
+        32 => {
+            for (r, &x) in buffer.as_chunks::<4>().0.iter().enumerate() {
+                store(r, u64::from(u32::from_le_bytes(x)) * 0x0000_0001_0000_0001);
+            }
+        }
+        64 => {
+            for (r, &x) in buffer.as_chunks::<8>().0.iter().enumerate() {
+                store(r, u64::from_le_bytes(x));
+            }
+        }
+        _ => unreachable!("invalid structure lane size {bits}"),
     }
     Ok(total as u64)
 }
@@ -5074,6 +5092,49 @@ mod vector_tests {
             cpu.vectors[2],
             u128::from(-5i64 as u64) | (u128::from(-6i64 as u64) << 64)
         );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn replicate_loads_wrap_clear_upper_lanes_and_commit_only_after_a_full_read() {
+        let mut memory = Memory::new(0x20000);
+        memory
+            .map(0x1e000, 0x2000, READ | WRITE, STATE_NORMAL, "data")
+            .unwrap();
+        let input = std::array::from_fn::<_, 32, _>(|i| (255 - i * 37 % 256) as u8);
+        memory.write(0x1effd, &input).unwrap();
+        let view = memory.view();
+        for registers in 1..=4u8 {
+            for bits in [8u8, 16, 32, 64] {
+                let size = usize::from(bits / 8);
+                let total = usize::from(registers) * size;
+                for q in [false, true] {
+                    let mut cpu = Cpu {
+                        vectors: [u128::MAX; 32],
+                        ..Default::default()
+                    };
+                    let mut expected = cpu.vectors;
+                    for r in 0..usize::from(registers) {
+                        let mut bytes = [0; 16];
+                        let width = if q { 16 } else { 8 };
+                        for (i, byte) in bytes[..width].iter_mut().enumerate() {
+                            *byte = input[r * size + i % size];
+                        }
+                        expected[(31 + r) % 32] = u128::from_le_bytes(bytes);
+                    }
+                    let address = 0x20001 - total as u64;
+                    let fault = load_replicate(&mut cpu, &view, address, 31, registers, bits, q);
+                    assert!(
+                        matches!(fault, Err(Trap::MemoryFault {address: at, ..}) if at == address)
+                    );
+                    assert_eq!(cpu.vectors, [u128::MAX; 32]);
+                    let moved =
+                        load_replicate(&mut cpu, &view, 0x1effd, 31, registers, bits, q).unwrap();
+                    assert_eq!(moved, total as u64);
+                    assert_eq!(cpu.vectors, expected);
+                }
+            }
+        }
     }
 
     #[cfg(any(target_os = "linux", windows))]
