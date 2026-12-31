@@ -1118,7 +1118,7 @@ pub struct Nvn {
     #[serde(skip)]
     pool_entry_cache: FastMap<u32, CachedPoolEntries>,
     #[serde(skip)]
-    draw_bindings: gpu::DrawBindings,
+    draw_bindings: Option<Box<gpu::DrawBindings>>,
     /// Bumped by every flush of guest memory over a SHADER_CODE pool
     /// (`gpu_invalidate`) and every change of a program object or its
     /// shaders.

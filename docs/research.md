@@ -7883,6 +7883,44 @@ Across both probes all 4,800 intervals exceeded 16.667 ms. Save
 hashes matched. There were no double dispatches, skipped GPU
 operations, stale submissions or sync timeouts.
 
+### Keeping draw binding tables in one allocation
+
+On x86-64 the optimized draw path copied a 440-byte collection of
+table headers three times per nonempty draw. Moving the tables out
+of NVN also constructed empty replacements. The runtime now allocates
+the collection on the first nonempty draw and moves a single pointer.
+The same clearing code runs on success and on error. The empty draw
+test also checks that a failed draw leaves the same allocation ready
+for reuse with no guest uniforms left over.
+
+On CPU 4 a private test filled eight guest uniform bindings, cleared
+the tables and returned them to their owner 65,536 times per batch.
+It checked that the maps were empty with matching capacity. After two
+warmup pairs we alternated order over 24 pairs. The median went from
+116.34 to 85.38 ns per iteration. The pointer version took less time
+in all 24 pairs. This excludes drawing and the Vulkan driver.
+
+A private switch selected the original or boxed tables within one
+runner, with 188 control-flow mismatches against the reused compiler
+profile. The six translated bundles and guest library matched the
+control. Both paths used 100 items per submission. No programs
+compiled from SPIR-V in the measured windows. Each row shows
+original → boxed. The boxed path ran first in forest A and room B.
+
+| Route | Draws | µs/draw | Replay ms/frame | FPS | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest A | 1,098,443 → 1,123,534 | 8.661 → 8.715 | 21.409 → 21.989 | 35.402 → 34.346 | 37.399 → 43.488 |
+| Room A | 1,386,108 → 1,376,209 | 8.554 → 8.452 | 14.190 → 14.013 | 36.798 → 36.531 | 31.906 → 31.977 |
+| Forest B | 1,123,854 → 1,099,656 | 8.652 → 8.623 | 21.763 → 21.328 | 34.868 → 35.100 | 41.804 → 40.275 |
+| Room B | 1,372,620 → 1,372,330 | 8.742 → 8.516 | 14.488 → 14.022 | 37.272 → 36.722 | 31.528 → 31.858 |
+
+Replay and draw time fell in three pairs. FPS fell in three pairs,
+including both room comparisons. We kept the reduction in table
+handling work and left the installed runner unchanged. All 9,600
+intervals exceeded 16.667 ms. Both saves retained their hashes. There
+were no double dispatches, skipped GPU operations, stale submissions
+or sync timeouts.
+
 ### Reading command arguments ahead of replay
 
 The x86-64 runner stored each command in 176 bytes. The direct binding

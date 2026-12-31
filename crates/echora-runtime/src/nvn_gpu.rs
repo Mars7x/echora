@@ -13445,10 +13445,12 @@ impl Nvn {
             }
             return Ok(());
         }
-        let mut bindings = std::mem::take(&mut self.draw_bindings);
+        // Move only the pointer while the draw borrows the rest of NVN.
+        // Allocate lazily and return the scratch even on a failed draw.
+        let mut bindings = self.draw_bindings.take().unwrap_or_default();
         let result = self.gpu_draw_with_bindings(core, command, &mut bindings);
         bindings.clear();
-        self.draw_bindings = bindings;
+        self.draw_bindings = Some(bindings);
         result
     }
 
@@ -22522,10 +22524,22 @@ mod pool_tests {
                 captured: Vec::new(),
                 states: Default::default(),
             };
+            let previous = nvn.draw_bindings.as_deref().map(std::ptr::from_ref);
             command.x[count_arg] = 0;
             nvn.gpu_draw(&mut guest, &command).unwrap();
+            assert_eq!(
+                nvn.draw_bindings.as_deref().map(std::ptr::from_ref),
+                previous
+            );
             command.x[count_arg] = 1;
             assert!(nvn.gpu_draw(&mut guest, &command).is_err());
+            let scratch = nvn.draw_bindings.as_deref_mut().unwrap();
+            if let Some(previous) = previous {
+                assert_eq!(std::ptr::from_ref(&*scratch), previous);
+            }
+            // A failed draw must return a clean allocation for the next call.
+            assert!(scratch.guest_uniforms.is_empty());
+            scratch.guest_uniforms.insert((0, 1), (0x1000, 16));
         }
     }
 
