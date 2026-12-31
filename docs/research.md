@@ -1153,6 +1153,57 @@ host calls held it for another 1.098 ms per frame. Their mean holds
 were 0.92 and 198 µs respectively. The latter timer includes waiting
 for the NVN state while holding the machine lock.
 
+### Machine lock time by host call
+
+We grouped machine-bound host calls by entry point in a temporary
+diagnostic. The timer counts lock ownership through worker selection.
+For streaming it includes guest memory access and excludes time spent
+decoding outside the lock or waiting to reacquire it. The NVN wait is
+the portion of the total spent acquiring the renderer lock.
+
+| Route | Host calls ms/frame | Stream calls | Stream ms/frame | NVN wait ms/frame | FPS | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest 3800–4600 | 1.102 | 2,163 | 1.023 | 0.046 | 35.772 | 39.077 |
+| Room 4000–5600 | 1.211 | 4,785 | 1.156 | 0.021 | 35.627 | 33.282 |
+
+Streaming accounted for 93–95% of this category. The decoder uses
+shared guest memory routines, but its entry point depends on recognizing
+a specific guest build. Other games need their own profile before
+assuming the same bottleneck. Lock ownership can overlap useful work
+on other cores, so the table cannot predict a frame time reduction.
+
+The diagnostic reused compiler feedback with 173 control-flow mismatch
+warnings. The guest library and six translated bundles matched the
+control. Both checkpoint hashes passed. There were no double dispatches,
+skipped GPU operations, stale submissions or sync timeouts. All 2,400
+intervals exceeded the frame budget.
+
+### Splitting large decoder writes
+
+We tested smaller writes inside the same machine lock on CPU 4 using
+the [expanded stream benchmark](development.md#timing-repeated-streaming-packets).
+The trial checked the full destination first so a fault in a later
+page could never leave a partial write. Each piece then went through
+the ordinary checked write path. We shuffled all nine settings each
+round, discarded two warmup rounds and took the median of twelve
+process medians per setting.
+
+| Maximum piece size | Median µs per three packets |
+| --- | ---: |
+| Original decoder output chunks | 282.7 |
+| 512 KiB | 292.3 |
+| 256 KiB | 310.6 |
+| 128 KiB | 338.0 |
+| 64 KiB | 386.4 |
+| 32 KiB | 472.9 |
+| 16 KiB | 627.8 |
+| 8 KiB | 907.0 |
+| 4 KiB | 1322.8 |
+
+The original path won every round. We kept it. The synthetic test
+reuses a resident destination on one core. It excludes guest scheduling
+and scratch remapping, so its timings cannot replace gameplay profiles.
+
 ### Selecting workers for preemption
 
 An ordinary forest run with [host feedback](#host-feedback-after-queue-changes)

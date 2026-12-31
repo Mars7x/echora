@@ -527,9 +527,12 @@ with default placement and again with `ECHORA_CORE_MAP=2,2,1,0,3,4`.
 ## Timing repeated streaming packets
 
 Run the [buffer benchmark](#timing-concurrent-buffer-calls) command
-with the filter `repeated_stream_cost`. One iteration feeds a compressed
-2,360,000-byte payload in packets of up to 1 MiB. The test checks the
-output and cursor outside the timer. It reports median nanoseconds
+with the filter `stream_cost`. The `repeated_stream_cost` test compresses
+a 2,360,000-byte payload. The `expanded_stream_cost` test adds a
+compressible suffix for a total of 11,620,352 bytes before compression.
+Both feed three packets of up to 1 MiB per iteration. Each test checks
+the output and cursor outside the timer and confirms cache use.
+It reports median nanoseconds
 over 50 iterations following five warmups. Run
 `cargo test -p echora-runtime --lib hle::tests` for the dictionary,
 changed packet, interleaved stream and inaccessible page cases.

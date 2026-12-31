@@ -864,6 +864,10 @@ mod tests {
     const DICT: u64 = 0x12000;
 
     fn stream_case() -> (Memory, Vec<u8>, Vec<u8>) {
+        stream_with_padding(0, 0x700000)
+    }
+
+    fn stream_with_padding(padding: usize, mapping_size: u64) -> (Memory, Vec<u8>, Vec<u8>) {
         use echora_guest::memory::{READ, STATE_NORMAL, WRITE};
         // A frame that spans several input packets and output buffers.
         let mut word = 27u32;
@@ -874,10 +878,11 @@ mod tests {
             word ^= word << 5;
             bytes.extend_from_slice(&word.to_le_bytes());
         }
+        bytes.resize(bytes.len() + padding, 35);
         let frame = zstd::bulk::compress(&bytes, 1).unwrap();
         let mut memory = Memory::new(0x80_0000_0000);
         memory
-            .map(STREAM, 0x700000, READ | WRITE, STATE_NORMAL, "test")
+            .map(STREAM, mapping_size, READ | WRITE, STATE_NORMAL, "test")
             .unwrap();
         memory.write(INPUT, &frame).unwrap();
         (memory, bytes, frame)
@@ -906,7 +911,17 @@ mod tests {
     #[test]
     #[ignore = "timing repeated decoder packets"]
     fn repeated_stream_cost() {
-        let (mut memory, expected, frame) = stream_case();
+        time_stream(stream_case());
+    }
+
+    #[test]
+    #[ignore = "timing repeated decoder packets with large output"]
+    fn expanded_stream_cost() {
+        time_stream(stream_with_padding(11_620_352 - 2_360_000, 0x1100000));
+    }
+
+    fn time_stream((mut memory, expected, frame): (Memory, Vec<u8>, Vec<u8>)) {
+        assert_eq!(frame.chunks(1 << 20).len(), 3);
         let mut streams = ZstdStreams::default();
         let mut times = Vec::new();
         for run in 0..55 {
@@ -927,6 +942,7 @@ mod tests {
             assert!(memory.equals(OUTPUT, &expected).unwrap());
         }
         times.sort_unstable();
+        assert!(streams.history.hits > 0);
         println!("stream ns {}", times[times.len() / 2]);
     }
 
