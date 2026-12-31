@@ -6488,6 +6488,30 @@ exceeded 16.67 ms. Checkpoint hashes matched. The eight runs reported
 zero skipped GPU operations, stale submissions and sync timeouts.
 The installed runner remains unchanged.
 
+### Reusing draw setup after the uniform dependency check
+
+Replay resolves the shader program to check for unfinished uniform
+writes. We tried passing that program and its decoded vertex layout to
+the same draw when its inputs were ready. A wait or queue handoff
+discarded the result. The change applied to the shared NVN path.
+
+We rebuilt all 1,111 regions at `7866cfd5` and checked that the code and
+read-only data matched across all six bundles in both builds. The trial
+used fresh host profiles from both routes. We reversed the order of
+each pair for the second pass. Each cell lists control → trial.
+
+| Route | Pass | FPS | Replay ms/frame | p95 ms |
+| --- | --- | ---: | ---: | ---: |
+| Forest | 1 | 34.647 → 34.399 | 22.035 → 22.029 | 41.491 → 39.600 |
+| Forest | 2 | 35.357 → 34.996 | 21.500 → 21.507 | 37.860 → 40.298 |
+| Room | 1 | 35.394 → 36.416 | 14.152 → 14.203 | 33.439 → 32.916 |
+| Room | 2 | 35.805 → 35.483 | 14.254 → 14.223 | 32.874 → 33.317 |
+
+The room gain reversed and the forest slowed both times. Replay time
+changed by at most 0.051 ms per frame. We kept the existing code.
+Every measured interval exceeded 16.667 ms. No run reported skipped
+GPU operations, stale submissions or sync timeouts.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
