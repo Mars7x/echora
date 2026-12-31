@@ -258,3 +258,19 @@ done
 ln -s "$PWD/start save/progress" "start save/link"
 if "$benchmark" resume 1 3 "start save"; then exit 1; fi
 if "$benchmark" fresh 3 1; then exit 1; fi
+
+cat > frames.log <<'LOG'
+unrelated runner output
+frame-work 9 10 4 90 1 1 1 1 1 1 1
+frame-work 10 100 4 100 0 0 0 0 0 0 0
+frame-work 11 1100 4 1000100 200 30 400 10 50 1 10
+frame-work 12 2100 4 2000100 400 60 800 20 50 1 20
+frame-work 13 3100 4 3000100 600 90 1200 30 350 3 30
+frame-work 14 4100 4 4000100 800 120 1600 40 400 4 40
+LOG
+python3 "$root/scripts/frame-work.py" frames.log 10 14 > output
+awk '{$1=$1; print}' output | grep -qxF 'All 4 1.00 1.00 0.20 0.03 0.40 0.01 0.10 1.00 10.00'
+grep -Eq '^Highest pool .* 0\.30 +2\.00 +10\.00$' output
+for window in '9 14' '10 15'; do
+    if python3 "$root/scripts/frame-work.py" frames.log $window 2>/dev/null; then exit 1; fi
+done

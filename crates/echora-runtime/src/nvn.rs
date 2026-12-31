@@ -5769,6 +5769,24 @@ impl Nvn {
         Ok(true)
     }
 
+    /// Cumulative counters while holding the machine and NVN locks.
+    /// Active workers credit their guest steps at host boundaries.
+    pub(crate) fn log_frame_work(&self, thread: u64, steps: u64, guest: u64, lock: u64) {
+        let Some(backend) = &self.gpu else { return };
+        let Some(at) = self.present_timestamps_us.last() else {
+            return;
+        };
+        eprintln!(
+            "frame-work {} {at} {thread} {steps} {guest} {lock} {} {} {} {} {}",
+            self.presented_frames,
+            backend.replay_time.as_micros(),
+            backend.replay_lock_wait.as_micros(),
+            backend.stat_value("stat: replay finished us for nvnMemoryPoolFinalize"),
+            backend.stat_value("stat: pool wait preemptions"),
+            self.gpu_draw_count(),
+        );
+    }
+
     fn note_present_time(&mut self, now: std::time::Instant) {
         let first = *self.first_timed_present.get_or_insert(now);
         self.present_timestamps_us

@@ -7055,6 +7055,59 @@ All 9,600 measured intervals exceeded 16.667 ms. No run reported
 duplicate dispatches, skipped GPU work, stale submissions or sync
 timeouts. Both checkpoint checksums matched.
 
+### Guest work between presents
+
+Set `ECHORA_FRAME_THREAD=85` on the benchmark command to trace the guest
+thread used in these runs. Check the thread ID for each game and run.
+For a direct GPU run also set `ECHORA_PRESENT_INTERVALS=1`. Each
+`frame-work` line in the trial's `run.log` contains the present number,
+timestamp in µs from the first timed present, decimal thread ID, lifetime
+guest instructions, guest execution µs, machine lock wait µs, replay
+thread execution µs, replay lock wait µs, pool finalization replay wait
+µs, pool wait preemptions and draws. The last five counters cover the
+whole runtime. Times overlap.
+
+Use `python3 scripts/frame-work.py TRIAL/run.log 3900 4600` to subtract
+adjacent snapshots and compare the lowest and highest quarters by pool
+wait, breaking ties in present order. Start at or after
+`ECHORA_PROFILE_FROM`, which resets the timing, preemption and draw
+counters before logging that present. Workers credit instructions at
+host boundaries. A span crossing a present may count in the next interval.
+Replay can continue between the last snapshot and the final report.
+
+The forest and room runs below used 100 items per submission. Thread 85
+instruction deltas matched the scheduler totals of 32,900,269,421 over
+800 forest intervals and 65,920,449,099 over 1,600 room intervals.
+Timestamps, guest execution, machine lock wait, pool wait and preemption
+totals also matched. The six translated libraries retained identical
+code and read-only data. The diagnostic build reused a host profile with
+147 control-flow mismatch warnings, so compare groups within each run.
+Every interval exceeded 16.67 ms. Neither run skipped GPU operations,
+reported stale submissions or timed out on synchronization.
+
+| Window | Pool wait group | Pool ms | Million steps | Guest ms | Replay ms | Draws | Frame ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest 3900–4600 | Lowest 175 | 0.00 | 28.29 | 14.30 | 19.67 | 1246 | 26.58 |
+| Forest 3900–4600 | Highest 175 | 5.57 | 52.18 | 16.93 | 20.57 | 1312 | 27.24 |
+| Room 4000–5600 | Lowest 400 | 0.31 | 31.96 | 16.44 | 13.92 | 828 | 27.14 |
+| Room 4000–5600 | Highest 400 | 6.38 | 53.50 | 17.39 | 14.63 | 897 | 30.39 |
+
+The high-wait groups also drew more. The instruction difference alone
+cannot tell us how much faster a frame would finish if this thread ran
+faster. In the steady forest window replay alone averaged 20.07 ms per
+interval, above the entire 60 Hz budget. In the room it averaged 14.05 ms.
+
+We also recorded separate timelines from present 4160 to 4220 with
+`ECHORA_TIMELINE_FROM=4160` and `ECHORA_TIMELINE_PRESENTS=60`. Intersecting
+the union of thread 85's `guest` spans with the replay worker's `replay`
+spans gave 14.59 of 18.44 ms per interval in the forest and 10.24 of
+17.79 ms in the room. Thread 85 also overlapped 3.06 of 3.43 ms and
+1.68 of 2.33 ms of thread 6's `replay-observer` waits respectively.
+These are elapsed spans, including any host work inside guest dispatch.
+Observer spans do not identify the waiting API. Tracing adds overhead,
+including a file write at the last present. These overlaps help explain
+why guest throughput alone is an unreliable predictor of frame rate.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

@@ -3396,6 +3396,23 @@ impl Machine {
                     self.nvn.reset_gpu_stats();
                     crate::host_profile::restart();
                 }
+                if let Some(id) = crate::nvn::debug_var("ECHORA_FRAME_THREAD")
+                    .ok()
+                    .and_then(|id| id.parse::<u64>().ok())
+                {
+                    let instructions = if id == self.layout.main_thread_id {
+                        Some(self.main_instructions_started)
+                    } else {
+                        self.threads
+                            .instructions()
+                            .find_map(|(thread, count)| (thread == id).then_some(count))
+                    };
+                    if let Some(instructions) = instructions {
+                        let times = self.thread_time.get(&id).copied().unwrap_or_default();
+                        self.nvn
+                            .log_frame_work(id, instructions, times[0], times[1]);
+                    }
+                }
             }
             return Ok(());
         }
