@@ -7005,6 +7005,56 @@ on thread 85. The top individual function on threads 1 and 62–72
 accounted for 452 of 27,702 such samples. These counts exclude time
 outside translated libraries and include work overlapping replay.
 
+### Reusing the comparison exit mask
+
+The [two hot comparison functions](#scalar-conversions-and-pairwise-sums)
+already test an eight-byte word for differences and zero bytes.
+The original code tests the selected bytes again to branch. A trial
+carried the first decision alongside the selected bytes, instruction
+count and flags. The first loop's compiled exit used one conditional
+branch in place of two. On the scalar path an early exit always
+takes the branch. Only the last pair needs a test at the end.
+For three-byte runs the trial ignored the spare fourth byte when
+testing for differences.
+
+Both [interpreter checks](development.md#timing-byte-comparisons)
+passed for the generated code. We timed the three- and eight-byte
+cases on CPU 4 in alternating order. After two warmup pairs, all 12
+measured pairs matched the reference step count and digest. Each cell
+gives median ns per comparison for the control → trial.
+
+| Inputs | Three bytes | Eight bytes |
+| --- | ---: | ---: |
+| Fixed left | 43.52 → 41.86 | 50.54 → 49.82 |
+| Mixed | 42.34 → 40.91 | 50.26 → 49.64 |
+| Equal | 43.37 → 43.10 | 49.20 → 48.18 |
+| Early mismatch | 38.38 → 37.93 | 49.78 → 49.02 |
+| Terminator | | 50.50 → 49.70 |
+
+For gameplay we applied the eight-byte change only to the two hot
+structured functions in a private translation. We collected fresh
+compiler feedback for them from both routes and reused the original
+profiles elsewhere. Only the first translated library changed among
+the executable and shared libraries. Timing used the default GPU
+batch limit. Rates and counts below refer to guest thread 85.
+
+| Route | Trial ran | FPS | Instructions/µs | Billion instructions | Guest seconds |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | First | 35.436 → 34.417 | 2,552 → 2,627 | 33.94 → 35.68 | 13.299 → 13.583 |
+| Forest | Second | 35.406 → 35.403 | 2,500 → 2,615 | 32.81 → 34.83 | 13.122 → 13.321 |
+| Room | Second | 36.493 → 36.165 | 2,416 → 2,604 | 60.99 → 67.21 | 25.247 → 25.814 |
+| Room | First | 35.703 → 35.448 | 2,567 → 2,601 | 67.37 → 68.49 | 26.246 → 26.327 |
+
+Thread 85 executed instructions faster in every pair. Its instruction
+count and guest seconds also rose in every pair. The counts vary
+[between runs of the same build](#why-the-starting-room-instruction-count-varies),
+so these measurements cannot establish why the work increased.
+Both final 700-interval forest windows lost throughput (37.569 →
+36.955 and 37.891 → 37.659 FPS). We kept the original emitter.
+All 9,600 measured intervals exceeded 16.667 ms. No run reported
+duplicate dispatches, skipped GPU work, stale submissions or sync
+timeouts. Both checkpoint checksums matched.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
