@@ -8852,6 +8852,66 @@ All 12 pairs improved in every case. The saved profiles count ranges
 recovered from history but do not distinguish how often the queue had
 already finished. Gameplay impact remains unmeasured.
 
+### Visibility results before the copy-back flush
+
+A private probe checked every requested report against completed
+history before the usual flush. A batch counted as ready only when
+work remained on the queue and every report
+was already available. Idle batches had no outstanding work.
+
+| Route | Ready | Missing at least one result | Idle | Flush ms/frame for ready batches |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 405 | 374 | 21 | 0.221 |
+| Room | 1,589 | 10 | 1 | 0.257 |
+
+A trial allowed early publication only for complete batches with no
+aliased or page-table-bound mirrors and no shared memory in the span
+of destination bytes. It avoided zero flushes. A second probe found
+shared memory in all 395 ready forest batches and all 1,595 ready room
+batches. In the forest 76 of those spans also had a possible GPU writer.
+A finished count alone cannot establish that overwriting the guest
+destination is safe. We retained the original waits.
+
+All three diagnostic builds used the same translated libraries and
+reused compiler feedback from the direct uniform counter build. The
+probes each produced one control-flow mismatch warning and the early
+publication trial produced 18. All 7,200 intervals exceeded 16.67 ms.
+No run skipped GPU operations, submitted stale lists or timed out on
+synchronization. The extra checks affect these timings.
+
+### Inlining the visibility history lookup
+
+The runtime checks report IDs before waiting so a missing ID can send
+the entire request to the mirror in the same submission. An experiment
+copied IDs and timestamps into a temporary vector to avoid looking
+them up again. In 12 alternating pairs it lost every comparison with
+both pending and completed reports. The extra pass cost more than
+the saved lookups. We dropped the vector.
+
+We marked the renderer lookup and history access for inlining across
+the GPU and runtime crates. The report ID still has to match the
+history entry. The flush, expiration check and mirror fallback are
+unchanged.
+
+We ran the [copy benchmark](development.md#testing-visibility-counter-order)
+on CPU 4 on the Radeon. Both crates used optimization level 3 and the
+runtime had debug assertions disabled. We alternated binaries for two
+warmup pairs and 12 measured pairs per queue state. Each run took
+the median of 41 batches, checking all 512 timestamps and confirming
+zero mirror transfers. Times below are medians in nanoseconds per batch
+after subtracting time inside the flush with the test-only timer.
+
+| Spacing (bytes) | Recording stride | Pending before | Pending inlined | Completed before | Completed inlined |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 1 | 8,990 | 8,280 | 8,215 | 7,595 |
+| 32 | 47 | 9,050 | 8,405 | 8,315 | 7,700 |
+| 32 | 511 | 8,819.5 | 8,210 | 8,135 | 7,529.5 |
+| 16 | 1 | 4,290 | 3,935 | 3,255 | 2,910 |
+
+All 12 pairs improved for every layout in both states. Savings ranged
+from 345 to 710 ns per batch (6.9–10.6%). The tests cover CPU work in
+isolation. They do not establish a change in gameplay frame rate.
+
 ### Storage buffer offset alignment
 
 NVN starts storage bindings at a 16-byte guest boundary. Vulkan applies

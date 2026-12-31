@@ -1081,8 +1081,12 @@ and readback of two private reports.
 To measure [counter recording](research.md#recording-repeated-visibility-reports)
 and [copy-back](research.md#copying-completed-reports-back) on a Vulkan
 device, run the manual test below. It reports recording time per pair and
-copy time per 512-report batch. The GPU flush between the two and the
-timestamp checks after each batch are outside both timers. Spacing 32
+copy time per 512-report batch. By default the test flushes before
+timing copy-back. Set `ECHORA_BENCH_PENDING_REPORTS=1` to enter
+copy-back with the reports still pending. Both modes subtract the
+nanoseconds spent inside the renderer flush using a test-only counter.
+The remaining time includes bookkeeping. Each pass checks all timestamps
+and rejects mirror transfers outside the timed section. Spacing 32
 leaves a 16-byte gap between reports. Spacing 16 exercises a single
 merged range. Use the same driver for comparisons.
 
@@ -1351,7 +1355,7 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 27 examples
+The common runtime and translator contain the following 28 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
@@ -1365,7 +1369,7 @@ memory layout. Only one title supplied the gameplay measurements.
 | NVN recording and replay | [Read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place), [replay packed raster state](research.md#replaying-packed-raster-state-directly) | Many short recordings, calls and repeated list handles |
 | Draw setup | [Share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [index texture descriptors in blocks](research.md#indexing-texture-descriptors-in-blocks), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Repeated vertex input layouts or texture sampling |
 | GPU submissions | [Adjust the batch limit](research.md#adaptive-vulkan-batching) (opt-in) | Long sequences of draws or dispatches that frequently fill batches |
-| GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait), [reuse unchanged guest uniforms](research.md#reusing-short-guest-uniforms) | Live DMA-BUF pages, overlapping submissions, short GPU uniforms or repeated nonempty guest uniforms in a CPU-cached ring |
+| GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait), [reuse unchanged guest uniforms](research.md#reusing-short-guest-uniforms), [inline visibility report lookups](research.md#inlining-the-visibility-history-lookup) | Live DMA-BUF pages, overlapping submissions, short GPU uniforms, repeated nonempty guest uniforms in a CPU-cached ring or visibility report reads |
 | Streaming | [Compare repeated packets in guest memory](research.md#comparing-repeated-streaming-packets-in-guest-memory) | Repeated inputs to the streaming decoder |
 
 Two additional [translator options](codegen-speed.md#direct-register-access-in-calling-windows-opt-in)

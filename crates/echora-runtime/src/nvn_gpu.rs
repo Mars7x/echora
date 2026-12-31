@@ -1667,6 +1667,12 @@ impl Backend {
             "stat: resident copy-back wait us",
             finished.duration_since(started).as_micros() as u64,
         );
+        // The manual benchmark compares sub-microsecond differences.
+        #[cfg(test)]
+        self.stat(
+            "stat: resident copy-back wait ns",
+            finished.duration_since(started).as_nanos() as u64,
+        );
         crate::timeline::span(u64::MAX - 3, "resident-copy-back-flush", started, finished);
         Ok(())
     }
@@ -26756,6 +26762,7 @@ mod replay_input_wait_tests {
             memory: GuestMemory::View(&mut view),
             counter: None,
         };
+        let pending = std::env::var_os("ECHORA_BENCH_PENDING_REPORTS").is_some();
         for (stride, spacing) in [(1u64, 32), (47, 32), (511, 32), (1, 16)] {
             let mut times = Vec::new();
             let mut copies = Vec::new();
@@ -26776,10 +26783,23 @@ mod replay_input_wait_tests {
                         .unwrap()
                         .resident_writes_pending(&(base..base + 16))
                 );
-                nvn.gpu.as_mut().unwrap().renderer.flush().unwrap();
+                if !pending {
+                    nvn.gpu.as_mut().unwrap().renderer.flush().unwrap();
+                }
+                const WAIT: &str = "stat: resident copy-back wait ns";
+                let before = nvn.gpu.as_ref().unwrap().stat_value(WAIT);
                 let started = std::time::Instant::now();
                 nvn.resolve_resident(&mut core, None).unwrap();
-                copies.push(started.elapsed().as_nanos());
+                let elapsed = started.elapsed().as_nanos();
+                let after = nvn.gpu.as_ref().unwrap().stat_value(WAIT);
+                copies.push(elapsed - u128::from(after - before));
+                assert_eq!(
+                    nvn.gpu
+                        .as_ref()
+                        .unwrap()
+                        .stat_value("stat: resident readback batches"),
+                    0
+                );
                 for i in 0..512 {
                     let offset = ((i * stride) % 512) * spacing;
                     assert_eq!(
@@ -26790,7 +26810,7 @@ mod replay_input_wait_tests {
             }
             copies.sort_unstable();
             eprintln!(
-                "stride {stride} spacing {spacing}: {} ns per completed batch",
+                "stride {stride} spacing {spacing}: {} ns excluding flush per batch",
                 copies[20]
             );
             times.sort_unstable();

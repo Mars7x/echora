@@ -63,6 +63,7 @@ impl SampleHistory {
         }
     }
 
+    #[inline]
     fn get(&self, id: SampleReport) -> Option<u64> {
         let (stored, count) = self.counts[id.0 as usize % Self::SIZE];
         (stored == id.0).then_some(count)
@@ -775,6 +776,7 @@ impl Renderer {
 
     /// Read only a finished count. The report may have expired. This
     /// does not wait or say whether its destination still holds that value.
+    #[inline]
     pub fn completed_sample_count(&self, id: SampleReport) -> Option<u64> {
         self.occlusion.as_ref()?.history.get(id)
     }
