@@ -798,12 +798,15 @@ and verify the rendered colors after guest memory changes.
 ```sh
 for dynamic in 1 0; do
   ECHORA_DYNAMIC_UNIFORMS=$dynamic cargo test --frozen -p echora-gpu --lib -- \
-    uniform_cache_distinguishes guest_uniform_reuse a_triangle_draws --test-threads=1
+    uniform_cache_distinguishes guest_uniform_reuse short_uniform_reuse a_triangle_draws --test-threads=1
 done
 ```
 
 These tests return early without a device. The collision test also
-requires a CPU-cached ring. Compare `stat: ring upload bytes` and
+requires a CPU-cached ring. The triangle test changes the color at the
+same address between draws for 12-byte and 512-byte bindings. The
+short uniform test changes the last byte of each binding and checks
+zero padding through the end of the descriptor range. Compare `stat: ring upload bytes` and
 `stat: uniform upload bytes reused` per draw across matching routes.
 The first counts all ring uploads. The second measures avoided uniform
 copies including padding. Hits still read guest memory for comparison.
@@ -1347,7 +1350,7 @@ memory layout. Only one title supplied the gameplay measurements.
 | NVN recording and replay | [Read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place), [replay packed raster state](research.md#replaying-packed-raster-state-directly) | Many short recordings, calls and repeated list handles |
 | Draw setup | [Share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [index texture descriptors in blocks](research.md#indexing-texture-descriptors-in-blocks), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Repeated vertex input layouts or texture sampling |
 | GPU submissions | [Adjust the batch limit](research.md#adaptive-vulkan-batching) (opt-in) | Long sequences of draws or dispatches that frequently fill batches |
-| GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait), [reuse unchanged guest uniforms](research.md#rechecking-guest-uniforms-across-draws) | Live DMA-BUF pages, overlapping submissions, short GPU uniforms or repeated guest uniforms of at least 512 bytes in a CPU-cached ring |
+| GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait), [reuse unchanged guest uniforms](research.md#reusing-short-guest-uniforms) | Live DMA-BUF pages, overlapping submissions, short GPU uniforms or repeated nonempty guest uniforms in a CPU-cached ring |
 | Streaming | [Compare repeated packets in guest memory](research.md#comparing-repeated-streaming-packets-in-guest-memory) | Repeated inputs to the streaming decoder |
 
 Two additional [translator options](codegen-speed.md#direct-register-access-in-calling-windows-opt-in)

@@ -1330,12 +1330,20 @@ pub(crate) fn descriptor_buffer_range(length: usize) -> u64 {
     (length as u64).max(16).next_multiple_of(16)
 }
 
-const UNIFORM_ENTRIES: usize = 128;
+// Keep frequent short bindings from evicting larger uploads.
+const LARGE_UNIFORMS: usize = 128;
+const SMALL_UNIFORMS: usize = 64;
+const UNIFORM_ENTRIES: usize = LARGE_UNIFORMS + SMALL_UNIFORMS;
 
 fn uniform_index(guest: u64, length: usize) -> usize {
     use std::hash::{BuildHasher, BuildHasherDefault};
     let hash = BuildHasherDefault::<crate::fast_map::FastHasher>::default();
-    hash.hash_one((guest, length)) as usize % UNIFORM_ENTRIES
+    let hash = hash.hash_one((guest, length)) as usize;
+    if length < 512 {
+        LARGE_UNIFORMS + hash % SMALL_UNIFORMS
+    } else {
+        hash % LARGE_UNIFORMS
+    }
 }
 
 /// A descriptor pool for one submission's sets.
@@ -3221,7 +3229,7 @@ impl Renderer {
         // Nearby bindings and different lengths at the same address can
         // displace one another. Mix both fields before choosing a candidate.
         let index = uniform_index(guest, length);
-        let compare = matches.filter(|_| length >= 512 && self.slot.ring.host_cached);
+        let compare = matches.filter(|_| length != 0 && self.slot.ring.host_cached);
         if let Some(equal) = compare {
             let (address, size, offset) = self.slot.uniforms[index];
             if address == guest
@@ -11802,6 +11810,44 @@ mod tests {
         assert_ne!(d, a);
         assert_eq!(upload(&mut renderer, collision, 512), d);
         assert_ne!(upload(&mut renderer, 0x1000, 512), d);
+    }
+
+    #[test]
+    fn short_uniform_reuse_checks_tail_bytes_and_preserves_large_uploads() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        let upload = |renderer: &mut Renderer, bytes: &[u8]| {
+            renderer
+                .upload_guest_uniform(
+                    0,
+                    bytes.len(),
+                    &|_, out| {
+                        out.copy_from_slice(bytes);
+                        Ok(())
+                    },
+                    Some(&|_, previous| previous == bytes),
+                )
+                .unwrap()
+        };
+        let cached = renderer.slot.ring.host_cached;
+        // A zero address and length also describe an unused cache entry.
+        let empty = upload(&mut renderer, &[]);
+        assert_eq!(empty.2, 16);
+        assert_ne!(upload(&mut renderer, &[]), empty);
+        let large = upload(&mut renderer, &[9; 512]);
+        for length in [1, 15, 16, 31, 32, 127, 128, 255, 256, 511] {
+            let mut bytes = vec![7; length];
+            let first = upload(&mut renderer, &bytes);
+            assert_eq!(upload(&mut renderer, &bytes) == first, cached);
+            bytes[length - 1] ^= 1;
+            let changed = upload(&mut renderer, &bytes);
+            assert_ne!(changed, first);
+            bytes.resize(changed.2 as usize, 0);
+            assert_eq!(renderer.ring_read(changed.1, bytes.len()), bytes);
+            assert!(uniform_index(0, length) >= LARGE_UNIFORMS);
+        }
+        assert_eq!(upload(&mut renderer, &[9; 512]) == large, cached);
     }
 
     #[test]

@@ -7308,9 +7308,11 @@ the ring in 800 intervals. The [earlier experiment](#sharing-uniform-uploads-wit
 looked for duplicates among descriptors in one draw. This experiment
 compares the same guest address across draws within a submission.
 
-Each recording slot remembers up to 128 uploads to a CPU-cached ring.
-Only guest uniforms of at least 512 bytes qualify. Address and length
-select a candidate. The guest reader compares every byte against the
+Each recording slot initially remembered up to 128 uploads to a CPU-cached ring.
+Only guest uniforms of at least 512 bytes qualified.
+[Shorter bindings](#reusing-short-guest-uniforms) now have their own entries.
+Address and length select a candidate.
+The guest reader compares every byte against the
 previous upload, even when the address and length match. A mismatch or
 a failed comparison takes the original upload path. Matching lengths
 preserve zero padding. A successful upload enters the table only after
@@ -7414,6 +7416,43 @@ over the next 700. The room averaged 36.708 FPS. Replay averaged
 21.296 and 13.884 ms per frame respectively. All 2,400 intervals
 exceeded 16.67 ms. No GPU operations were skipped, no submissions
 were stale and no sync timed out. Both save hashes matched.
+
+### Reusing short guest uniforms
+
+The [upload probe](#choosing-a-uniform-upload-by-address-and-length)
+found over a million repeated short uniforms on each route. We added
+64 entries for lengths 1–511 alongside the existing 128 entries for
+longer bindings. This costs 1,536 bytes per recording slot on a 64-bit
+host. Short bindings cannot displace long ones. An empty binding always
+gets a fresh padded allocation. Both groups require a CPU-cached ring,
+the same guest address and length, and a match on every byte. Recycling
+a slot clears both groups.
+
+We trained each host build on both routes and checked that the six
+translated bundles and shared guest library matched. Submissions used
+a limit of 100 items. Pair 1 ran the new build first in the forest and
+second in the room. Pair 2 reversed both orders. Each cell shows
+control → short uniform reuse. Counts and bytes include all ring
+uploads per draw, with padding and without alignment gaps.
+
+| Route and pair | Uploads | Bytes | Replay ms/frame | FPS | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest 1 | 4.714 → 3.509 | 2941 → 2864 | 20.643 → 21.183 | 36.268 → 35.740 | 36.818 → 37.912 |
+| Forest 2 | 4.748 → 3.509 | 2976 → 2790 | 20.927 → 20.779 | 35.865 → 36.690 | 39.509 → 36.659 |
+| Room 1 | 4.170 → 3.058 | 2796 → 2671 | 13.872 → 14.162 | 35.984 → 36.488 | 32.477 → 32.244 |
+| Room 2 | 4.158 → 3.033 | 2777 → 2675 | 13.715 → 13.695 | 35.943 → 36.096 | 32.635 → 32.486 |
+
+Uploads per draw fell 25.6–27.1% and bytes fell 2.6–6.3%. Replay
+took longer on both routes in pair 1 and less time in pair 2.
+Forest pair 2 also drew 1,099,100 times against 1,110,089 for the
+control. We kept the lower upload count. These results establish
+no consistent frame-rate gain. All 9,600 measured intervals exceeded
+16.67 ms. Both checkpoint checksums matched. No GPU operations were
+skipped, no submissions were stale and no synchronization timed out.
+
+The [Radeon tests](development.md#testing-guest-uniform-reuse) passed
+with dynamic uniforms on and off. They cover last-byte changes, padding,
+slot recycling and pixel readback after changing a binding in place.
 
 ### Separating the forest approach from the deck
 
