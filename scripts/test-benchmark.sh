@@ -130,7 +130,7 @@ with open("synthetic report.json", "w") as f:
             "worker_notifications_avoided": 7_000,
             "boundary_held_us": {"svc 0x10": 1, "svc 0x2d": 800_000,
                                  "host boundary": 240_000, "svc 0x21": 320_000},
-            "parallel_lock": {"wait_us": 20_000_000},
+            "parallel_lock": {"wait_us": 20_000_000, "held_us": 1_360_001, "boundaries": 500_000},
             "thread_time_us": {"7": {"guest": 1_200_000, "lock_wait": 160_000},
                                "42": {"guest": 2_500_000, "lock_wait": 400_000}},
             "thread_window_instructions": {"7": 6_000_000_000, "42": 4_000_000_000},
@@ -223,6 +223,7 @@ grep -Fxq 'Texture pool rewrite waits 0.237 s (7 active, 123 older spare)' outpu
 grep -Fxq 'Texture checks 400,000 at 2.809 µs/check' output
 grep -Fxq 'Texture checks 1.123 s over the measured window' output
 grep -Fxq 'Worker lock waits combined 20.000 s over the measured window' output
+grep -Fxq 'Machine lock over 500,000 boundaries 0.850 ms/frame held, 12.500 ms/frame combined waits' output
 ECHORA_AUTO_START=100 ECHORA_AUTO_END=200 ECHORA_AUTO_HOLD=1 \
     "$benchmark" --forest clean "start save" > output
 grep -Fxq 'Deferred uniform reads 1817' output

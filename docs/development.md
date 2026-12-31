@@ -1596,6 +1596,22 @@ For example, SVC 0x2d includes [physical memory unmapping](research.md#splitting
 Hold and wait times can overlap. Use a timeline to establish which
 calls actually blocked a particular thread.
 
+The machine lock summary divides boundary hold time and the combined
+waits of all workers by the number of measured intervals. A single
+hold can delay multiple workers. The two columns cannot be added to
+recover frame time. Boundary holds now include preemption checks and
+selection of workers to wake. They end before the worker swaps out its
+core, records the timing and unlocks. Parked worker rechecks remain
+separate under thread IDs 10000 plus the worker index, with the recheck
+count in the guest field.
+
+Guest execution, machine lock waits and boundary hold times accumulate
+in nanoseconds. The report converts each total to whole microseconds,
+so the per-thread and per-kind sums can differ from the combined totals
+by rounding. Earlier builds truncated each boundary and stopped the hold
+timer before worker selection. Compare frame times across that change.
+See the [spin measurements](research.md#measuring-machine-lock-contention).
+
 Draw timing now sums durations before converting the total to whole
 microseconds. Earlier builds discarded up to a microsecond per draw.
 For example, three draws of 1.8 µs each used to report 3 µs combined

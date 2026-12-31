@@ -168,6 +168,10 @@ if times:
     main = model.get("main_thread_id")
     if main is not None and str(main) != busiest:
         report_thread(str(main), "Main guest thread")
+if lock.get("boundaries") and "held_us" in lock and "wait_us" in lock:
+    print(f"Machine lock over {lock['boundaries']:,} boundaries "
+          f"{lock['held_us'] / intervals / 1000:.3f} ms/frame held, "
+          f"{lock['wait_us'] / intervals / 1000:.3f} ms/frame combined waits")
 held = scheduler.get("boundary_held_us", {})
 for kind, micros in sorted(held.items(), key=lambda pair: -pair[1])[:3]:
     if micros:

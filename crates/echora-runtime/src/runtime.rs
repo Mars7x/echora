@@ -209,6 +209,27 @@ const SPIN_BACKOFF_INSTRUCTIONS: u64 = 200_000;
 /// Polls at least this dense (one per this many instructions) mark a spin.
 const SPIN_DENSITY_INSTRUCTIONS: u64 = 64;
 
+// Keep fractions across short scheduler boundaries. The report and
+// frame logger still use whole microseconds.
+#[derive(Clone, Copy, Default)]
+struct ThreadTime {
+    guest_ns: u64,
+    wait_ns: u64,
+    held_ns: u64,
+    // Parked worker rows historically report a count in the guest field.
+    rechecks: u64,
+}
+
+impl ThreadTime {
+    fn report(self) -> [u64; 3] {
+        [
+            self.guest_ns / 1000 + self.rechecks,
+            self.wait_ns / 1000,
+            self.held_ns / 1000,
+        ]
+    }
+}
+
 #[derive(Default, Serialize)]
 struct ProcessorQueryProfile {
     queries: u64,
@@ -366,13 +387,13 @@ pub struct Machine {
     /// Audio frames (or audio-out releases) the audio thread did, against
     /// those left to guest threads' scans.
     audio_thread_frames: u64,
-    /// Parallel boundaries: count, microseconds waiting for the machine
-    /// lock, microseconds holding it.
+    /// Parallel boundaries: count, nanoseconds waiting for the machine
+    /// lock, nanoseconds holding it.
     lock_stats: [u64; 3],
     /// Boundaries by kind: SVC numbers 0..0x80, then NVN/host calls,
     /// host boundaries, time-slice ends and other traps.
     boundary_kinds: Vec<u64>,
-    /// Parallel runs: microseconds the machine lock was held for each kind
+    /// Parallel runs: nanoseconds the machine lock was held for each kind
     /// of boundary (indexed as `boundary_kinds`; NVN calls that run without
     /// the lock count only their locked parts).
     boundary_held: Vec<u64>,
@@ -395,10 +416,10 @@ pub struct Machine {
     processor_queries: Option<BTreeMap<u64, ProcessorQueryProfile>>,
     /// Opt-in decoder profile by entry, guest thread, and request size.
     zstd_profile: Option<BTreeMap<(&'static str, u64, u64), ZstdCallProfile>>,
-    /// Parallel runs: host microseconds per guest thread running guest
+    /// Parallel runs: host nanoseconds per guest thread running guest
     /// code, waiting for the machine lock and holding it (for finding the
     /// thread that bounds the frame rate).
-    thread_time: BTreeMap<u64, [u64; 3]>,
+    thread_time: BTreeMap<u64, ThreadTime>,
     /// Each thread's instructions started when the profile window began
     /// (ECHORA_PROFILE_FROM), for the window's instructions per thread.
     profile_instructions: BTreeMap<u64, u64>,
@@ -3408,7 +3429,12 @@ impl Machine {
                             .find_map(|(thread, count)| (thread == id).then_some(count))
                     };
                     if let Some(instructions) = instructions {
-                        let times = self.thread_time.get(&id).copied().unwrap_or_default();
+                        let times = self
+                            .thread_time
+                            .get(&id)
+                            .copied()
+                            .unwrap_or_default()
+                            .report();
                         self.nvn
                             .log_frame_work(id, instructions, times[0], times[1]);
                     }
@@ -4994,9 +5020,12 @@ impl Machine {
             "attention":self.core.attention,
             "worker_notifications":self.worker_notifications,
             "worker_notifications_avoided":self.worker_notifications_avoided,
-            "parallel_lock":{"audio_thread_frames":self.audio_thread_frames,"boundaries":self.lock_stats[0],"wait_us":self.lock_stats[1],"held_us":self.lock_stats[2],"lock_free_nvn_calls":self.lock_free_nvn_calls,"lock_free_yields":self.lock_free_yields,"recorded_nvn_calls":self.recorded_nvn_calls,"nvn_wait_us":self.nvn_lock_stats[0],"nvn_held_us":self.nvn_lock_stats[1],"nvn_thread_wait_us":self.nvn_thread_wait.iter().map(|(thread, wait)| (thread.to_string(), *wait)).collect::<BTreeMap<_, _>>()},
+            "parallel_lock":{"audio_thread_frames":self.audio_thread_frames,"boundaries":self.lock_stats[0],"wait_us":self.lock_stats[1]/1000,"held_us":self.lock_stats[2]/1000,"lock_free_nvn_calls":self.lock_free_nvn_calls,"lock_free_yields":self.lock_free_yields,"recorded_nvn_calls":self.recorded_nvn_calls,"nvn_wait_us":self.nvn_lock_stats[0],"nvn_held_us":self.nvn_lock_stats[1],"nvn_thread_wait_us":self.nvn_thread_wait.iter().map(|(thread, wait)| (thread.to_string(), *wait)).collect::<BTreeMap<_, _>>()},
             "thread_window_instructions":self.thread_instructions().into_iter().map(|(thread, count)| (thread.to_string(), count - self.profile_instructions.get(&thread).copied().unwrap_or(0))).collect::<BTreeMap<_, _>>(),
-            "thread_time_us":self.thread_time.iter().map(|(thread, [run, wait, held])| (thread.to_string(), serde_json::json!({"guest": run, "lock_wait": wait, "lock_held": held}))).collect::<BTreeMap<_, _>>(),
+            "thread_time_us":self.thread_time.iter().map(|(thread, time)| {
+                let [run, wait, held] = time.report();
+                (thread.to_string(), serde_json::json!({"guest": run, "lock_wait": wait, "lock_held": held}))
+            }).collect::<BTreeMap<_, _>>(),
             "zstd_profile":self.zstd_profile.as_ref().map(|profile| profile.iter().map(|(&(decoder, thread, size), stats)| {
                 serde_json::json!({"decoder": decoder, "thread": thread, "size_bucket_bytes": size, "timing": stats})
             }).collect::<Vec<_>>()),
@@ -5004,7 +5033,7 @@ impl Machine {
                 (boundary_kind_name(kind), *count)
             }).collect::<BTreeMap<_, _>>(),
             "boundary_held_us":self.boundary_held.iter().enumerate().filter(|(_, held)| **held != 0).map(|(kind, held)| {
-                (boundary_kind_name(kind), *held)
+                (boundary_kind_name(kind), *held / 1000)
             }).collect::<BTreeMap<_, _>>(),
             "earliest_deadline_in_ns":self.synchronization_waits.earliest_deadline().map(|deadline| {
                 let now = std::time::Instant::now();
@@ -5868,11 +5897,12 @@ impl Worker {
                     return self.stop(shared, machine, trap);
                 }
                 machine.lock_stats[0] += 1;
-                machine.lock_stats[1] += (held - waited).as_micros() as u64;
+                let wait_ns = (held - waited).as_nanos() as u64;
+                machine.lock_stats[1] += wait_ns;
                 {
                     let time = machine.thread_time.entry(thread).or_default();
-                    time[0] += (waited - ran).as_micros() as u64;
-                    time[1] += (held - waited).as_micros() as u64;
+                    time.guest_ns += (waited - ran).as_nanos() as u64;
+                    time.wait_ns += wait_ns;
                 }
                 let kind = boundary_kind(&result);
                 let query_preemption = (kind == 0x10 && machine.processor_queries.is_some())
@@ -5924,9 +5954,9 @@ impl Worker {
                         return (self.core, None);
                     }
                     let input = (r[2] as i32).max(0) as u64;
-                    let wait = (acquired - asked_again + memory.waited).as_micros() as u64;
+                    let wait = (acquired - asked_again + memory.waited).as_nanos() as u64;
                     machine.lock_stats[1] += wait;
-                    machine.thread_time.entry(thread).or_default()[1] += wait;
+                    machine.thread_time.entry(thread).or_default().wait_ns += wait;
                     decoder_memory_held = memory.held;
                     released = Some((started, acquired));
                     decoded = Some((*pc, fed, input, started));
@@ -5975,6 +6005,14 @@ impl Worker {
                 } else {
                     machine.boundary(result)
                 };
+                // Worker selection runs under the lock on every successful
+                // boundary, including yields that keep the same thread.
+                let spare = if outcome.is_ok() {
+                    let spare = machine.schedule_workers();
+                    machine.claim_worker_wakes(spare)
+                } else {
+                    0
+                };
                 let finished = std::time::Instant::now();
                 let next_thread = machine.core.current_thread_id;
                 if let (Some(requested), Some(queries)) =
@@ -5992,11 +6030,11 @@ impl Worker {
                     query.machine_lock_held_ns += (finished - held).as_nanos() as u64;
                 }
                 let released_time = released.map_or(std::time::Duration::ZERO, |(a, b)| b - a);
-                let held_us =
-                    (finished - held - released_time + decoder_memory_held).as_micros() as u64;
-                machine.lock_stats[2] += held_us;
-                machine.thread_time.entry(thread).or_default()[2] += held_us;
-                machine.boundary_held[kind] += held_us;
+                let held_ns =
+                    (finished - held - released_time + decoder_memory_held).as_nanos() as u64;
+                machine.lock_stats[2] += held_ns;
+                machine.thread_time.entry(thread).or_default().held_ns += held_ns;
+                machine.boundary_held[kind] += held_ns;
                 if crate::timeline::on() {
                     crate::timeline::span(thread, "guest", ran, waited);
                     crate::timeline::span(thread, "machine-lock-wait", waited, held);
@@ -6015,8 +6053,6 @@ impl Worker {
                 }
                 match outcome {
                     Ok(()) => {
-                        let spare = machine.schedule_workers();
-                        let spare = machine.claim_worker_wakes(spare);
                         self.swap_out(&mut machine, true);
                         // A yield that kept this thread: the next ones for a
                         // moment return without the lock (a thread made
@@ -6110,8 +6146,8 @@ impl Worker {
                                 .thread_time
                                 .entry(10_000 + u64::from(self.index))
                                 .or_default();
-                            time[0] += 1;
-                            time[2] += held_since.elapsed().as_micros() as u64;
+                            time.rechecks += 1;
+                            time.held_ns += held_since.elapsed().as_nanos() as u64;
                         }
                         let bit = 1u64 << self.index;
                         machine.sleeping_workers |= bit;
@@ -7329,6 +7365,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scheduler_reports_whole_microseconds_after_summing_boundaries() {
+        let mut m = thread_machine();
+        let id = m.layout.main_thread_id;
+        for _ in 0..3 {
+            m.lock_stats[0] += 1;
+            m.lock_stats[1] += 600;
+            m.lock_stats[2] += 900;
+            m.boundary_held[0x10] += 900;
+            let time = m.thread_time.entry(id).or_default();
+            time.guest_ns += 1_800;
+            time.wait_ns += 600;
+            time.held_ns += 900;
+            let parked = m.thread_time.entry(10_000).or_default();
+            parked.rechecks += 1;
+            parked.held_ns += 400;
+        }
+        let report = m.thread_model_report();
+        let scheduler = &report["scheduler"];
+        let total = &scheduler["parallel_lock"];
+        assert_eq!(total["boundaries"], 3);
+        assert_eq!(total["wait_us"], 1);
+        assert_eq!(total["held_us"], 2);
+        assert_eq!(scheduler["boundary_held_us"]["svc 0x10"], 2);
+        let rows = &scheduler["thread_time_us"];
+        assert_eq!(
+            rows[id.to_string()],
+            serde_json::json!({
+                "guest": 5, "lock_wait": 1, "lock_held": 2
+            })
+        );
+        assert_eq!(rows["10000"]["guest"], 3);
+        assert_eq!(rows["10000"]["lock_held"], 1);
     }
 
     #[test]

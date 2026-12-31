@@ -1101,6 +1101,58 @@ are medians of the three process medians for 100,000 queries.
 This measures only the query, excluding work to change thread state,
 contention and time spent waiting for the next runnable thread.
 
+### Measuring machine lock contention
+
+Parallel workers made about 3,400–3,600 trips through the scheduler
+per frame on the two saved routes. The old timers discarded fractional
+microseconds at each boundary and stopped before deciding which workers
+to wake. The new [benchmark summary](development.md#repeatable-gameplay-benchmarks)
+uses totals rounded once per reported field and includes worker selection
+in hold time. This leaves the separate NVN timers unchanged.
+
+We tried three limits on machine lock acquisition with one diagnostic
+executable. Each failed attempt issued eight spin hints. After the last
+attempt the worker blocked on the mutex. We kept 100 items per GPU
+submission. Each row shows one run in order. Times are ms per measured
+interval. Combined waits include overlapping waits across workers.
+
+| Route | Attempts | Boundaries/frame | Held | Combined waits | Main wait | FPS | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 8 | 3442 | 6.213 | 8.224 | 0.741 | 35.978 | 36.684 |
+| Forest | 32 | 3447 | 6.234 | 7.400 | 0.684 | 36.433 | 36.993 |
+| Forest | 96 | 3526 | 6.334 | 7.108 | 0.646 | 35.573 | 37.346 |
+| Room | 96 | 3559 | 6.278 | 7.290 | 0.545 | 36.452 | 32.044 |
+| Room | 32 | 3557 | 6.339 | 7.732 | 0.593 | 35.901 | 32.722 |
+| Room | 8 | 3598 | 6.312 | 8.633 | 0.666 | 35.218 | 33.064 |
+
+Eight attempts increased wait time on both routes. At 96 attempts
+both main thread waits fell but forest p95 and frame rate worsened.
+We kept the limit at 32.
+
+A second diagnostic kept the 32-attempt limit. We compared eight hints
+after every failed attempt with one, two, four and then eight hints
+for all later attempts. The forest ran the increasing delays first,
+the room second. Columns run from fixed to increasing delays.
+
+| Route | Combined waits ms/frame | Main wait ms/frame | FPS | p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 6.678 → 6.797 | 0.584 → 0.615 | 36.113 → 36.146 | 39.239 → 39.041 |
+| Room | 7.688 → 7.424 | 0.582 → 0.568 | 36.160 → 35.828 | 32.436 → 32.524 |
+
+The smaller initial delays had no consistent advantage. We retained
+the fixed delay. Both diagnostic binaries reused compiler feedback,
+each with 17 control-flow mismatch warnings. All six translated bundles
+and the guest library matched. Compare settings within each binary.
+There were no double dispatches, skipped GPU operations, stale
+submissions or sync timeouts. Both checkpoint hashes matched.
+All 12,000 intervals exceeded 16.67 ms.
+
+On the first diagnostic at 32 attempts, 1,065,300 host boundaries
+held the lock for 1.221 ms per forest frame. Just 4,441 NVN and HLE
+host calls held it for another 1.098 ms per frame. Their mean holds
+were 0.92 and 198 µs respectively. The latter timer includes waiting
+for the NVN state while holding the machine lock.
+
 ### Selecting workers for preemption
 
 An ordinary forest run with [host feedback](#host-feedback-after-queue-changes)
