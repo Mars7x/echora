@@ -6480,9 +6480,11 @@ impl Nvn {
             // its stamp. Remove stale owners of large CPU pixel buffers.
             self.binding_memo
                 .1
+                .entries
                 .retain(|_, binding| !has_large_texels(&binding.source));
             for (_, memo) in self.queue_memos.values_mut() {
-                memo.retain(|_, binding| !has_large_texels(&binding.source));
+                memo.entries
+                    .retain(|_, binding| !has_large_texels(&binding.source));
             }
             self.pool_entry_cache.retain(|_, list| {
                 !list
@@ -9312,7 +9314,7 @@ impl Nvn {
         // not just once per present. In particular, a bindless list
         // containing one cannot be retained across draws.
         if matches!(source, TextureSource::Upload { .. }) && self.texture_cpu_uncached(texture) {
-            self.binding_memo.1.remove(&handle);
+            self.binding_memo.1.entries.remove(&handle);
             return (sample_type, false);
         }
         self.binding_memo.1.insert(
@@ -9346,7 +9348,7 @@ impl Nvn {
     ) -> Option<T> {
         let now = self.gpu_writes_now();
         let frame = self.presented_frames;
-        let entry = self.binding_memo.1.get_mut(&handle)?;
+        let entry = self.binding_memo.1.entries.get_mut(&handle)?;
         // The common case: checked at this present and GPU-write generation.
         if entry.present == frame && entry.gpu_writes == now {
             return Some(read(entry));
@@ -9483,13 +9485,13 @@ impl Nvn {
     /// Drop the memoized bindings (every queue's) that `stale` selects;
     /// pool entry lists made from them are made again.
     fn evict_memoized_bindings(&mut self, stale: impl Fn(&super::ResolvedBinding) -> bool) {
-        let before = self.binding_memo.1.len();
-        self.binding_memo.1.retain(|_, entry| !stale(entry));
-        let mut evicted = before != self.binding_memo.1.len();
+        let before = self.binding_memo.1.entries.len();
+        self.binding_memo.1.entries.retain(|_, entry| !stale(entry));
+        let mut evicted = before != self.binding_memo.1.entries.len();
         for (_, memo) in self.queue_memos.values_mut() {
-            let before = memo.len();
-            memo.retain(|_, entry| !stale(entry));
-            evicted |= before != memo.len();
+            let before = memo.entries.len();
+            memo.entries.retain(|_, entry| !stale(entry));
+            evicted |= before != memo.entries.len();
         }
         if evicted {
             self.pool_inputs += 1;
@@ -22948,6 +22950,88 @@ mod pool_tests {
     }
 
     #[test]
+    fn registrations_evict_exact_slots_on_active_and_idle_queues() {
+        let mut nvn = Nvn::default();
+        let idle = &mut nvn.queue_memos.entry(7).or_default().1;
+        let texture = 0xf_ffff;
+        let sampler = 0xfff;
+        let both = texture | (sampler << 20);
+        let collision = texture - 4096;
+        let same_sampler = collision | (sampler << 20);
+        for memo in [&mut nvn.binding_memo.1, idle] {
+            for handle in [both, texture, same_sampler, collision] {
+                memo.insert(
+                    handle,
+                    memo_binding(handle, TextureSource::Target(handle), None),
+                );
+            }
+        }
+        let mut register = |id, sampler| {
+            nvn.apply_registration(super::super::Registration {
+                pool: 1,
+                id,
+                sampler,
+                entry: Default::default(),
+                view: None,
+            });
+            for memo in [&nvn.binding_memo.1, &nvn.queue_memos[&7].1] {
+                assert!(!memo.entries.contains_key(&both));
+                assert!(!memo.entries.contains_key(&texture));
+                assert_eq!(memo.entries.contains_key(&same_sampler), sampler.is_none());
+                assert!(memo.entries.contains_key(&collision));
+            }
+        };
+        register(texture as u32, None);
+        register(sampler as u32, Some(Sampler::default()));
+        nvn.binding_memo.1.clear();
+        nvn.binding_memo
+            .1
+            .insert(0, memo_binding(0, TextureSource::Target(0), None));
+        nvn.binding_memo.1.evict_slot(0, false);
+        assert!(nvn.binding_memo.1.entries.is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual descriptor registration benchmark"]
+    fn descriptor_registration_cost() {
+        let mut nvn = Nvn::default();
+        for id in 0..512 {
+            nvn.binding_memo
+                .1
+                .insert(id, memo_binding(id, TextureSource::Target(id), None));
+        }
+        for start in [512, 4096, 0] {
+            for batch in 0..9 {
+                let now = std::time::Instant::now();
+                for pass in 0..4096 {
+                    let id = start + (pass % 512);
+                    std::hint::black_box(&mut nvn).apply_registration(super::super::Registration {
+                        pool: 1,
+                        id,
+                        sampler: None,
+                        entry: Default::default(),
+                        view: None,
+                    });
+                    if start == 0 {
+                        let key = u64::from(id);
+                        assert!(
+                            nvn.binding_memo
+                                .1
+                                .insert(key, memo_binding(key, TextureSource::Target(key), None))
+                                .is_none()
+                        );
+                    }
+                }
+                let ns = now.elapsed().as_nanos();
+                assert_eq!(nvn.binding_memo.1.entries.len(), 512);
+                if batch > 0 {
+                    eprintln!("register {start} {ns}");
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "manual texture binding eviction benchmark"]
     fn binding_eviction_cost() {
         use std::hint::black_box;
@@ -22975,7 +23059,7 @@ mod pool_tests {
                             .push((0x100000 + i * 64, [base + (512 + i) * 4096, 0]));
                     }
                     black_box(&mut nvn).evict_bindings();
-                    assert_eq!(nvn.binding_memo.1.len(), 511);
+                    assert_eq!(nvn.binding_memo.1.entries.len(), 511);
                     assert!(
                         nvn.binding_memo
                             .1
@@ -23013,14 +23097,14 @@ mod pool_tests {
         nvn.binding_memo.1.insert(2, binding_over(base - 4));
         nvn.binding_evictions.push((9, [base, base]));
         nvn.evict_bindings();
-        assert!(!nvn.binding_memo.1.contains_key(&1));
-        assert!(nvn.binding_memo.1.contains_key(&2));
+        assert!(!nvn.binding_memo.1.entries.contains_key(&1));
+        assert!(nvn.binding_memo.1.entries.contains_key(&2));
 
         nvn.binding_memo.1.insert(1, binding_over(base));
         nvn.binding_evictions.push((10, [base - 4, 0]));
         nvn.evict_bindings();
-        assert!(nvn.binding_memo.1.contains_key(&1));
-        assert!(!nvn.binding_memo.1.contains_key(&2));
+        assert!(nvn.binding_memo.1.entries.contains_key(&1));
+        assert!(!nvn.binding_memo.1.entries.contains_key(&2));
     }
 
     /// A pool at guest `base` (0x1000 bytes) and a 2x1 texture over its
@@ -23056,7 +23140,7 @@ mod pool_tests {
         let texture = 4;
         texture_over(&mut nvn, 3, texture, base);
         let far = || Some(TextureBacking::linear(0x90_0000, 0x100));
-        let fill = |memo: &mut super::super::FastMap<u64, super::super::ResolvedBinding>| {
+        let fill = |memo: &mut super::super::BindingMemo| {
             memo.clear();
             // Of the texture itself.
             memo.insert(
@@ -23093,14 +23177,14 @@ mod pool_tests {
             memo.insert(5, memo_binding(6, TextureSource::Target(6), far()));
         };
         fill(&mut nvn.binding_memo.1);
-        let mut queued = super::super::FastMap::default();
+        let mut queued = super::super::BindingMemo::default();
         fill(&mut queued);
         nvn.queue_memos.insert(77, (Default::default(), queued));
         let (serial, inputs) = (nvn.binding_serial, nvn.pool_inputs);
 
         nvn.evict_texture_bindings(texture);
-        let kept = |memo: &super::super::FastMap<u64, super::super::ResolvedBinding>| {
-            let mut kept: Vec<u64> = memo.keys().copied().collect();
+        let kept = |memo: &super::super::BindingMemo| {
+            let mut kept: Vec<u64> = memo.entries.keys().copied().collect();
             kept.sort_unstable();
             kept
         };
@@ -23206,7 +23290,7 @@ mod pool_tests {
 
         let first = nvn.pool_entries(&mut core, 0, &[]).unwrap();
         assert_eq!(first.len(), 2);
-        assert!(!nvn.binding_memo.1.contains_key(&2));
+        assert!(!nvn.binding_memo.1.entries.contains_key(&2));
         let backend = nvn.gpu.as_ref().unwrap();
         assert_eq!(
             backend.stat_value("stat: pool entry lists changed while made"),
@@ -23247,7 +23331,7 @@ mod pool_tests {
         fill(&mut nvn);
         let inputs = nvn.pool_inputs;
         nvn.evict_bindings_over(&[0x10f0..0x1200]);
-        let mut kept: Vec<u64> = nvn.binding_memo.1.keys().copied().collect();
+        let mut kept: Vec<u64> = nvn.binding_memo.1.entries.keys().copied().collect();
         kept.sort_unstable();
         assert_eq!(kept, [2]);
         assert!(nvn.pool_inputs > inputs);
@@ -23256,7 +23340,7 @@ mod pool_tests {
         fill(&mut nvn);
         let inputs = nvn.pool_inputs;
         nvn.evict_bindings_over(&[0x3000..0x3010]);
-        let mut kept: Vec<u64> = nvn.binding_memo.1.keys().copied().collect();
+        let mut kept: Vec<u64> = nvn.binding_memo.1.entries.keys().copied().collect();
         kept.sort_unstable();
         assert_eq!(kept, [1, 2]);
         // Pool lists are made again all the same.

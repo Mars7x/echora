@@ -7669,6 +7669,90 @@ once on retry. All 6,400 intervals across the seven runs exceeded
 16.67 ms. No run skipped GPU operations, submitted stale lists or
 timed out on synchronization. Both checkpoint checksums matched.
 
+### Why texture bindings miss
+
+A private host build classified ordinary draw binding misses before
+resolving the requested texture. We counted another miss on the same
+texture object within a present on the same host thread as a repeat,
+even if the handle or view changed. Repeats overlap the other columns.
+
+| Route | Misses | Handle absent | Upload from earlier present | Pending writes | Repeats |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 529,580 | 529,061 | 519 | 0 | 26,884 |
+| Room | 768,441 | 768,441 | 0 | 0 | 37,345 |
+
+Of these misses, 452,978 forest and 634,321 room resolutions produced
+cacheable uploads. Only 13 in the forest and none in the room produced
+CPU-uncached uploads. These are binding resolutions. An existing
+renderer upload can still pass its texture checks without copying pixels.
+At most 5.1% of misses repeated a texture within the measured scope.
+
+With 100 items per submission the diagnostic reached 35.755 FPS in
+the forest and 35.902 FPS in the room. All intervals exceeded 16.67 ms.
+The compiler reported 110 control-flow mismatches against reused host
+feedback. The guest library and all six translated bundles matched
+the control. Both checkpoint hashes passed, with zero double dispatches,
+skipped GPU operations, stale submissions or sync timeouts.
+
+### Skipping unrelated descriptor registrations
+
+A second diagnostic counted entries inspected by descriptor registration
+across all queues. Descriptor visibility changed about four to five
+times per frame, clearing the active queue's resolved bindings. These
+clears account for most removals. They remain necessary for submissions
+that refer to older descriptors.
+
+| Route | Registrations | Entries scanned | Removed by registration | Removed by visibility changes | Removed by invalidation |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 90,670 | 42,662,883 | 0 | 515,679 | 23,395 |
+| Room | 178,372 | 86,049,549 | 0 | 780,184 | 311 |
+
+Each queue now allocates a 1 KiB bitmap on its first binding. Half
+tracks texture IDs modulo 4,096 and half tracks the 12-bit sampler
+IDs. Insertion sets both bits. A missing bit rules out any matching
+handle. A set bit still requires the exact scan, including after a
+collision or removal. Only clearing or replacing the whole memo
+resets its bits. Descriptor history and pool invalidation still run.
+
+We alternated [registration benchmarks](development.md#timing-descriptor-registration)
+on CPU 4 for two warmup pairs and 16 measured pairs. Values are
+median nanoseconds per registration with 512 cached handles.
+
+| Slot | Full scan | Bitmap | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Absent, bit clear | 477.7 | 10.2 | 16/16 |
+| Absent, bit collision | 475.2 | 488.5 | 2/16 |
+| Match with reinsertion | 505.7 | 520.8 | 5/16 |
+
+We ran one private executable with and without the early return,
+reversing order for the second pair on each route. Both settings
+maintained the bitmap and counted candidate and inspected entries.
+The lock column measures NVN ownership during texture registration.
+
+| Route in run order | Scan | Entries inspected/frame | Lock µs/frame | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Full | 53,367 | 338.1 | 34.800 | 41.541 |
+| Forest | Filtered | 6,500 | 244.6 | 34.462 | 41.664 |
+| Room | Filtered | 5,751 | 102.4 | 35.992 | 32.706 |
+| Room | Full | 54,618 | 183.5 | 36.442 | 32.536 |
+| Forest | Filtered | 6,480 | 264.6 | 35.246 | 37.582 |
+| Forest | Full | 53,439 | 339.0 | 35.054 | 38.913 |
+| Room | Full | 53,483 | 181.2 | 36.265 | 32.333 |
+| Room | Filtered | 5,632 | 101.2 | 36.243 | 32.348 |
+
+The filter skipped 88–90% of candidate entries and shortened lock
+ownership in every pair. FPS fell in three pairs, with the largest
+drop at 0.450 FPS. We kept the reduction in registration work. These
+runs establish no overall frame rate gain. The installed runner stays
+unchanged.
+
+The diagnostic counting removals reused compiler feedback with 63
+control-flow mismatches and the paired build had 180. Translated bundles
+and the guest library matched the control. Across these ten runs all
+12,000 intervals exceeded 16.67 ms. Both checkpoint hashes passed.
+There were no double dispatches, skipped GPU operations, stale
+submissions or sync timeouts.
+
 ### Copying cached texture bindings into the draw
 
 The [approach and deck](#separating-the-forest-approach-from-the-deck)

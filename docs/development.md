@@ -919,6 +919,19 @@ Each row reports the number of changed objects and nanoseconds for
 divide by 256. Run `cargo test -p echora-runtime --lib an_invalidated_texture`
 to check matching objects, views and shared storage across two queues.
 
+## Timing descriptor registration
+
+Run the [eviction command](#timing-texture-binding-eviction) with the
+filter `descriptor_registration_cost`. The test keeps 512 bindings
+and uses an uninitialized pool to isolate the registration scan from
+descriptor storage. Each row reports the first slot ID and total
+nanoseconds for 4,096 registrations. Take the median of eight measured
+batches and divide by 4,096. Slot ranges starting at 512 are absent.
+Those starting at 4,096 collide with the cached slots. The range
+starting at zero evicts and reinserts each matching handle.
+Run `cargo test -p echora-runtime --lib registrations_evict_exact_slots`
+for texture and sampler updates across active and idle queues.
+
 ## Testing texture cache checks
 
 Run `cargo test -p echora-runtime --lib texture_sample` to check

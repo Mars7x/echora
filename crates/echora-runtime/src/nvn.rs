@@ -737,6 +737,57 @@ struct ResolvedBinding {
     texture: u64,
 }
 
+/// A queue's resolved handles. Each half of the bitmap tracks the low
+/// twelve bits of one descriptor kind. Collisions and removals can leave
+/// extra bits set, so a positive result always needs an exact check.
+#[derive(Debug, Default)]
+struct BindingMemo {
+    entries: FastMap<u64, ResolvedBinding>,
+    slots: Option<Box<[u64; 128]>>,
+}
+
+impl BindingMemo {
+    fn slot(id: u64, sampler: bool) -> (usize, u64) {
+        let word = ((id >> 6) & 63) as usize + usize::from(sampler) * 64;
+        (word, 1 << (id & 63))
+    }
+
+    fn insert(&mut self, handle: u64, entry: ResolvedBinding) -> Option<ResolvedBinding> {
+        let slots = self.slots.get_or_insert_with(|| Box::new([0; 128]));
+        for (word, bit) in [Self::slot(handle, false), Self::slot(handle >> 20, true)] {
+            slots[word] |= bit;
+        }
+        self.entries.insert(handle, entry)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        if let Some(slots) = &mut self.slots {
+            slots.fill(0);
+        }
+    }
+
+    fn evict_slot(&mut self, id: u32, sampler: bool) {
+        let id = u64::from(id);
+        let (word, bit) = Self::slot(id, sampler);
+        if self
+            .slots
+            .as_ref()
+            .is_none_or(|slots| slots[word] & bit == 0)
+        {
+            return;
+        }
+        self.entries.retain(|&handle, _| {
+            let named = if sampler {
+                handle >> 20 & 0xfff
+            } else {
+                handle & 0xf_ffff
+            };
+            named != id
+        });
+    }
+}
+
 type PoolListStamp = ((u64, u64, u64, u64), u64, u64, u64);
 
 #[derive(Debug)]
@@ -1048,12 +1099,12 @@ pub struct Nvn {
     /// draws share most handles, and resolving one walks several maps per
     /// draw. Registering a descriptor evicts the handles that name it.
     #[serde(skip)]
-    binding_memo: ((u64, u64, u64, u64), FastMap<u64, ResolvedBinding>),
+    binding_memo: ((u64, u64, u64, u64), BindingMemo),
     /// The other queues' memos, kept with their render state
     /// (`switch_render_queue`): their handles resolve through their own
     /// texture and sampler pools.
     #[serde(skip)]
-    queue_memos: HashMap<u64, ((u64, u64, u64, u64), FastMap<u64, ResolvedBinding>)>,
+    queue_memos: HashMap<u64, ((u64, u64, u64, u64), BindingMemo)>,
     /// Bumped whenever texture pool entries may change other than through
     /// the memo stamp and the stage's binds: a descriptor registration, a
     /// render queue switch (`pool_entry_cache`).
@@ -6162,17 +6213,9 @@ impl Nvn {
             entry,
             view,
         } = registration;
-        let keep = |handle: &u64, _: &mut ResolvedBinding| {
-            let named = if sampler.is_some() {
-                handle >> 20 & 0xfff
-            } else {
-                handle & 0xf_ffff
-            };
-            named != u64::from(id)
-        };
-        self.binding_memo.1.retain(keep);
+        self.binding_memo.1.evict_slot(id, sampler.is_some());
         for (_, memo) in self.queue_memos.values_mut() {
-            memo.retain(keep);
+            memo.evict_slot(id, sampler.is_some());
         }
         self.pool_inputs += 1;
         if let Some(sampler) = sampler {
