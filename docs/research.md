@@ -6264,6 +6264,48 @@ runner remains unchanged. Every one of 9,600 intervals exceeded 16.67 ms.
 Both checkpoint hashes matched and all runs recorded zero skipped GPU
 operations, stale submissions and sync timeouts.
 
+### Indexing texture descriptors in blocks
+
+The forest and room CPU profiles both showed samples in the texture
+descriptor lookup during draw setup. Within each pool we now group
+indices below 65,536 in blocks of 32. An absent block takes one
+directory pointer. A populated block costs 1,792 bytes on this host,
+even for one registration. Sparse low indices can therefore use more
+memory. Larger indices still use a hash table. Replacing a slot still
+records the previous descriptor for work submitted before the write.
+
+We timed ten passes per implementation on CPU 4. Each pass read the
+first argument of 4,194,304 registered descriptors using a repeated
+sequence of 65,536 multiplicatively shuffled indices. The sums matched.
+These medians exclude pool selection, registration and history checks.
+
+| Registrations | Index stride | Hash ns/read | Blocks ns/read |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 1 | 2.11 | 0.87 |
+| 4,096 | 13 | 1.89 | 1.39 |
+| 16,384 | 1 | 2.89 | 1.80 |
+| 4,096 | 32 | 1.86 | 1.85 |
+
+The Radeon comparison used the fresh build at `71c619ae` and a new
+host profile trained on both routes. Code and read-only data matched
+in all six translated bundles. Each row lists the control first in
+the timing columns. Run order refers to the build with blocks.
+
+| Route | Blocks ran | FPS | p95 ms | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | First | 33.932 → 34.810 | 43.187 → 40.678 | 21.871 → 22.011 |
+| Forest | Second | 34.207 → 34.551 | 38.338 → 43.403 | 22.277 → 21.772 |
+| Room | Second | 35.521 → 36.205 | 33.333 → 33.014 | 14.570 → 14.489 |
+| Room | First | 35.039 → 35.058 | 33.804 → 33.666 | 14.315 → 14.047 |
+
+The faster dense lookup and four positive FPS comparisons support
+keeping the change. The second room difference was negligible and
+forest p95 worsened in one pair. Host profiles and scheduling varied,
+so the full FPS differences cannot be attributed to lookup alone.
+All 9,600 intervals exceeded 16.67 ms. Both checkpoint hashes matched.
+All runs reported zero skipped GPU operations, stale submissions and
+sync timeouts. The installed runner remains unchanged.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

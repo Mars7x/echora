@@ -937,7 +937,7 @@ pub struct Nvn {
     views: BTreeMap<(u64, u32), Bag>,
     /// Texture and image registrations by pool and descriptor index.
     #[serde(skip)]
-    texture_descriptors: FastMap<u64, FastMap<u32, Args>>,
+    texture_descriptors: FastMap<u64, TextureDescriptors>,
     /// Older registrations still visible to submitted work and frame captures.
     #[serde(skip)]
     descriptor_history: FastMap<(u64, u32), Vec<PreviousDescriptor>>,
@@ -2377,6 +2377,36 @@ const CONTROL_MEMORY_PER_LIST: u64 = 16;
 const GPU_ADDRESS_BASE: u64 = 0x10_0000_0000;
 const GPU_ADDRESS_ALIGNMENT: u64 = 0x10000;
 const PROGRAM_STAGE_KEYS: [&str; 6] = ["Stage0", "Stage1", "Stage2", "Stage3", "Stage4", "Stage5"];
+
+/// Directly index common pool slots. Allocate only populated blocks and
+/// keep high indices in a map so the directory needs at most 2,048 slots.
+#[derive(Debug, Default)]
+struct TextureDescriptors {
+    blocks: Vec<Option<Box<[Option<Args>; 32]>>>,
+    high: FastMap<u32, Args>,
+}
+
+impl TextureDescriptors {
+    fn get(&self, id: u32) -> Option<&Args> {
+        if id > u16::MAX as u32 {
+            return self.high.get(&id);
+        }
+        let block = self.blocks.get(id as usize / 32)?.as_ref()?;
+        block[id as usize % 32].as_ref()
+    }
+
+    fn insert(&mut self, id: u32, entry: Args) -> Option<Args> {
+        if id > u16::MAX as u32 {
+            return self.high.insert(id, entry);
+        }
+        let index = id as usize / 32;
+        if index >= self.blocks.len() {
+            self.blocks.resize_with(index + 1, || None);
+        }
+        let block = self.blocks[index].get_or_insert_with(|| Box::new([None; 32]));
+        block[id as usize % 32].replace(entry)
+    }
+}
 
 /// Raw argument registers after the object pointer (X1..X4, V0..V1 low 64
 /// bits). Setters store them; matching getters return the first of each.
@@ -5911,7 +5941,7 @@ impl Nvn {
     }
 
     fn texture_descriptor(&self, pool: u64, id: u32) -> Option<&Args> {
-        self.texture_descriptors.get(&pool)?.get(&id)
+        self.texture_descriptors.get(&pool)?.get(id)
     }
 
     fn previous_descriptor(&self, pool: u64, id: u32) -> Option<&ReplacedRegistration> {
@@ -11119,6 +11149,23 @@ mod tests {
     use super::*;
 
     use echora_guest::memory::{Memory, READ, STATE_NORMAL, WRITE};
+
+    #[test]
+    fn texture_slots_preserve_holes_zero_entries_and_high_indices() {
+        let mut slots = TextureDescriptors::default();
+        for id in [0, 31, 32, 65535, 65536, u32::MAX] {
+            assert_eq!(slots.insert(id, Args::default()), None);
+            let mut entry = Args::default();
+            entry.x[0] = u64::from(id);
+            assert_eq!(slots.insert(id, entry), Some(Args::default()));
+        }
+        for id in [0, 31, 32, 65535, 65536, u32::MAX] {
+            assert_eq!(slots.get(id).unwrap().x[0], u64::from(id));
+        }
+        for id in [1, 33, 64, 65534, 65537] {
+            assert!(slots.get(id).is_none());
+        }
+    }
 
     #[test]
     fn replay_times_preserve_submicrosecond_calls_and_report_units() {
