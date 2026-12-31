@@ -330,7 +330,8 @@ read.
 | `ECHORA_SUBMIT_ITEMS=adaptive` | Opt in to [adaptive Vulkan batching](research.md#adaptive-vulkan-batching). Start at 100 and adjust between 100 and 128 based on how often batches reach the limit. |
 | `ECHORA_SUBMIT_ITEMS=N` | Change the maximum draws and dispatches per Vulkan submission. The default is 100 so the GPU can start processing work before the CPU finishes recording the frame. [Testing 128](research.md#testing-128-items-per-vulkan-submission) reduced forest replay time but increased room input waits. |
 | `ECHORA_REPLAY_INLINE=1` | Replay submitted GPU work on the submitting guest thread instead of a thread of its own. |
-| `ECHORA_REPLAY_CHUNK=N` | Let other threads access NVN state after at most N replayed commands. The default is 96. A waiting caller can take the lock after the first quarter of the chunk, rounded up. Zero disables this budget. |
+| `ECHORA_REPLAY_CHUNK=N` | Let other threads access NVN state after at most N replayed commands. The default is 96. By default a waiting caller can take the lock after the first quarter of the chunk, rounded up. Zero disables this budget. |
+| `ECHORA_REPLAY_HANDOVER=N` | For profiling, set the earliest handoff to a waiting caller independently of the [chunk limit](research.md#separating-the-replay-handoff-from-the-chunk-limit). Zero permits handoff after one command. Values at or above the limit disable early handoff. This has no effect when the budget or early handoff is disabled. |
 | `ECHORA_REPLAY_NO_HANDOVER=1` | Disable early handoff to waiting callers while keeping the chunk limit. Dependencies can still stop a replay. |
 | `ECHORA_CPU_INDIRECT=1` | Read indirect draw and dispatch arguments back on the CPU instead of letting the GPU read them (debugging). |
 | `ECHORA_PAGE_TABLE=0` | Give translated programs an empty GPU page table, so their global memory reads return zeros (debugging). The page table is on by default. |

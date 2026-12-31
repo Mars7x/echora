@@ -3762,6 +3762,13 @@ impl ReplayBudget {
         }
     }
 
+    /// Set the earliest handoff without changing the uncontended limit.
+    /// A pending caller must still allow at least one command to run.
+    fn with_handover_after(mut self, minimum: u32) -> Self {
+        self.handover_at = self.remaining.saturating_sub(minimum.max(1));
+        self
+    }
+
     #[inline]
     fn take(&mut self, waiters: &std::sync::atomic::AtomicUsize) -> bool {
         if self.remaining == 0
@@ -3784,7 +3791,14 @@ fn replay_chunk() -> Option<ReplayBudget> {
             .and_then(|value| value.parse().ok())
             .unwrap_or(96);
         let early = std::env::var_os("ECHORA_REPLAY_NO_HANDOVER").is_none();
-        (commands > 0).then(|| ReplayBudget::new(commands, early))
+        let mut budget = (commands > 0).then(|| ReplayBudget::new(commands, early))?;
+        if early
+            && let Ok(value) = std::env::var("ECHORA_REPLAY_HANDOVER")
+            && let Ok(minimum) = value.parse()
+        {
+            budget = budget.with_handover_after(minimum);
+        }
+        Some(budget)
     })
 }
 
@@ -6500,7 +6514,7 @@ impl Nvn {
             }
             // A replay in pieces (`replay_budget`) stops here when its piece
             // is done; `resume_replay` goes on from this item.
-            // Once it has run a quarter of its commands it also stops when
+            // After the minimum (a quarter by default) it also stops when
             // another thread waits for the NVN state (`NVN_WAITERS`): a
             // recording thread waits for a short piece, and the replay
             // still makes headway (stopping after every command starved
@@ -15782,6 +15796,24 @@ mod tests {
         assert_eq!(nvn.depth_mode(), 1);
         nvn.switch_render_queue(0x3000, &mut guest).unwrap();
         assert_eq!(nvn.depth_mode(), 0);
+    }
+
+    #[test]
+    fn replay_handover_minimum_keeps_the_idle_limit_and_makes_progress() {
+        use std::sync::atomic::AtomicUsize;
+        let waiting = AtomicUsize::new(1);
+        let idle = AtomicUsize::new(0);
+        for (minimum, expected) in [(0, 1), (8, 8), (24, 24), (96, 96), (u32::MAX, 96)] {
+            let mut budget = ReplayBudget::new(96, true).with_handover_after(minimum);
+            for _ in 0..expected {
+                assert!(budget.take(&waiting));
+            }
+            assert!(!budget.take(&waiting));
+            for _ in expected..96 {
+                assert!(budget.take(&idle));
+            }
+            assert!(!budget.take(&idle));
+        }
     }
 
     #[test]

@@ -7222,6 +7222,79 @@ requires exactly two ABI pushes.
 All 4,800 intervals exceeded 16.67 ms. Both save checksums matched.
 No run skipped GPU work, used stale submissions or timed out on sync.
 
+### Querying texture flags without waiting for replay
+
+In the [60-interval timelines](#guest-work-between-presents) we paired
+each worker's `nvn-lock-wait` span with its next NVN call. The workers
+called `nvnTextureGetFlags` 111 times per interval in the forest and
+111.3 in the room. Their combined waits before this getter averaged
+625 and 73 µs per interval respectively. These spans include tracing
+overhead and can overlap each other.
+
+A trial published the two return registers for flags with the texture's
+entry in the object registry. This let workers read the immutable value
+without waiting for the replay lock. Finalization removed the entry.
+A test checked unset flags, a duplicate initialization, a pending replay,
+a new texture at the same address and a different object at that address.
+
+We trained the changed runtime on both routes. All six translated
+libraries matched in code and read-only data. The controls recorded
+89,649 and 175,113 calls to the getter under the NVN lock. The trial
+handled them through the recorder, outside the locked call counts.
+Wait times below are ms per interval. Worker wait sums across threads.
+
+| Route | Build in run order | FPS | p95 ms | Worker NVN wait | Replay lock wait | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Registry | 35.022 | 38.398 | 4.809 | 2.391 | 21.827 |
+| Forest | Control | 35.722 | 39.523 | 5.112 | 2.222 | 21.309 |
+| Room | Control | 35.979 | 32.953 | 1.672 | 0.682 | 13.963 |
+| Room | Registry | 35.887 | 32.836 | 1.731 | 0.720 | 14.223 |
+
+Forest worker waits fell by 0.303 ms per interval. Replay lock wait
+and replay time rose on both routes, and neither route improved mean
+FPS. We dropped the extra registry state. Every measured interval
+exceeded 16.67 ms. No GPU operations were skipped and neither route
+reported stale submissions or sync timeouts. Both save checksums matched.
+
+### Separating the replay handoff from the chunk limit
+
+`ECHORA_REPLAY_HANDOVER=N` changes how soon replay can yield the NVN
+lock to another caller. It leaves the maximum piece length unchanged.
+We kept that maximum at 96 commands and used 100 items per GPU submission.
+The default minimum is 24 commands. Input dependencies can always stop
+replay sooner. The option is read once when the runtime builds the budget.
+
+We used one diagnostic binary for all ten runs. Its reused host profile
+gave 12 control-flow mismatch warnings. Code and read-only data in all
+six guest libraries matched the control. Compare rows within this table.
+Worker wait sums the time guest workers spent acquiring the NVN lock.
+Replay wait measures the replay thread acquiring that lock. The two
+columns use ms per interval and overlap other work.
+
+| Route in run order | Minimum | Pieces | Worker wait | Replay wait | Replay ms/frame | FPS | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 8 | 455,289 | 4.327 | 2.374 | 21.570 | 35.415 | 39.695 |
+| Forest | 24 | 340,224 | 5.015 | 2.230 | 20.844 | 35.869 | 37.788 |
+| Room | 24 | 424,596 | 1.665 | 0.688 | 13.631 | 35.940 | 32.462 |
+| Room | 8 | 475,935 | 1.532 | 0.679 | 13.732 | 35.989 | 33.071 |
+| Room | 48 | 392,271 | 1.829 | 0.625 | 13.514 | 37.002 | 32.224 |
+| Forest | 48 | 293,455 | 6.165 | 2.045 | 21.023 | 35.345 | 39.101 |
+| Room | 48 | 399,763 | 2.014 | 0.673 | 13.850 | 36.353 | 32.523 |
+| Room | 24 | 427,505 | 1.663 | 0.694 | 13.940 | 36.517 | 32.307 |
+| Forest | 24 | 343,974 | 5.038 | 2.242 | 21.080 | 35.848 | 37.375 |
+| Forest | 48 | 291,162 | 6.181 | 2.113 | 20.905 | 35.687 | 37.442 |
+
+Earlier handoff shortened worker waits on both routes but cost replay
+more pieces. Later handoff reduced replay lock waits at the expense of
+worker waits. The first room run at 48 drew 1,354,082 times versus
+1,374,995 at 24. Its FPS gain did not repeat when we reversed the room
+order. Both forest comparisons favored 24. We retained the default.
+
+All 12,000 intervals exceeded 16.67 ms. The first forest run recorded
+one CPU write waiting 3 ms for queued GPU reads. All others recorded
+none. There were no skipped GPU operations, stale submissions or sync
+timeouts. Both checkpoint hashes matched.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
