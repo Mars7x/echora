@@ -6763,6 +6763,57 @@ All 9,600 intervals exceeded 16.667 ms. No run reported duplicate
 dispatches, skipped GPU operations, stale submissions or sync timeouts.
 Both save checksums matched.
 
+### Contention on NVN object tables
+
+Foreground samples in the recorder showed repeated lookups with a
+56-byte table entry. We tested two independent changes against
+`d9477b79`. The first moved buffer debug labels to a separate map,
+kept the pool reference through initialization and inserted each range
+through a vacant entry. The second kept the original layout and used
+`parking_lot::RwLock` for the registry, command buffer map and property
+shards. It left individual command buffer locks and the replay lock alone.
+
+We ran the [buffer benchmark](development.md#timing-concurrent-buffer-calls)
+on CPUs 1–6 in alternating order with two warmup pairs and 16 measured
+pairs for each trial. Times are median ns per iteration across workers.
+The last column counts pairs where the trial took less time.
+
+| Trial | Workers | Control | Trial ns | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Smaller entry | 1 | 352.5 | 358 | 2 |
+| Smaller entry | 3 | 470 | 461 | 11 |
+| Smaller entry | 6 | 586 | 602 | 0 |
+| Table locks | 1 | 353.5 | 346 | 13 |
+| Table locks | 3 | 469.5 | 317 | 15 |
+| Table locks | 6 | 590.5 | 535.5 | 16 |
+
+Only the lock change advanced to gameplay. Both builds used compiler
+feedback from both routes. Code and read-only data matched in all six
+translated libraries. Each comparison shows control → trial.
+
+| Route | Batching | Trial ran | FPS | p95 ms |
+| --- | --- | --- | ---: | ---: |
+| Forest | Fixed | First | 34.279 → 34.793 | 44.728 → 38.882 |
+| Forest | Fixed | Second | 35.173 → 34.925 | 38.823 → 39.070 |
+| Room | Fixed | Second | 35.319 → 35.474 | 33.556 → 32.889 |
+| Room | Fixed | First | 35.223 → 35.719 | 33.167 → 33.245 |
+| Forest | Adaptive, sampled | First | 34.669 → 35.134 | 44.009 → 38.353 |
+| Room | Adaptive, sampled | Second | 35.690 → 34.913 | 33.193 → 33.566 |
+
+With adaptive batching we sampled guest threads 1 and 62–72. The
+share of samples at the return from the C library system call wrapper
+fell from 879/15,440 to 774/15,622 in the forest and from 1,822/31,204
+to 1,434/30,070 in the room. These samples do not establish
+the number of calls or elapsed wait time.
+
+The two faster full forest trials processed 41,061 and 27,928 fewer
+draws. Over the final 700 intervals the trial lost all three comparisons
+(37.378 → 36.947, 37.540 → 37.130 and 37.661 → 37.389 FPS). Room
+results varied. We kept the original locks and buffer layout. All
+14,400 intervals exceeded 16.667 ms. No run reported duplicate dispatches,
+skipped GPU operations, stale submissions or sync timeouts. Both save
+checksums matched.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
