@@ -214,6 +214,17 @@ if draws and draw_time is not None:
 replay = notes.get("stat: replay thread us")
 if replay is not None:
     print(f"GPU replay {replay / intervals / 1000:.3f} ms/frame (60 Hz budget {1000 / 60:.3f} ms)")
+sampled = notes.get("stat: replay sampled pieces", 0)
+if sampled:
+    cpu = notes["stat: replay cpu ns"] / intervals / 1e6
+    wall = notes["stat: replay sampled ns"] / intervals / 1e6
+    print(f"Replay CPU over {sampled:,} pieces {cpu:.3f} CPU, {wall:.3f} elapsed ms/frame")
+    switched = notes.get("stat: replay switched pieces", 0)
+    switched_wall = notes.get("stat: replay switched ns", 0) / intervals / 1e6
+    switched_cpu = notes.get("stat: replay switched cpu ns", 0) / intervals / 1e6
+    print(f"Replay context switches {notes['stat: replay voluntary switches']:,} voluntary, "
+          f"{notes['stat: replay involuntary switches']:,} involuntary across {switched:,} pieces "
+          f"({switched_cpu:.3f} CPU, {switched_wall:.3f} elapsed ms/frame)")
 hits = notes.get("stat: texture binding memo hits", 0)
 misses = notes.get("stat: texture binding memo misses", 0)
 if hits + misses:

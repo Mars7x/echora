@@ -7850,6 +7850,39 @@ Observer spans do not identify the waiting API. Tracing adds overhead,
 including a file write at the last present. These overlaps help explain
 why guest throughput alone is an unreliable predictor of frame rate.
 
+### CPU time inside replay pieces
+
+We sampled the dedicated worker on Linux with
+[`ECHORA_REPLAY_CPU=1`](development.md) and 100 items per submission.
+A first version differenced the user and system time counters in
+`getrusage`. They were too coarse for individual pieces. For example,
+the forest pieces with context switches appeared to consume 1.491 ms
+of CPU time in 0.598 ms/frame. We dropped those timings and kept
+only the switch counts from that interface in the revised probe.
+
+The thread CPU clock now brackets the elapsed timer. Its system call
+overhead can make total CPU time slightly higher than elapsed time.
+Every piece had successful readings. Times are ms/frame. The last two
+columns cover only pieces with at least one context switch.
+
+| Route | Pieces | CPU | Elapsed | Voluntary switches | Involuntary switches | Switched pieces | CPU | Elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 341,925 | 21.908 | 21.783 | 5,076 | 22 | 3,834 | 0.351 | 0.448 |
+| Room | 427,697 | 14.970 | 14.877 | 2,889 | 22 | 2,572 | 0.087 | 0.111 |
+
+Even the entire duration of the switched pieces is small compared
+with the 5.116 ms by which forest replay exceeded the 60 Hz budget.
+The worker also spent 2.700 and 0.889 ms/frame respectively acquiring
+the NVN lock outside these pieces. This favors reducing work inside
+replay over further changes to CPU placement.
+
+The revised probe reused compiler feedback with 284 control-flow
+mismatches. The translated libraries matched the control. The forest
+ran at 33.585 FPS and the room at 37.127 FPS with profiling overhead.
+Across both probes all 4,800 intervals exceeded 16.667 ms. Save
+hashes matched. There were no double dispatches, skipped GPU
+operations, stale submissions or sync timeouts.
+
 ### Reading command arguments ahead of replay
 
 The x86-64 runner stored each command in 176 bytes. The direct binding

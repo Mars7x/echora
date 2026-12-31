@@ -6444,6 +6444,28 @@ impl Nvn {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn note_replay_usage(
+        &mut self,
+        elapsed: std::time::Duration,
+        cpu_ns: u64,
+        voluntary: u64,
+        involuntary: u64,
+    ) {
+        if let Some(backend) = self.gpu.as_mut() {
+            backend.stat("stat: replay sampled pieces", 1);
+            backend.stat("stat: replay sampled ns", elapsed.as_nanos() as u64);
+            backend.stat("stat: replay cpu ns", cpu_ns);
+            backend.stat("stat: replay voluntary switches", voluntary);
+            backend.stat("stat: replay involuntary switches", involuntary);
+            if voluntary != 0 || involuntary != 0 {
+                backend.stat("stat: replay switched pieces", 1);
+                backend.stat("stat: replay switched ns", elapsed.as_nanos() as u64);
+                backend.stat("stat: replay switched cpu ns", cpu_ns);
+            }
+        }
+    }
+
     /// The replay thread ran a piece for `time`.
     pub fn note_replay_thread(&mut self, time: std::time::Duration) {
         self.replay_pieces = self.replay_pieces.wrapping_add(1);

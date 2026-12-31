@@ -329,6 +329,7 @@ read.
 | `ECHORA_DYNAMIC_UNIFORMS=0` | Use ordinary uniform descriptors for graphics. By default, graphics programs within the Vulkan device's dynamic uniform limit can reuse a descriptor set while changing uniform offsets. |
 | `ECHORA_SUBMIT_ITEMS=adaptive` | Opt in to [adaptive Vulkan batching](research.md#adaptive-vulkan-batching). Start at 100 and adjust between 100 and 128 based on how often batches reach the limit. |
 | `ECHORA_SUBMIT_ITEMS=N` | Change the maximum draws and dispatches per Vulkan submission. The default is 100 so the GPU can start processing work before the CPU finishes recording the frame. [Testing 128](research.md#testing-128-items-per-vulkan-submission) reduced forest replay time but increased room input waits. |
+| `ECHORA_REPLAY_CPU=1` | On Linux, compare thread CPU time with elapsed time inside [dedicated replay pieces](research.md#cpu-time-inside-replay-pieces). Adds four system calls per piece. |
 | `ECHORA_REPLAY_INLINE=1` | Replay submitted GPU work on the submitting guest thread instead of a thread of its own. |
 | `ECHORA_REPLAY_CHUNK=N` | Let other threads access NVN state after at most N replayed commands. The default is 96. By default a waiting caller can take the lock after the first quarter of the chunk, rounded up. Zero disables this budget. |
 | `ECHORA_REPLAY_HANDOVER=N` | For profiling, set the earliest handoff to a waiting caller independently of the [chunk limit](research.md#separating-the-replay-handoff-from-the-chunk-limit). Zero permits handoff after one command. Values at or above the limit disable early handoff. This has no effect when the budget or early handoff is disabled. |
@@ -1662,6 +1663,22 @@ Uniform reads and texture sources fall inside bindings. The renderer
 breakdown covers work inside the draw's renderer phase. Adding these
 nested measurements counts time twice. Leave timing and host sampling
 off for FPS comparisons.
+
+With `ECHORA_REPLAY_CPU=1` on Linux, check that the sampled piece
+count matches `Replay pieces`. The option samples
+`CLOCK_THREAD_CPUTIME_ID` around each piece and reads context switch
+counters with `getrusage(RUSAGE_THREAD)` outside the clock pair. Only
+pieces with four successful calls contribute. The CPU clock brackets
+the elapsed timer, so CPU time can slightly exceed elapsed time.
+A switch during instrumentation can land outside the elapsed timer.
+
+The second line isolates pieces with at least one context switch.
+Each contributes its full CPU and elapsed times once, even if several
+switches occurred. Subtract CPU from elapsed time to estimate time
+off CPU in those pieces. This cannot identify the cause of each
+switch. Both lines exclude waiting to acquire the NVN lock and
+waiting for GPU inputs outside it. Leave the option unset when
+comparing FPS.
 
 When the main guest thread differs from the busiest one, the presets
 also report its execution time, machine lock wait and instruction rate

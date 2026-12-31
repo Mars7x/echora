@@ -5627,6 +5627,36 @@ fn locked_nvn_call(name: &str) -> bool {
     )
 }
 
+/// Read context switch counts outside the clock pair. Linux can charge
+/// getrusage CPU time in bursts much longer than a replay piece.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn replay_switches() -> Option<[u64; 2]> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage writes a complete rusage on success.
+    let usage = unsafe {
+        if libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) != 0 {
+            return None;
+        }
+        usage.assume_init()
+    };
+    Some([usage.ru_nvcsw as u64, usage.ru_nivcsw as u64])
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn replay_cpu_ns() -> Option<u64> {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: clock_gettime initializes time on success.
+    let time = unsafe {
+        if libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr()) != 0 {
+            return None;
+        }
+        time.assume_init()
+    };
+    Some(time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64)
+}
+
 /// The replay thread: run the pieces of submitted work that NVN calls
 /// left (`Nvn::replay_paused`), a piece at a time with the NVN state
 /// locked, handing it to waiting calls between pieces, while guest threads
@@ -5635,6 +5665,8 @@ fn replay_thread(shared: &Shared, mut core: Core) {
     use std::sync::atomic::Ordering;
     let _watch = crate::fault::watch(&core);
     crate::fault::precise_timers();
+    #[cfg(target_os = "linux")]
+    let profile_cpu = crate::nvn::debug_var_os("ECHORA_REPLAY_CPU").is_some_and(|v| v == "1");
     let mut input_wait = None;
     while !shared.stop.load(Ordering::Acquire) {
         let asked = std::time::Instant::now();
@@ -5661,10 +5693,27 @@ fn replay_thread(shared: &Shared, mut core: Core) {
                 memory: crate::nvn::GuestMemory::View(&mut core.memory),
                 counter: Some(counter),
             };
+            #[cfg(target_os = "linux")]
+            let before = profile_cpu
+                .then(|| replay_switches().zip(replay_cpu_ns()))
+                .flatten();
             let started = std::time::Instant::now();
             let result = nvn.resume_replay(&mut guest);
             let waiting_on_inputs = nvn.replay_waiting_on_inputs();
-            nvn.note_replay_thread(started.elapsed());
+            let elapsed = started.elapsed();
+            #[cfg(target_os = "linux")]
+            if let Some(([v, i], cpu)) = before
+                && let Some(used) = replay_cpu_ns().and_then(|end| end.checked_sub(cpu))
+                && let Some([voluntary, involuntary]) = replay_switches()
+            {
+                nvn.note_replay_usage(
+                    elapsed,
+                    used,
+                    voluntary.saturating_sub(v),
+                    involuntary.saturating_sub(i),
+                );
+            }
+            nvn.note_replay_thread(elapsed);
             crate::timeline::span(u64::MAX, "replay", started, std::time::Instant::now());
             if let Err(trap) = result {
                 shared.fail_replay(trap);

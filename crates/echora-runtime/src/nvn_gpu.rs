@@ -23644,6 +23644,21 @@ mod pool_tests {
         assert_eq!(notes["stat: replay thread us"], 4);
         assert_eq!(notes["stat: replay thread us waiting for the lock"], 2);
         assert_eq!(notes["stat: replay thread ns waiting for inputs"], 2100);
+        #[cfg(target_os = "linux")]
+        {
+            use std::time::Duration;
+            nvn.note_replay_usage(Duration::from_nanos(1_400), 1_420, 0, 0);
+            nvn.note_replay_usage(Duration::from_nanos(8_500), 3_030, 2, 1);
+            let notes = nvn.gpu.as_ref().unwrap().notes_with_stats();
+            assert_eq!(notes["stat: replay sampled pieces"], 2);
+            assert_eq!(notes["stat: replay sampled ns"], 9_900);
+            assert_eq!(notes["stat: replay cpu ns"], 4_450);
+            assert_eq!(notes["stat: replay voluntary switches"], 2);
+            assert_eq!(notes["stat: replay involuntary switches"], 1);
+            assert_eq!(notes["stat: replay switched pieces"], 1);
+            assert_eq!(notes["stat: replay switched ns"], 8_500);
+            assert_eq!(notes["stat: replay switched cpu ns"], 3_030);
+        }
         nvn.reset_gpu_stats();
         nvn.gpu
             .as_mut()
@@ -23670,6 +23685,8 @@ mod pool_tests {
         assert_eq!(notes["stat: replay thread us"], 0);
         assert_eq!(notes["stat: replay thread us waiting for the lock"], 0);
         assert!(!notes.contains_key("stat: replay thread ns waiting for inputs"));
+        assert!(!notes.contains_key("stat: replay sampled pieces"));
+        assert!(!notes.contains_key("stat: replay switched ns"));
         assert_eq!(nvn.replay_pieces, 4);
     }
 
