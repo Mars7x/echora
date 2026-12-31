@@ -6798,6 +6798,48 @@ All 9,600 intervals exceeded 16.667 ms. No run reported duplicate
 dispatches, skipped GPU operations, stale submissions or sync timeouts.
 Both save checksums matched.
 
+### Caching the record filter and grouping command reads
+
+The recorder checks `ECHORA_RECORD_LOG` before taking the register-only
+path. In this trial each thread remembered the filter across command
+buffers until a replay override changed the debug generation.
+A non-Unicode setting still selected full capture. For viewports,
+scissors, depth ranges, colors and copy regions we read adjacent words
+together when they fit on one page. Across pages the original word
+reads preserved the address of the first fault.
+
+We alternated optimized test binaries on CPU 4, discarded two warmup
+pairs and took the median of 16 pairs. Caching the filter alone slowed
+the [array batch](development.md#timing-register-command-recording)
+from 5.303 to 5.732 ms. With grouped reads as well, the following
+workloads improved in all 16 pairs. Each batch contains 65,536 calls.
+
+| Workload | Control | Combined | Time saved |
+| --- | ---: | ---: | ---: |
+| Registers | 1.842 ms | 1.789 ms | 2.9% |
+| Counters and state | 1.835 ms | 1.778 ms | 3.1% |
+| Arrays | 5.315 ms | 4.776 ms | 10.1% |
+| One short recording | 448 ns | 440 ns | 1.8% |
+
+We trained each host build on both routes, kept the same translated
+libraries and used 100 items per submission. The second pair reversed
+the order on each route. Each cell shows control → trial.
+
+| Route and pair | FPS | p95 frame ms | Main guest ms/frame | Replay ms/frame |
+| --- | ---: | ---: | ---: | ---: |
+| Forest 1 | 36.044 → 36.392 | 37.525 → 37.285 | 10.776 → 9.962 | 21.133 → 20.580 |
+| Forest 2 | 36.031 → 36.423 | 37.404 → 36.641 | 10.387 → 10.271 | 20.857 → 20.716 |
+| Room 1 | 36.764 → 35.804 | 31.663 → 32.700 | 8.294 → 8.779 | 14.113 → 13.539 |
+| Room 2 | 36.509 → 35.991 | 32.162 → 32.517 | 8.326 → 8.570 | 13.929 → 13.593 |
+
+The checkpoint checksums matched. All 9,600 measured intervals exceeded
+16.667 ms. No GPU operations were skipped and there were no stale
+submissions or sync timeouts. Replay was faster in each comparison,
+but room main thread time and p95 frame time rose in both orders.
+These runs cannot separate code layout and compiler feedback effects
+from the recorder changes. We kept the array benchmark and left the
+runtime unchanged.
+
 ### Contention on NVN object tables
 
 Foreground samples in the recorder showed repeated lookups with a

@@ -17991,6 +17991,11 @@ mod tests {
         nvn.initialize(device, "Device", BTreeMap::new()).unwrap();
         let recorder = nvn.recorder();
         let mut memory = Memory::new(1 << 39);
+        let data = 0x4000;
+        memory
+            .map(data, 4096, READ | WRITE, STATE_NORMAL, "viewport")
+            .unwrap();
+        memory.write_u32(data, 123).unwrap();
         let mut cpu = Cpu::default();
         let mut core = Guest {
             cpu: &mut cpu,
@@ -18038,7 +18043,24 @@ mod tests {
                     "nvnCommandBufferSetDepthRange",
                 ],
             ),
+            (
+                "array",
+                [
+                    "nvnCommandBufferSetViewports",
+                    "nvnCommandBufferSetScissors",
+                    "nvnCommandBufferSetDepthRanges",
+                    "nvnCommandBufferSetScissors",
+                    "nvnCommandBufferSetViewports",
+                    "nvnCommandBufferSetScissors",
+                    "nvnCommandBufferSetDepthRanges",
+                    "nvnCommandBufferSetScissors",
+                ],
+            ),
         ] {
+            if label == "array" {
+                core.cpu.regs[2] = 1;
+                core.cpu.regs[3] = data;
+            }
             let calls = calls.map(|name| (name, RecordedCall::classify(name).unwrap()));
             let entry = read_shared(&recorder.command_buffers)[&buffer].clone();
             let mut samples = Vec::new();
@@ -18056,6 +18078,10 @@ mod tests {
                 let recording = object.recording.as_mut().unwrap();
                 assert_eq!(recording.commands.len(), 65536);
                 assert_eq!(recording.commands.last().unwrap().x[1], 8191);
+                if label == "array" {
+                    assert_eq!(recording.commands[0].captured, [123, 0, 0, 0]);
+                    assert_eq!(recording.commands[2].captured, [123, 0]);
+                }
                 if pass > 1 {
                     samples.push(elapsed.as_nanos());
                 }
