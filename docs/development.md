@@ -524,6 +524,15 @@ With `clear true` it clears each request flag before the next decision.
 For correctness run `cargo test -p echora-runtime --lib preemption_targets_only`
 with default placement and again with `ECHORA_CORE_MAP=2,2,1,0,3,4`.
 
+For [runnable thread selection](research.md#selecting-the-next-runnable-thread),
+replace the filter above with `runnable_thread_selection_cost`. Each
+`select` line gives the worker count, waiting thread affinity mask
+and median nanoseconds for 50,000 choices. Each decision checks which
+thread wins. With default placement, run
+`cargo test -p echora-runtime --lib single_core_selection_matches_grouped_order`
+to compare direct and grouped selection on all six cores across priority,
+affinity, exclusion, spin backoff and round-robin positions.
+
 ## Timing repeated streaming packets
 
 Run the [buffer benchmark](#timing-concurrent-buffer-calls) command

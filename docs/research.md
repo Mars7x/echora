@@ -1204,6 +1204,82 @@ The original path won every round. We kept it. The synthetic test
 reuses a resident destination on one core. It excludes guest scheduling
 and scratch remapping, so its timings cannot replace gameplay profiles.
 
+### Selecting the next runnable thread
+
+We tried the existing `ECHORA_NO_TIMESLICE=1` diagnostic, which can
+keep the current thread when another candidate has equal priority.
+We enabled `ECHORA_PROFILE_CORE_QUERY=1` in both modes. The table
+counts thread 85's processor queries and subsequent handoffs, including
+the subset where no preemption request was pending.
+
+| Route | Time slicing | Queries | Handoffs | Without request | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Room | Diagnostic | 784,226 | 35,830 | 17,403 | 36.144 | 32.296 |
+| Room | Normal | 777,302 | 34,018 | 16,032 | 36.743 | 31.902 |
+| Forest | Normal | 363,568 | 31,202 | 17,925 | 35.339 | 37.822 |
+| Forest | Diagnostic | 367,040 | 33,096 | 19,592 | 34.942 | 37.663 |
+
+We kept normal time slicing. The diagnostic lost average FPS on
+both routes and still handed off thousands of times without a request.
+The runs used the [descriptor registration trial](#skipping-unrelated-descriptor-registrations)
+with its filter enabled, 100 items per submission and 180 control-flow
+mismatches against reused compiler feedback. All 4,800 intervals missed
+the 60 Hz budget. Both checkpoint hashes passed, with no double dispatches,
+skipped GPU operations, stale submissions or sync timeouts.
+
+The scheduler now computes the worker's guest core mask once for the
+candidate scan. When exactly one core is assigned and no guest holds
+a core with dispatch disabled, it can rank eligible threads directly.
+Folded cores, holds and placement overrides that merge scheduling groups
+still use the general selection logic. Both paths rank by priority,
+spin backoff and round-robin thread ID. Processor queries still reach
+the scheduler.
+
+We ran the [selection benchmark](development.md#testing-worker-scheduling)
+on CPU 4. For each of 16 alternating pairs after two warmup pairs, each
+process took the median of 11 batches of 50,000 decisions. Values below
+are median nanoseconds per decision. The waiting thread can run on
+core zero (mask 1), core one (2) or any application core (63).
+With one worker both cores belong to the same worker.
+
+| Workers | Mask | Previous ns | New ns | Faster pairs |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 89.98 | 84.96 | 16/16 |
+| 1 | 2 | 89.31 | 87.58 | 15/16 |
+| 1 | 63 | 89.94 | 84.77 | 16/16 |
+| 3 | 1 | 89.25 | 85.40 | 16/16 |
+| 3 | 2 | 81.09 | 77.77 | 16/16 |
+| 3 | 63 | 89.19 | 85.40 | 16/16 |
+| 6 | 1 | 88.58 | 62.82 | 16/16 |
+| 6 | 2 | 82.88 | 55.55 | 16/16 |
+| 6 | 63 | 88.41 | 62.66 | 16/16 |
+
+The regression compares the direct and grouped paths on six workers
+with 64 masks, three priorities, three previous threads, four exclusions
+and two backoff states (27,648 decisions). Wakeup tests also passed
+with one-core, any-core, split-thread and remapped placement.
+
+For gameplay both modes used the same private executable and reused
+the worker mask. Only the direct path was switched on and off. We
+kept normal time slicing, processor query profiling and 100 items per
+submission. The lock column gives mean machine lock ownership per
+thread 85 processor query, including scheduling.
+
+| Route | Selector | Queries | Lock ns/query | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Grouped | 374,480 | 583.34 | 35.044 | 39.595 |
+| Forest | Direct | 361,584 | 543.97 | 34.940 | 38.251 |
+| Room | Direct | 778,578 | 471.55 | 36.117 | 32.662 |
+| Room | Grouped | 781,257 | 502.18 | 36.093 | 32.302 |
+
+The direct path shortened average lock ownership per query by 6–7%
+in both routes. The FPS differences were small and opposite in sign.
+The compiler reported 186 control-flow mismatches with reused profile
+data. All six translated bundles and the guest library matched the
+control. Both checkpoint hashes passed. All 4,800 intervals exceeded
+16.67 ms. We saw zero double dispatches, skipped GPU operations,
+stale submissions or sync timeouts. The installed runner is unchanged.
+
 ### Selecting workers for preemption
 
 An ordinary forest run with [host feedback](#host-feedback-after-queue-changes)

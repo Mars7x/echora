@@ -1900,6 +1900,7 @@ impl Machine {
     fn for_each_schedulable(
         &self,
         exclude: Option<u64>,
+        cores: u64,
         mut visit: impl FnMut(u64, u8, u8) -> bool,
     ) {
         // With several workers each runs a fixed set of the application
@@ -1913,7 +1914,6 @@ impl Machine {
         // ECHORA_PARALLEL_THREADS=ID,... (diagnostic): only those threads
         // run on worker 1, all others on worker 0.
         let (any_core, _, one_core, split) = Self::scheduler_flags();
-        let worker_cores = self.worker_core.map(|core| self.worker_guest_cores(core));
         let allowed = |id: u64, mask: u64| -> bool {
             if *one_core {
                 return self.worker_core.is_none_or(|core| core == 0);
@@ -1921,17 +1921,14 @@ impl Machine {
             if let (Some(list), Some(worker)) = (split, self.worker_core) {
                 return list.contains(&id) == (worker == 1);
             }
-            let Some(cores) = worker_cores.filter(|_| !any_core) else {
-                return true;
-            };
-            mask & APPLICATION_CORES == 0 || mask & cores != 0
+            self.worker_core.is_none()
+                || *any_core
+                || mask & APPLICATION_CORES == 0
+                || mask & cores != 0
         };
         // A worker serving several guest cores runs each core's best
         // priority in turn (see `next_runnable_thread`); the diagnostics
         // above keep one group.
-        let cores = worker_cores
-            .filter(|_| !any_core && !one_core && split.is_none())
-            .unwrap_or(0);
         let folded = cores.count_ones() > 1;
         // A thread holding a core (dispatch disabled) runs only there, and
         // nothing else runs on a core held by a runnable holder.
@@ -2010,6 +2007,53 @@ impl Machine {
         // (W=6) every thread shares the worker's core and this is strict
         // priority as before.
         let cores = self.scheduled_guest_cores();
+        // A single guest core has one scheduling group. With no holds,
+        // affinity and the running set decide eligibility directly.
+        // Diagnostics which override affinity have a zero core mask.
+        if cores.is_power_of_two() && self.core_hold.iter().all(Option::is_none) {
+            return self
+                .runnable_threads()
+                .filter(|(id, scheduling)| {
+                    let mask = scheduling.affinity_mask & APPLICATION_CORES;
+                    (mask == 0 || mask & cores != 0)
+                        && exclude != Some(*id)
+                        && !self.running.contains(&Some(*id))
+                })
+                .map(|(id, scheduling)| {
+                    self.run_order(id, scheduling.priority, after, use_priority)
+                })
+                .min()
+                .map(|(_, _, _, id)| id);
+        }
+        self.next_grouped_thread(after, exclude, cores, use_priority)
+    }
+
+    fn run_order(
+        &self,
+        id: u64,
+        priority: u8,
+        previous: u64,
+        use_priority: bool,
+    ) -> (u8, bool, bool, u64) {
+        let spinning = self
+            .spin_backoff
+            .get(&id)
+            .is_some_and(|until| *until > self.core.steps);
+        (
+            if use_priority { priority } else { 0 },
+            spinning,
+            id <= previous,
+            id,
+        )
+    }
+
+    fn next_grouped_thread(
+        &self,
+        after: u64,
+        exclude: Option<u64>,
+        cores: u64,
+        use_priority: bool,
+    ) -> Option<u64> {
         let start = match self.worker_core {
             Some(worker) if cores.count_ones() > 1 => self
                 .core_hold
@@ -2024,19 +2068,14 @@ impl Machine {
         // Within each core: priority, non-spinning first, then the first
         // thread after its previous thread, wrapping in ID order.
         let mut best = [None; APPLICATION_CORE_COUNT];
-        self.for_each_schedulable(exclude, |id, core, priority| {
+        self.for_each_schedulable(exclude, cores, |id, core, priority| {
             let index = usize::from(core);
             let previous = if core == start {
                 after
             } else {
                 self.core_last_thread[index]
             };
-            let spinning = self
-                .spin_backoff
-                .get(&id)
-                .is_some_and(|until| *until > self.core.steps);
-            let priority = if use_priority { priority } else { 0 };
-            let candidate = (priority, spinning, id <= previous, id);
+            let candidate = self.run_order(id, priority, previous, use_priority);
             let slot = &mut best[index];
             *slot = Some(slot.map_or(candidate, |old| candidate.min(old)));
             true
@@ -2324,7 +2363,7 @@ impl Machine {
             let exclude = self.keeps_running.filter(|&id| id == current);
             // Whether next_runnable_thread would find one: any will do.
             let mut found = false;
-            self.for_each_schedulable(exclude, |_, _, _| {
+            self.for_each_schedulable(exclude, self.scheduled_guest_cores(), |_, _, _| {
                 found = true;
                 false
             });
@@ -7542,6 +7581,70 @@ mod tests {
                     }
                     assert_eq!(m.preemptions - before, count);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn single_core_selection_matches_grouped_order() {
+        let (mut m, waiting) = busy_workers(APPLICATION_CORE_COUNT);
+        let current = m.current_thread_id();
+        m.main_thread_affinity = (-1, APPLICATION_CORES);
+        let other = mutex_test_child(&mut m, 28, true);
+        let other = m.real_thread_id_for_handle(other).unwrap();
+        m.threads
+            .set_affinity(other, -1, APPLICATION_CORES)
+            .unwrap();
+        for worker in 0..APPLICATION_CORE_COUNT {
+            m.worker_core = Some(worker as u8);
+            let cores = m.scheduled_guest_cores();
+            assert_eq!(cores, 1 << worker);
+            for mask in 1..=APPLICATION_CORES + 1 {
+                m.threads.set_affinity(waiting, -1, mask).unwrap();
+                for priority in [27, 28, 29] {
+                    m.main_thread_effective_priority = priority;
+                    for after in [current, waiting, other] {
+                        for exclude in [None, Some(current), Some(waiting), Some(other)] {
+                            for until in [m.core.steps, m.core.steps + 1] {
+                                m.spin_backoff.insert(waiting, until);
+                                assert_eq!(
+                                    m.next_runnable_thread(after, exclude),
+                                    m.next_grouped_thread(after, exclude, cores, true),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual runnable thread selection benchmark"]
+    fn runnable_thread_selection_cost() {
+        for workers in [1, 3, APPLICATION_CORE_COUNT] {
+            let (mut m, waiting) = busy_workers(workers);
+            m.main_thread_affinity = (0, 1);
+            m.main_thread_effective_priority = 28;
+            let current = m.current_thread_id();
+            for mask in [1, 2, APPLICATION_CORES] {
+                m.threads.set_affinity(waiting, -1, mask).unwrap();
+                let expected = if mask == 2 && workers > 1 {
+                    current
+                } else {
+                    waiting
+                };
+                let mut times = Vec::new();
+                for _ in 0..11 {
+                    let start = std::time::Instant::now();
+                    for _ in 0..50_000 {
+                        let selected = std::hint::black_box(&m).next_runnable_thread(current, None);
+                        assert_eq!(selected, Some(expected));
+                    }
+                    times.push(start.elapsed().as_nanos());
+                }
+                times.sort_unstable();
+                println!("select {workers} {mask} {}", times[5]);
             }
         }
     }
