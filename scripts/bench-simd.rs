@@ -5,18 +5,20 @@ use echora_guest_shared::{
     cpu::Cpu,
     memory::{Memory, READ, STATE_NORMAL, WRITE},
     simd::{
-        FpSize, VecFpUnaryOp, VecIntOp::*, load_replicate, transfer_multiple, vec_fp_unary, vec_int,
+        FpSize, VecFpUnaryOp, VecIntOp::*, VecLongOp, VecUnaryOp, load_replicate,
+        transfer_multiple, vec_fp_unary, vec_int, vec_long, vec_unary,
     },
 };
 use std::time::Instant;
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some("integer") => integer(),
         Some("words") => words(),
         Some("transfers") => transfers(),
         Some("replicate") => replicate(),
         Some("roots") => roots(),
-        _ => panic!("expected words, transfers, replicate or roots"),
+        _ => panic!("expected integer, words, transfers, replicate or roots"),
     }
 }
 
@@ -138,6 +140,50 @@ fn replicate() {
                 }
                 println!("{regs}-{bits}-{q} {} {sum}", start.elapsed().as_nanos());
             }
+        }
+    }
+}
+
+fn integer() {
+    use VecUnaryOp::*;
+    let mut cpu = Cpu::default();
+    let mut value = 0x8000_0000_7fff_ffff_0000_0000_ffff_ffff_u128;
+    for r in 1..32 {
+        cpu.vectors[r] = value;
+        value = value.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+    }
+    for op in [
+        Not, CmEqZero, CmGeZero, CmGtZero, CmLeZero, CmLtZero, Rev64, Clz,
+    ] {
+        let bits = if op == Not { 8 } else { 32 };
+        for q in [false, true] {
+            let mut sum = 0u128;
+            let start = Instant::now();
+            for i in 0..500_000 {
+                vec_unary(&mut cpu, op, bits, q, false, 0, 1 + (i % 31) as u8);
+                sum = sum.wrapping_add(cpu.vectors[0]);
+            }
+            println!("{op:?}-{q} {} {sum}", start.elapsed().as_nanos());
+        }
+    }
+    for signed in [true, false] {
+        for upper in [false, true] {
+            let mut sum = 0u128;
+            let start = Instant::now();
+            for i in 0..500_000 {
+                vec_long(
+                    &mut cpu,
+                    VecLongOp::Addw,
+                    signed,
+                    16,
+                    upper,
+                    0,
+                    1 + (i % 31) as u8,
+                    1 + ((i / 31) % 31) as u8,
+                );
+                sum = sum.wrapping_add(cpu.vectors[0]);
+            }
+            println!("Addw-{signed}-{upper} {} {sum}", start.elapsed().as_nanos());
         }
     }
 }

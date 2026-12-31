@@ -2944,6 +2944,32 @@ fn leading_zeros_lane(value: u64, bits: u32) -> u64 {
 pub fn vec_unary(cpu: &mut Cpu, op: VecUnaryOp, bits: u8, q: bool, scalar: bool, rd: u8, rn: u8) {
     let bits = u32::from(bits);
     let n = cpu.vectors[rn as usize];
+    let packed = match (op, bits) {
+        (VecUnaryOp::Not, _) => Some(!n),
+        (VecUnaryOp::CmEqZero, 32) => compare_words(VecIntOp::CmEq, n, 0),
+        (VecUnaryOp::CmGeZero, 32) => compare_words(VecIntOp::CmGe, n, 0),
+        (VecUnaryOp::CmGtZero, 32) => compare_words(VecIntOp::CmGt, n, 0),
+        (VecUnaryOp::CmLeZero, 32) => compare_words(VecIntOp::CmGe, 0, n),
+        (VecUnaryOp::CmLtZero, 32) => compare_words(VecIntOp::CmGt, 0, n),
+        (VecUnaryOp::Clz, 32) => {
+            let mut words = n.to_le_bytes();
+            for word in words.as_chunks_mut::<4>().0 {
+                *word = u32::from_le_bytes(*word).leading_zeros().to_le_bytes();
+            }
+            Some(u128::from_le_bytes(words))
+        }
+        (VecUnaryOp::Rev64, 32) => {
+            let lo = (n as u64).rotate_left(32);
+            let hi = ((n >> 64) as u64).rotate_left(32);
+            Some(u128::from(lo) | (u128::from(hi) << 64))
+        }
+        _ => None,
+    };
+    let result = packed.unwrap_or_else(|| unary_lanes(op, bits, q, scalar, n));
+    cpu.vectors[rd as usize] = finish_vector(result, bits, q, scalar);
+}
+
+fn unary_lanes(op: VecUnaryOp, bits: u32, q: bool, scalar: bool, n: u128) -> u128 {
     let mask = lane_mask(bits);
     let count = lane_count(bits, q, scalar);
     let mut result = 0u128;
@@ -2979,7 +3005,7 @@ pub fn vec_unary(cpu: &mut Cpu, op: VecUnaryOp, bits: u8, q: bool, scalar: bool,
         };
         set_lane(&mut result, bits, lane, value & mask);
     }
-    cpu.vectors[rd as usize] = finish_vector(result, bits, q, scalar);
+    result
 }
 
 /// Powers of two for fixed-point conversions are normal and exact in f64
@@ -3512,6 +3538,27 @@ pub fn vec_long(
     rm: u8,
 ) {
     let (n, m) = (cpu.vectors[rn as usize], cpu.vectors[rm as usize]);
+    if op == VecLongOp::Addw && bits == 16 {
+        // ADDW2 selects the upper half only for the narrow operand.
+        let half = if upper { (m >> 64) as u64 } else { m as u64 };
+        let narrow = half.to_le_bytes();
+        let mut wide = n.to_le_bytes();
+        for (a, b) in wide
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(narrow.as_chunks::<2>().0)
+        {
+            let addend = if signed {
+                i32::from(i16::from_le_bytes(*b)) as u32
+            } else {
+                u32::from(u16::from_le_bytes(*b))
+            };
+            *a = u32::from_le_bytes(*a).wrapping_add(addend).to_le_bytes();
+        }
+        cpu.vectors[rd as usize] = u128::from_le_bytes(wide);
+        return;
+    }
     let bits = u32::from(bits);
     vec_long_values(cpu, op, signed, bits, upper, rd, n, |lane| {
         get_lane(m, bits, lane)
@@ -4503,6 +4550,62 @@ mod vector_tests {
             .iter()
             .enumerate()
             .fold(0, |acc, (i, &v)| acc | (u128::from(v) << (32 * i)))
+    }
+
+    #[test]
+    fn integer_shortcuts_match_lanes_with_aliases_and_wrapping() {
+        let mut n = lanes32([0, u32::MAX, i32::MIN as u32, i32::MAX as u32]);
+        for _ in 0..256 {
+            let m = n.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            let mut cpu = Cpu {
+                fpsr: FPSR_QC,
+                ..Default::default()
+            };
+            cpu.vectors[1] = n;
+            cpu.vectors[2] = m;
+            for (op, bits) in [
+                (VecUnaryOp::Not, 8),
+                (VecUnaryOp::CmEqZero, 32),
+                (VecUnaryOp::CmGeZero, 32),
+                (VecUnaryOp::CmGtZero, 32),
+                (VecUnaryOp::CmLeZero, 32),
+                (VecUnaryOp::CmLtZero, 32),
+                (VecUnaryOp::Clz, 32),
+                (VecUnaryOp::Rev64, 32),
+            ] {
+                for (q, scalar) in [(true, false), (false, false), (true, true)] {
+                    let expected = unary_lanes(op, bits, q, scalar, n);
+                    for rd in [0, 1] {
+                        let mut actual = cpu.clone();
+                        vec_unary(&mut actual, op, bits as u8, q, scalar, rd, 1);
+                        assert_eq!(actual.vectors[rd as usize], expected);
+                        assert_eq!(actual.fpsr, cpu.fpsr);
+                    }
+                }
+            }
+            for signed in [true, false] {
+                for upper in [true, false] {
+                    for rd in [0, 1, 2] {
+                        let mut actual = cpu.clone();
+                        let mut expected = cpu.clone();
+                        vec_long_values(
+                            &mut expected,
+                            VecLongOp::Addw,
+                            signed,
+                            16,
+                            upper,
+                            rd,
+                            n,
+                            |lane| get_lane(m, 16, lane),
+                        );
+                        vec_long(&mut actual, VecLongOp::Addw, signed, 16, upper, rd, 1, 2);
+                        assert_eq!(actual.vectors, expected.vectors);
+                        assert_eq!(actual.fpsr, cpu.fpsr);
+                    }
+                }
+            }
+            n = m;
+        }
     }
 
     #[test]

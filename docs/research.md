@@ -6881,6 +6881,57 @@ exceeded 16.667 ms. No run reported duplicate dispatches, skipped GPU
 operations, stale submissions or sync timeouts. Both save checksums
 matched.
 
+### Integer vector operations on words
+
+We sampled every 4,093rd call per worker to eight shared helpers.
+The forest and room windows contained 869 and 2,295 samples of byte
+inversion, 933 and 2,122 of four-word equality against zero and 692
+and 3,587 of UADDW with low halfword inputs. These counts describe
+call frequency. Different operations can take very different times.
+
+The trial inverted a register at once, reused the word comparisons
+with a zero operand and rotated the words within each 64-bit half for
+REV64. It extended four halfwords for ADDW and wrapped the additions
+at 32 bits. ADDW2 selects the upper half of the narrow operand only.
+An initial version slowed the two-word CLZ benchmark from 10.81 to
+11.56 ns, so the next version also counted leading zeros at fixed
+word offsets.
+
+The [integer benchmark](development.md#timing-shared-vector-operations)
+used CPU 4 and alternating order. After two warmup pairs all 20 cases
+matched checksums and favored the revised version in all 12 pairs.
+Selected median times include the loop and checksum.
+
+| Operation | Vector bits | Control ns/call | Trial ns/call |
+| --- | ---: | ---: | ---: |
+| NOT | 128 | 47.72 | 4.29 |
+| CMEQ against zero | 128 | 16.75 | 5.58 |
+| REV64 on words | 64 | 13.76 | 4.63 |
+| CLZ on words | 64 | 10.82 | 5.74 |
+| UADDW | 128 | 23.31 | 6.48 |
+| SADDW2 | 128 | 24.11 | 6.40 |
+
+The runner and all six translated libraries matched by hash. Only
+the guest shared library changed. Each cell shows `cd7607e5` → trial.
+Foreground time sums guest execution on threads 1 and 62–72. Their
+work can overlap.
+
+| Route | Trial ran | FPS | p95 ms | Foreground ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | First | 35.057 → 35.326 | 37.976 → 37.815 | 73.541 → 73.277 |
+| Room | Second | 35.846 → 35.828 | 32.876 → 33.163 | 70.192 → 69.423 |
+| Forest | Second | 35.233 → 35.318 | 39.322 → 40.506 | 73.202 → 73.362 |
+| Room | First | 35.571 → 36.163 | 33.039 → 32.739 | 70.194 → 68.374 |
+
+We kept the revised version for the consistent operation timings,
+lower room foreground time and small forest throughput gains. The
+last 700 forest intervals improved from 37.271 to 37.574 FPS and
+from 37.665 to 37.883 FPS. Room FPS was essentially tied in the
+first pair and improved in the second. Frame time at p95 varied on
+both routes. All 9,600 intervals exceeded 16.667 ms. No run reported
+duplicate dispatches, skipped GPU operations, stale submissions or
+sync timeouts. Both save checksums matched.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
