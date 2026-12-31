@@ -36,7 +36,7 @@ import json, os, sys
 keys = os.environ["ECHORA_AUTO_KEYS"].split(",")
 start = int(os.environ["ECHORA_PROFILE_FROM"])
 stop = int(os.environ["ECHORA_STOP_PRESENT"])
-assert stop == {4000: 5600, 6300: 7100, 3800: 4600}[start]
+assert (start, stop) in [(4000, 5600), (6300, 7100), (3800, 4600), (3800, 3900), (3900, 4600)]
 assert keys[449] == "NONE"
 assert not {"ECHORA_AUTO_START", "ECHORA_AUTO_END", "ECHORA_AUTO_HOLD"} & os.environ.keys()
 if start == 4000:
@@ -110,6 +110,7 @@ with open("synthetic report.json", "w") as f:
             "stat: slot reuse ns submitter": 0,
             "stat: slot reuse ns fence": 1_690_000_000,
             "stat: replay finished us for nvnMemoryPoolFinalize": 0,
+            "stat: replay finished us for nvnTextureFinalize": 526022,
             "stat: pool wait preemptions": 12000,
             "stat: texture pool rewrite wait ns": 236_750_000,
             "stat: texture pool waits for older spare": 123,
@@ -199,6 +200,7 @@ grep -Fxq 'Ring bytes uploaded 5,000,000,000, uniform bytes reused 6,123,456,789
 grep -Fxq 'Shared span searches 8,300,000, draw input write checks reused 6,400,000' output
 grep -Fxq 'Memory pool wait preemptions 12,000' output
 grep -Fxq 'Memory pool wait 0.000 s over the measured window' output
+grep -Fxq 'Texture finalization wait 0.526 s over the measured window' output
 grep -Fxq 'Texture addresses resolved 1,024, repeat resolutions avoided 3,072' output
 grep -Fxq 'Texture pool rewrite waits 0.237 s (7 active, 123 older spare)' output
 grep -Fxq 'Texture checks 400,000 at 2.809 µs/check' output
@@ -216,6 +218,14 @@ grep -Fxq 'Draw calls 1,000 at 12.345 µs/draw' output
 grep -q '^3800–4600 ' output
 grep -q '^3800–3900 ' output
 grep -q '^3900–4600 ' output
+"$benchmark" --forest-approach clean "start save" > output
+grep -q '^3800–3900 ' output
+grep -Fxq 'GPU replay 345.000 ms/frame (60 Hz budget 16.667 ms)' output
+if grep -Eq '^3800–4600 |^3900–4600 ' output; then exit 1; fi
+"$benchmark" --forest-steady clean "start save" > output
+grep -q '^3900–4600 ' output
+grep -Fxq 'GPU replay 49.286 ms/frame (60 Hz budget 16.667 ms)' output
+if grep -Eq '^3800–4600 |^3800–3900 ' output; then exit 1; fi
 "$benchmark" --room rotated "start save" > output
 grep -Fxq "GPU submissions per frame 1.00" output
 if grep -Eq "^Targeted worker notifications|^Early GPU submissions|^GPU submissions at item limit|^Adaptive GPU submissions" output; then exit 1; fi

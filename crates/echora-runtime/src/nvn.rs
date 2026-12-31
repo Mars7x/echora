@@ -6288,6 +6288,12 @@ impl Nvn {
     }
 
     #[cfg(test)]
+    pub(crate) fn initialize_pool_for_test(&mut self, address: u64) {
+        self.initialize(address, "MemoryPool", BTreeMap::new())
+            .unwrap();
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_replay_paused_for_test(&mut self, paused: bool) {
         self.replay_paused = paused;
     }

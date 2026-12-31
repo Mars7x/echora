@@ -1426,7 +1426,22 @@ in a separate run with `ECHORA_CAPTURE_PRESENTS=3500,3900,4600`.
 The route stays near the house. Loading times and earlier game progress
 can affect which save loads and where the inputs take the player.
 
-All three presets require Python 3 and set the input timing independently
+To measure all counters for just one section, start from the same
+outdoor checkpoint and use either of these commands.
+
+```sh
+scripts/benchmark.sh --forest-approach /path/to/game.nup work/checkpoints/forest
+scripts/benchmark.sh --forest-steady /path/to/game.nup work/checkpoints/forest
+```
+
+Both presets replay the full input sequence from the start. The first
+measures 3,800–3,900 and exits at 3,900. The second resets the counters
+at 3,900 and measures through 4,600. Each produces one timing row.
+These are independent runs, so draw counts and timings can differ
+from the corresponding rows of a single `--forest` run. Set
+`ECHORA_GPU_TIME=1` to compare [draw phases](research.md#separating-the-forest-approach-from-the-deck).
+
+All presets require Python 3 and set the input timing independently
 of inherited start, end and hold settings. They fail on skipped GPU
 operations, stale command submissions or sync timeouts. The pacing file
 and report remain available for diagnosis. The general range mode still
@@ -1434,7 +1449,7 @@ accepts runs with these diagnostics.
 
 When the counters are available, the presets also print the number of
 deferred uniform reads and total seconds spent on GPU replay, waiting
-for replay before freeing a memory pool, recycling a submission slot,
+for replay before freeing a memory pool or texture, recycling a submission slot,
 checking textures and waiting for the machine lock across all workers.
 Texture checks can run during replay, and several workers can wait at
 once. Compare each counter across runs of the same length. Adding them

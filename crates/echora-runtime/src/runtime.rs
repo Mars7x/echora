@@ -6768,6 +6768,7 @@ mod tests {
         let entry = 0x3000;
         let mut nvn = Nvn::default();
         let name = "nvnMemoryPoolFinalize";
+        nvn.initialize_pool_for_test(0x2000);
         nvn.add_hook(entry, HostEntry::Proc(name));
         nvn.set_replay_paused_for_test(true);
         let mut machine = Machine::new(Layout::default(), 100);
@@ -6777,17 +6778,22 @@ mod tests {
         worker.core.cpu.regs[30] = 0x4000;
         let shared = replay_test_state(&mut machine, nvn);
         worker.core.preempt.store(true, Ordering::Relaxed);
-        assert!(!worker.held_nvn_call(&shared, entry));
-        assert!(std::mem::take(&mut worker.retry_replay_call));
-        assert!(worker.held_failed.is_none());
-        assert_eq!(worker.core.cpu.pc, entry);
-        assert_eq!(worker.core.cpu.regs[0], 0x2000);
-        assert!(!shared.lock_nvn().calls.contains_key(name));
+        for _ in 0..2 {
+            assert!(!worker.held_nvn_call(&shared, entry));
+            assert!(std::mem::take(&mut worker.retry_replay_call));
+            assert!(worker.held_failed.is_none());
+            assert_eq!(worker.core.cpu.pc, entry);
+            assert_eq!(worker.core.cpu.regs[0], 0x2000);
+            assert!(!shared.lock_nvn().calls.contains_key(name));
+            assert!(shared.lock_nvn().holds_object(0x2000));
+            assert_eq!(worker.core.cpu.regs[30], 0x4000);
+        }
 
         worker.core.preempt.store(false, Ordering::Relaxed);
         shared.lock_nvn().set_replay_paused_for_test(false);
         assert!(worker.held_nvn_call(&shared, entry));
         assert_eq!(worker.core.cpu.pc, 0x4000);
+        assert!(!shared.lock_nvn().holds_object(0x2000));
         assert_eq!(shared.lock_nvn().calls[name], 1);
     }
 

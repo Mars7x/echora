@@ -5,7 +5,7 @@ umask 077
 ulimit -c 0
 preset=
 case "${1:-}" in
-    --room|--leave-room|--forest) preset=${1#--} ;;
+    --room|--leave-room|--forest|--forest-approach|--forest-steady) preset=${1#--} ;;
 esac
 if [ -n "$preset" ]; then
     if [ "$#" -ne 3 ]; then
@@ -16,13 +16,15 @@ if [ -n "$preset" ]; then
         room) set -- "$2" 4000 5600 "$3" ;;
         leave-room) set -- "$2" 6300 7100 "$3" ;;
         forest) set -- "$2" 3800 4600 "$3" ;;
+        forest-approach) set -- "$2" 3800 3900 "$3" ;;
+        forest-steady) set -- "$2" 3900 4600 "$3" ;;
     esac
     keys=$(python3 - "$preset" <<'PY'
 import sys
 
 preset = sys.argv[1]
 buttons = ["A", "PLUS", "A", "PLUS", "A", "B", "A"]
-keys = ["NONE"] * (475 if preset == "forest" else 450)
+keys = ["NONE"] * (475 if preset.startswith("forest") else 450)
 keys[::15] = buttons + ["A"] * (len(keys[::15]) - len(buttons))
 if preset == "room":
     keys += ["STICK_L_DOWN"] * 45 + ["STICK_L_UP"] * 25 + ["STICK_L_RIGHT"] * 45
@@ -224,6 +226,7 @@ for label, micros in [
     ("GPU replay", notes.get("stat: replay thread us")),
     ("Replay lock wait", notes.get("stat: replay thread us waiting for the lock")),
     ("Memory pool wait", notes.get("stat: replay finished us for nvnMemoryPoolFinalize")),
+    ("Texture finalization wait", notes.get("stat: replay finished us for nvnTextureFinalize")),
     ("Texture checks", check_time),
     ("Worker lock waits combined", lock.get("wait_us")),
 ]:

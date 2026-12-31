@@ -7243,6 +7243,68 @@ over the next 700. The room averaged 36.708 FPS. Replay averaged
 exceeded 16.67 ms. No GPU operations were skipped, no submissions
 were stale and no sync timed out. Both save hashes matched.
 
+### Separating the forest approach from the deck
+
+We used the [uniform index build](#choosing-a-uniform-upload-by-address-and-length)
+with 100 items per submission and `ECHORA_FRAME_THREAD=85`. We split
+the counters at present 3,900 in the same run. The last 20 approach
+intervals are included in the first row. Times are ms per interval.
+The guest, replay and pool finalization waits overlap.
+
+| Presents | Frame | Thread 85 guest | Replay | Replay lock wait | Pool wait | Draws |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3800–3900 | 38.87 | 24.22 | 30.45 | 3.13 | 8.38 | 2,119 |
+| 3880–3900 | 49.74 | 32.00 | 40.04 | 3.10 | 14.06 | 2,390 |
+| 3900–4600 | 26.26 | 15.05 | 19.59 | 2.19 | 1.65 | 1,267 |
+
+The approach ran at 25.726 FPS and the deck at 38.086. The slowest
+interval ended at present 3,892. It lasted 71.211 ms with 2,649 draws,
+51.70 ms of replay and 28.22 ms of pool waits.
+
+We then ran the [two sections separately](development.md#repeatable-gameplay-benchmarks)
+with `ECHORA_GPU_TIME=1`. Timing the draw phases adds overhead. Compare
+the columns within this table. The renderer and texture phases are
+part of drawing, which itself is part of replay. The waits are on
+other threads.
+
+| Per interval | Approach | Deck |
+| --- | ---: | ---: |
+| Draws | 2,265 | 1,264 |
+| Time per draw, µs | 9.422 | 9.853 |
+| Drawing, ms | 21.340 | 12.457 |
+| Binding textures, ms | 5.182 | 3.466 |
+| Renderer commands, ms | 2.270 | 1.698 |
+| Renderer views and sizes, ms | 1.443 | 0.700 |
+| Replay, ms | 34.263 | 20.957 |
+| Wait before releasing a memory pool, ms | 10.265 | 2.473 |
+| Wait before releasing a texture, ms | 5.260 | 0.097 |
+
+The approach issued 79% more draws at a slightly lower cost per draw.
+Drawing accounted for 8.883 ms of the 13.306 ms replay difference.
+The 114 programs loaded from binary on approach took 17 ms over all
+100 intervals. Neither section created a program from SPIR-V.
+
+We tried the [pool wait preemption policy](#preempting-guest-threads-during-memory-pool-waits)
+during texture finalization. Both settings ran in one diagnostic
+executable with 87 control-flow mismatch warnings from the reused
+profile. The full forest trial ran first with polling and then
+without. Room order was reversed.
+
+| Route | Texture polling | Texture waits | Interruptions during texture waits | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | On | 90 | 0 | 36.465 | 37.916 |
+| Forest | Off | 87 | 0 | 36.542 | 37.581 |
+| Room | Off | 0 | 0 | 36.123 | 32.540 |
+| Room | On | 0 | 0 | 35.974 | 32.501 |
+
+The forest trial interrupted 4,846 memory pool waits and no texture
+waits. We removed texture polling. The pool regression now checks
+that an initialized pool survives two interruptions, its argument
+and return address remain intact and dispatch releases it exactly
+once on retry. All 6,400 intervals across the seven runs exceeded
+16.67 ms. No run skipped GPU operations, submitted stale lists or
+timed out on synchronization. Both checkpoint checksums matched.
+
 ### Comparing graphics inputs before encoding push constants
 
 The [uniform reuse build](#rechecking-guest-uniforms-across-draws)
