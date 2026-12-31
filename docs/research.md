@@ -1268,6 +1268,54 @@ passed their checksum checks. All 2,400 intervals exceeded 16.67 ms.
 There were no double dispatches, skipped GPU operations, stale
 submissions or sync timeouts.
 
+### Copying large guest writes on x86-64
+
+A startup sample included five completely zero 1 MiB decoder chunks.
+In the room, a second diagnostic sampled 28 large chunks per 4,096
+during streams with 620,000–903,000 input bytes. None of the 140
+samples between the 4,000 and 5,600 progress messages contained even one
+zero 4 KiB page. A typical 1 MiB checked write took about 80 µs.
+Scanning these outputs for large zero runs would add work.
+
+On the Ryzen 7 5800X3D we timed synthetic copies on logical CPU 4.
+Using one 11,339,576-byte source in chunks up to 1 MiB, clearing
+11,616,256 bytes before each pass, the standard copy took a median
+231 µs on the host. An explicit 256-bit vector loop also took 231 µs.
+`REP MOVSB` took 537 µs and raised the following clear from 140 to
+426 µs. Each method ran in ten batches, with eight warmups and ten
+measurements each. Mixing methods on successive passes can charge one
+method for the cache state another leaves behind.
+
+A separate test rotated through 189 pairs of 1 MiB buffers, exceeding
+the 96 MiB last-level cache. Over 200 samples per method the standard
+copy took a median 92.1 µs and `REP MOVSB` took 67.9 µs. We therefore
+tested a private switch for guest backing writes of at least 128 KiB
+on Linux. Both modes passed 42 size and alignment cases with guard
+bytes and a fault across the mapping end. The executable and six
+translated bundles matched across trials. The executable reused host
+feedback with 195 control-flow mismatches.
+
+The table follows run order. The lock column covers checked decoder
+memory access. Physical unmap includes clearing retained scratch
+pages. Both columns are ms/frame.
+
+| Route | Copy | Lock | Physical unmap | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | REP | 0.833 | 0.704 | 35.438 | 38.147 |
+| Forest | Standard | 0.698 | 0.633 | 34.873 | 38.364 |
+| Room | Standard | 1.013 | 0.691 | 37.135 | 31.743 |
+| Room | REP | 0.890 | 0.720 | 37.301 | 31.544 |
+| Forest | Standard | 0.956 | 0.683 | 35.466 | 37.664 |
+| Forest | REP | 0.844 | 0.697 | 35.175 | 38.636 |
+| Room | REP | 0.871 | 0.712 | 37.634 | 30.936 |
+| Room | Standard | 0.991 | 0.704 | 36.529 | 31.990 |
+
+Room throughput rose in both pairs, but reversing order reversed the
+forest result. Physical unmap took longer with REP in every pair.
+We kept the standard copy. Both checkpoint hashes passed. All 9,600
+intervals missed 16.67 ms and no run reported GPU skips, stale
+submissions, double dispatches or sync timeouts.
+
 ### Selecting waiters for SignalToAddress
 
 We tested keeping a lone waiter on the stack. When several threads
@@ -10166,6 +10214,63 @@ three packets and checked the output and cursors. Across four pairs with
 the same warmup and sample counts, the median of run medians fell from
 7.67 ms to 1.39 ms. Median minor faults per iteration fell from 2,769 to
 zero. The test isolates the streaming work that can overlap rendering.
+
+### Reusing Linux guest mappings across split unmaps
+
+The physical and guest views of the same backing have distinct page
+tables. Keeping physical pages resident can still leave faults on
+the first guest reads through a newly created mapping. We tested
+changing guest protections with `mprotect` while keeping the file
+mapping. A release still removed guest access before clearing or
+discarding backing.
+
+An initial exact-range check rarely matched. In the room, between
+the 4,000 and 5,600 progress messages, we saw 1,556 mappings of
+11,620,352 bytes and 1,556 releases of 11,616,256 bytes. The guest
+typically released the last page separately. A second trial allowed
+subranges wholly inside a known direct file mapping. Replacing any
+overlapping mapping invalidated the record. A private test checked
+the inaccessible ranges, core dump exclusion and replacement with
+an alias followed by remapping at the original offset.
+
+We timed the [split scratch test](development.md#timing-scratch-mappings)
+on CPU 4 against the same gameplay library with the switch off and
+on. Each cell gives the median of 12 process medians in µs after
+two warmup pairs, alternating order. Write includes mapping and the
+initial guest zero check. Stride zero skips guest reads after writing.
+The phase medians need not sum to the median cycle time.
+
+| Stride in pages | Write, off → on | Read, off → on | Unmap, off → on | Total, off → on |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 231.65 → 225.17 | 0.02 → 0.02 | 166.88 → 158.34 | 402.30 → 385.13 |
+| 64 | 231.51 → 275.29 | 80.07 → 0.21 | 227.14 → 210.09 | 542.29 → 488.94 |
+| 16 | 231.66 → 418.97 | 312.15 → 0.62 | 408.68 → 356.50 | 957.31 → 779.04 |
+| 1 | 231.72 → 419.33 | 344.24 → 7.40 | 409.96 → 357.31 | 989.76 → 787.62 |
+
+Reuse won all 12 pairs at each stride. In gameplay we measured
+physical unmap lock time in ms/frame. Minor faults cover all benchmark
+child processes including startup, so the counts can include unrelated
+work outside the FPS window. The same runner and six translated
+bundles were used throughout. The runner had 195 control-flow
+mismatches with the host profile.
+
+| Route | Reuse | Minor faults | Unmap | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Room | On | 2,780,326 | 0.669 | 36.716 | 32.076 |
+| Room | Off | 2,928,022 | 0.707 | 36.373 | 32.321 |
+| Forest | Off | 2,886,421 | 0.682 | 35.346 | 38.302 |
+| Forest | On | 3,220,916 | 0.664 | 34.738 | 42.583 |
+| Forest | On | 3,301,372 | 0.673 | 35.190 | 39.063 |
+| Forest | Off | 2,873,001 | 0.682 | 35.286 | 40.177 |
+| Room | Off | 2,899,128 | 0.688 | 36.654 | 32.135 |
+| Room | On | 2,740,932 | 0.671 | 36.916 | 31.472 |
+
+Unmap time fell in all four pairs. Room throughput improved slightly
+in both orders and forest throughput fell in both. We kept the
+existing mapping behavior and added a regression test for the split
+release. Both checkpoint hashes matched and there were no GPU skips,
+stale submissions, sync timeouts or double dispatches. All 9,600
+intervals exceeded the 60 Hz budget.
 
 ## Mesh and task shaders
 

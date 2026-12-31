@@ -573,6 +573,23 @@ toolchain and dependency features as the runner. Select each matching
 library directory via `LD_LIBRARY_PATH` and confirm the path with
 `ldd` before timing.
 
+To include guest reads and a separately released last page, run
+
+```sh
+taskset -c 4 cargo test --release --frozen -p echora-guest --lib \
+  split_scratch_view_cost -- --ignored --nocapture --test-threads=1
+```
+
+This maps 11,620,352 bytes and checks the first word through the
+guest view. After copying the payload it reads one guest byte every
+64 pages, every 16 pages or every page. Stride zero skips these
+additional reads. Each cycle makes the last page read-only, unmaps
+it and then unmaps the remaining 11,616,256 bytes. The four medians
+cover mapping and writing, guest reads, releasing both parts and
+the full cycle. Each uses 60 measurements after 20 warmups. Compare
+[guest mapping reuse](research.md#reusing-linux-guest-mappings-across-split-unmaps)
+at the same stride.
+
 ## Timing shared atomic operations
 
 On Linux use the Rust toolchain and dependency features that built the

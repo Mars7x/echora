@@ -2216,6 +2216,95 @@ mod tests {
         }
     }
 
+    /// Include guest page faults after the host copy. A checked host
+    /// read uses the physical view and would miss this part of the cost.
+    #[test]
+    #[ignore = "timing guest reads after a split scratch unmap"]
+    #[cfg(target_os = "linux")]
+    fn split_scratch_view_cost() {
+        let mut memory = Memory::new(1 << 34);
+        let view = memory.view();
+        let base = 0x13_7000;
+        let length = 11_620_352;
+        let tail = base + length - PAGE_SIZE;
+        let data = vec![0x55; 11_339_576];
+        for stride in [0, 64, 16, 1] {
+            let mut times = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            for i in 0..80 {
+                let start = std::time::Instant::now();
+                memory
+                    .map(base, length, READ | WRITE, STATE_NORMAL, "scratch")
+                    .unwrap();
+                assert_eq!(view.load_u32(base), 0);
+                for (part, bytes) in data.chunks(1 << 20).enumerate() {
+                    memory.write(base + (part << 20) as u64, bytes).unwrap();
+                }
+                let written = std::time::Instant::now();
+                if stride != 0 {
+                    for offset in (0..data.len()).step_by(stride * PAGE_SIZE as usize) {
+                        assert_eq!(view.load_u8(base + offset as u64), 0x55);
+                    }
+                }
+                let read = std::time::Instant::now();
+                memory.set_permissions(tail, PAGE_SIZE, READ).unwrap();
+                memory.unmap_exact(tail, PAGE_SIZE).unwrap();
+                memory.unmap_exact(base, length - PAGE_SIZE).unwrap();
+                let end = std::time::Instant::now();
+                if i >= 20 {
+                    for (row, time) in times.iter_mut().zip([
+                        written - start,
+                        read - written,
+                        end - read,
+                        end - start,
+                    ]) {
+                        row.push(time.as_nanos());
+                    }
+                }
+            }
+            let [write, read, unmap, total] = times.map(|mut row| {
+                row.sort_unstable();
+                row[row.len() / 2]
+            });
+            println!(
+                "stride {stride} pages, ns write {write} read {read} unmap {unmap} total {total}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn split_scratch_unmap_preserves_live_pages_and_clears_both_parts() {
+        let mut memory = Memory::new(1 << 25);
+        let mut view = memory.view();
+        let base = PAGE_SIZE;
+        let length = 8 << 20;
+        let tail = base + length - PAGE_SIZE;
+        let data = vec![0x55; (tail - base) as usize];
+        for _ in 0..4 {
+            memory
+                .map(base, length, READ | WRITE, STATE_NORMAL, "scratch")
+                .unwrap();
+            for page in (base..base + length).step_by(PAGE_SIZE as usize) {
+                assert_eq!(view.load_u32(page), 0);
+            }
+            assert_eq!(view.load_u32(tail - 4), 0);
+            memory.write(base, &data).unwrap();
+            view.store_u32(tail, 0x12345678);
+            memory.set_permissions(tail, PAGE_SIZE, READ).unwrap();
+            assert_eq!(view.load_u32(tail), 0x12345678);
+            assert!(memory.write_u32(tail, 0).is_err());
+            memory.unmap_exact(tail, PAGE_SIZE).unwrap();
+            assert!(memory.read_u32(tail).is_err());
+            assert_eq!(view.load_u32(tail - 4), 0x55555555);
+            view.store_u32(tail - 4, 0x12345678);
+            assert_eq!(memory.read_u32(tail - 4).unwrap(), 0x12345678);
+            memory.unmap_exact(base, tail - base).unwrap();
+            assert_eq!(memory.resident_bytes(), 0);
+            assert!(memory.read_u32(base).is_err());
+        }
+        assert_eq!(memory.reuse.retained, Some((base, tail)));
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn repeated_dense_unmap_clears_both_views_and_forgets_residency() {
