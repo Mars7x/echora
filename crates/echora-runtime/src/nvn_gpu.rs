@@ -1860,6 +1860,7 @@ impl Backend {
         for (name, &amount) in &self.stats {
             *notes.entry(name.0.to_string()).or_default() += amount;
         }
+        report_draw_microseconds(&mut notes);
         notes
     }
 
@@ -13457,7 +13458,7 @@ impl Nvn {
         command: &Command,
         bindings: &mut DrawBindings,
     ) -> Result<(), String> {
-        // Time spent in each phase (stats, microseconds), measured only
+        // Time spent in each phase (stats, nanoseconds), measured only
         // when GPU timing or the timeline is on: the clock reads were ~4%
         // of the replay thread's time.
         let timing = draw_phase_timing();
@@ -13472,7 +13473,7 @@ impl Nvn {
             nvn.gpu
                 .as_mut()
                 .unwrap()
-                .stat(name, (now - *previous).as_micros() as u64);
+                .stat(name, (now - *previous).as_nanos() as u64);
             *previous = now;
         };
         let mut since = timing.then(std::time::Instant::now);
@@ -13494,7 +13495,7 @@ impl Nvn {
         } else {
             None
         };
-        phase(self, "stat: draw us program", &mut since);
+        phase(self, "stat: draw ns program", &mut since);
         // ECHORA_GPU_SEQUENCE_AFTER=<fragment key>: the present after the
         // first draw of that program is sequenced (scenes come at frames
         // that vary from run to run).
@@ -13717,7 +13718,7 @@ impl Nvn {
         let mut fragment_constants = None;
         let (mut uniform_time, mut texture_time) = Default::default();
         let mut uniform_bytes = 0u64;
-        // Time per kind of binding (the statistics' "draw us binding ...").
+        // Time per kind of binding (the statistics' "draw ns binding ...").
         let mut binding_times = [std::time::Duration::ZERO; 5];
         let mut memo_hits = 0u64;
         let mut binding_lap: Option<(usize, std::time::Instant)> = None;
@@ -14186,14 +14187,14 @@ impl Nvn {
                 backend.stat(name, time.as_nanos() as u64);
             }
         }
-        phase(self, "stat: draw us bindings", &mut since);
+        phase(self, "stat: draw ns bindings", &mut since);
         {
             let backend = self.gpu.as_mut().unwrap();
             if timing {
                 let time: std::time::Duration = uniform_time;
-                backend.stat("stat: draw us uniform reads", time.as_micros() as u64);
+                backend.stat("stat: draw ns uniform reads", time.as_nanos() as u64);
                 let time: std::time::Duration = texture_time;
-                backend.stat("stat: draw us texture sources", time.as_micros() as u64);
+                backend.stat("stat: draw ns texture sources", time.as_nanos() as u64);
             }
             backend.stat("stat: draw uniform bytes", uniform_bytes);
         }
@@ -14579,7 +14580,7 @@ impl Nvn {
         // Stages that only read through it (the translator says) do not.
         let writes_page_table =
             page_table.address != 0 && stages.iter().any(|stage| stage.may_write_page_table());
-        phase(self, "stat: draw us geometry", &mut since);
+        phase(self, "stat: draw ns geometry", &mut since);
         let geometry_bytes = streams.iter().map(VertexStream::len).sum::<usize>();
         if geometry_bytes > 1 << 20 && draw_var_os(switches, "ECHORA_GPU_FLOW").is_some() {
             let strides: Vec<(u32, u32, usize)> = streams
@@ -15368,8 +15369,8 @@ impl Nvn {
         }
         let timings = setup_end.zip(since).map(|(setup_end, since)| {
             [
-                (setup_end - since).as_micros() as u64,
-                setup_end.elapsed().as_micros() as u64,
+                (setup_end - since).as_nanos() as u64,
+                setup_end.elapsed().as_nanos() as u64,
             ]
         });
         // Only the trace switches below read it (a format per draw else).
@@ -15529,8 +15530,8 @@ impl Nvn {
         }
         let backend = self.gpu.as_mut().unwrap();
         if let Some([setup, renderer]) = timings {
-            backend.stat("stat: draw us setup", setup);
-            backend.stat("stat: draw us renderer", renderer);
+            backend.stat("stat: draw ns setup", setup);
+            backend.stat("stat: draw ns renderer", renderer);
         }
         if let Some((stages, uniforms, textures, page_table)) = stage_dump.as_ref()
             && !mesh_draw
@@ -15959,6 +15960,24 @@ impl TextureChecks {
                 "stat: texture check microseconds".into(),
                 elapsed.as_micros() as u64,
             );
+        }
+    }
+}
+
+// Keep the existing report keys. Round only after combining all draws
+// and all static counters with the same name.
+fn report_draw_microseconds(notes: &mut BTreeMap<String, u64>) {
+    for phase in [
+        "program",
+        "bindings",
+        "uniform reads",
+        "texture sources",
+        "geometry",
+        "setup",
+        "renderer",
+    ] {
+        if let Some(&ns) = notes.get(&format!("stat: draw ns {phase}")) {
+            notes.insert(format!("stat: draw us {phase}"), ns / 1_000);
         }
     }
 }
@@ -23568,6 +23587,19 @@ mod pool_tests {
     }
 
     #[test]
+    fn draw_phase_report_converts_combined_nanoseconds_and_preserves_absent_phases() {
+        let mut notes = BTreeMap::from([
+            ("stat: draw ns geometry".to_owned(), 3 * 800),
+            ("stat: draw ns uniform reads".to_owned(), 999),
+        ]);
+        super::report_draw_microseconds(&mut notes);
+        assert_eq!(notes["stat: draw ns geometry"], 2_400);
+        assert_eq!(notes["stat: draw us geometry"], 2);
+        assert_eq!(notes["stat: draw us uniform reads"], 0);
+        assert!(!notes.contains_key("stat: draw us renderer"));
+    }
+
+    #[test]
     fn draw_replay_and_texture_times_round_only_after_summing_the_measured_work() {
         let Ok(Some(backend)) = Backend::create(None) else {
             return;
@@ -23577,6 +23609,10 @@ mod pool_tests {
             ..Nvn::default()
         };
         for _ in 0..3 {
+            nvn.gpu
+                .as_mut()
+                .unwrap()
+                .stat("stat: draw ns geometry", 800);
             nvn.gpu
                 .as_mut()
                 .unwrap()
@@ -23594,6 +23630,8 @@ mod pool_tests {
         assert_eq!(nvn.gpu_draw_count(), 3);
         assert_eq!(notes["stat: draws"], 3);
         assert_eq!(notes["stat: draw microseconds"], 5);
+        assert_eq!(notes["stat: draw us geometry"], 2);
+        assert_eq!(notes["stat: draw ns geometry"], 2_400);
         assert_eq!(notes["stat: texture checks"], 3);
         assert_eq!(notes["stat: texture check microseconds"], 2);
         assert_eq!(notes["stat: texture checks 16-64 KiB"], 3);
@@ -23617,6 +23655,8 @@ mod pool_tests {
         let notes = nvn.gpu.as_ref().unwrap().notes_with_stats();
         assert_eq!(notes["stat: draws"], 1);
         assert_eq!(notes["stat: draw microseconds"], 0);
+        assert!(!notes.contains_key("stat: draw ns geometry"));
+        assert!(!notes.contains_key("stat: draw us geometry"));
         assert_eq!(notes["stat: texture checks"], 1);
         assert_eq!(notes["stat: texture check microseconds"], 0);
         assert!(!notes.contains_key("stat: texture checks 16-64 KiB"));

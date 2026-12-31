@@ -7806,6 +7806,69 @@ Each process checked the final bindings and measured ten batches of
 The median of the process medians rose for all three mixes. We dropped
 the prefetch and traced copies in the draw path instead.
 
+### Moving frequently read command fields
+
+On this x86-64 build the name and first six integer registers span
+64 bytes starting at offset 24. With a 16-byte aligned allocation
+that span always crosses a 64-byte cache line. We tried three explicit
+layouts that let one command in four fit those reads into a single
+line. All kept the 176-byte stride and recorded the full command.
+
+On CPU 4, each layout ran against the original for 16 pairs after two
+warm-up pairs, reversing order each time. The table shows median paired
+time savings per command. Negative numbers indicate slower execution.
+
+| Field order | Binding replay | Replay with program changes | Register recording | Array recording |
+| --- | ---: | ---: | ---: | ---: |
+| Name, integers, captures, states, vectors | 1.96% | 2.42% | −3.05% | −2.30% |
+| Name, integers, vectors, captures, states | 1.81% | 1.97% | 1.86% | −16.57% |
+| Captures, states, name, integers, vectors | −0.25% | −0.24% | 1.17% | −0.78% |
+
+The second layout slowed array recording in all 16 pairs. The third
+helped replay with snapshots but lost on the common binding mix in
+12 pairs. We kept the compiler's layout.
+
+### Measuring short draw phases
+
+Truncating each phase to whole microseconds on each draw hid the
+cost of short operations. For example, three 800 ns measurements
+now contribute 2,400 ns and appear as 2 µs in the compatibility
+field. Previously they contributed zero. Both presets reproduced
+all seven totals from the raw nanosecond counters, and the legacy
+fields matched each total divided by 1,000 with the remainder dropped.
+
+We used 100 items per submission with GPU timing and host sampling
+enabled. The six translated bundles and guest library matched the
+control. The reused compiler profile had 195 control-flow mismatch
+warnings. These runs locate costs and include instrumentation overhead.
+
+| CPU work in ms/frame | Forest 3800–4600 | Room 4000–5600 |
+| --- | ---: | ---: |
+| Replay worker | 23.630 | 15.522 |
+| Draws within replay | 13.855 | 8.496 |
+| Program | 0.190 | 0.102 |
+| Bindings | 5.899 | 3.615 |
+| Geometry | 1.010 | 0.692 |
+| Setup | 0.641 | 0.370 |
+| Renderer | 5.596 | 3.396 |
+| Uniform reads within bindings | 0.175 | 0.106 |
+| Texture bindings within bindings | 3.750 | 2.395 |
+| Texture sources within texture bindings | 2.386 | 1.639 |
+
+Texture bindings took 64% and 66% of binding time. Memo hits covered
+89.9% and 87.0% of requests. Resolving sources on misses alone took
+64% and 68% of texture binding time. On the replay worker,
+`guest_texture_with_backing` accounted for 5.48% of 6,640 forest
+samples and 6.41% of 6,410 room samples. The room spent less than
+16.667 ms/frame in replay on average and still missed the frame
+budget on every interval. Replay alone cannot explain that gap.
+
+The forest recorded 1,094,889 draws at 32.239 FPS (43.531 ms p95)
+and the room 1,381,281 at 36.421 FPS (32.138 ms p95). All 2,400
+intervals exceeded 16.667 ms. Both checkpoint hashes passed. There
+were no double dispatches, skipped GPU operations, stale submissions
+or sync timeouts. The installed runner stayed unchanged.
+
 ### Rechecking guest uniforms across draws
 
 In the forest and room host profiles, 195 of 5,627 and 162 of 5,786

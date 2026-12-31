@@ -1648,8 +1648,16 @@ time and draw time by the number of present intervals in the window.
 Compare each with 16.667 ms at 60 Hz. Draw recording runs inside replay,
 and guest execution can overlap it. With `ECHORA_GPU_TIME=1` the
 summary also lists draw and renderer phases in descending order within
-each group. These timings cover parts of a draw and add instrumentation
-overhead. Leave the switch unset for FPS comparisons.
+each group. The report accumulates `stat: draw ns` counters in
+nanoseconds. For program, bindings, uniform reads, texture sources,
+geometry, setup and renderer, the corresponding `stat: draw us` fields
+truncate the total to whole microseconds once per report. Older builds
+truncated each draw separately, undercounting short phases.
+
+Uniform reads and texture sources fall inside bindings. The renderer
+breakdown covers work inside the draw's renderer phase. Adding these
+nested measurements counts time twice. Leave timing and host sampling
+off for FPS comparisons.
 
 When the main guest thread differs from the busiest one, the presets
 also report its execution time, machine lock wait and instruction rate
