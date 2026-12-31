@@ -7305,6 +7305,39 @@ once on retry. All 6,400 intervals across the seven runs exceeded
 16.67 ms. No run skipped GPU operations, submitted stale lists or
 timed out on synchronization. Both checkpoint checksums matched.
 
+### Copying cached texture bindings into the draw
+
+The [approach and deck](#separating-the-forest-approach-from-the-deck)
+recorded 9,991.53 and 5,375.63 texture binding cache hits per interval,
+respectively. We tried inserting the source and sampler directly into
+the draw table while borrowing the validated entry. We also moved
+eviction into a separate function called only for changed targets or
+pending evictions. Both variants kept the same GPU write checks.
+
+A reused compiler profile produced 207 control-flow mismatch warnings
+in the baseline and 212 in the trial, including the trial draw function.
+We trained each host build on both routes with identical translated
+libraries. Both applied builds had zero warnings. We used 100 items
+per submission and reversed the run order for the second pass.
+Replay and p95 are milliseconds per interval. Each pair shows baseline
+then trial, regardless of run order.
+
+| Route | First run | µs/draw | Replay | FPS | p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Trial | 8.818 → 8.446 | 21.434 → 21.048 | 35.501 → 35.424 | 37.376 → 42.277 |
+| Forest | Baseline | 8.622 → 8.562 | 20.962 → 20.797 | 36.100 → 35.935 | 36.721 → 38.474 |
+| Room | Baseline | 8.561 → 8.332 | 13.815 → 13.366 | 36.170 → 36.011 | 32.568 → 32.493 |
+| Room | Trial | 8.644 → 8.530 | 13.994 → 13.839 | 36.287 → 37.173 | 32.611 → 31.500 |
+
+Replay saved 0.155–0.449 ms per interval. Work varied even on the
+same route. The first forest trial issued 1,132,278 draws against
+1,098,653 in the baseline. The second issued 1,096,697 against
+1,102,102. Forest p95 rose both times and only one room run gained
+FPS, so we kept the existing binding path. All 9,600 measured
+intervals exceeded 16.67 ms. No GPU operations were skipped, no
+submissions were stale and no sync waits timed out. Both checkpoint
+checksums matched.
+
 ### Comparing graphics inputs before encoding push constants
 
 The [uniform reuse build](#rechecking-guest-uniforms-across-draws)

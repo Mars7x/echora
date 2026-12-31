@@ -73,6 +73,8 @@ with open("synthetic report.json", "w") as f:
             "stat: programs from SPIR-V": 0,
             "stat: programs from SPIR-V us": 0,
             "stat: draws": 1_000,
+            "stat: texture binding memo hits": 1_800_000,
+            "stat: texture binding memo misses": 200_000,
             "stat: draw microseconds": 12_345,
             "stat: draw ns binding textures": 1_600_000_000,
             "stat: renderer ns commands": 800_000_000,
@@ -134,6 +136,8 @@ with open("synthetic report.json", "w") as f:
         nvn["gpu_notes"].update({"stat: submissions": 0,
                                  "stat: submit thread ns in vkQueueSubmit": 0,
                                  "stat: shared spans held at submissions": 0,
+                                 "stat: texture binding memo hits": 0,
+                                 "stat: texture binding memo misses": 0,
                                  "stat: draws": 0, "stat: draw microseconds": 0,
                                  "stat: texture checks": 0, "stat: texture check microseconds": 0})
         data["thread_model"] = {"scheduler": {
@@ -191,6 +195,7 @@ grep -Fxq 'Replay lock wait 0.911 s over the measured window' output
 grep -Fxq 'Replay input wait 1.875 s over the measured window' output
 grep -Fxq 'GPU replay 34.500 s over the measured window' output
 grep -Fxq 'GPU replay 21.562 ms/frame (60 Hz budget 16.667 ms)' output
+grep -Fxq 'Texture bindings per frame 1,125.00 hits, 125.00 misses (90.0% hit rate)' output
 grep -Fxq 'Draw phase binding textures 1.000 ms/frame' output
 grep -Fxq 'Renderer phase commands 0.500 ms/frame' output
 grep -Fxq 'Submission slot reuse 1.803 s over the measured window' output
@@ -211,6 +216,7 @@ ECHORA_AUTO_START=100 ECHORA_AUTO_END=200 ECHORA_AUTO_HOLD=1 \
 grep -Fxq 'Deferred uniform reads 1817' output
 grep -Fxq 'GPU replay 43.125 ms/frame (60 Hz budget 16.667 ms)' output
 grep -Fxq 'Guest thread 42 execution 3.125 ms/frame' output
+grep -Fxq 'Texture bindings per frame 2,250.00 hits, 250.00 misses (90.0% hit rate)' output
 grep -Fxq 'Draw calls 0.015 ms/frame' output
 grep -Fxq 'GPU submissions per frame 2.50' output
 grep -Fxq 'Guest thread 42 ran 4,000,000,000 instructions in 2.500 s (1600.00 instructions/µs)' output
@@ -232,6 +238,7 @@ if grep -Eq "^Targeted worker notifications|^Early GPU submissions|^GPU submissi
 grep -Fxq 'Texture pool rotations 12, descriptors synchronized 1,045' output
 grep -Fxq 'Texture pool rewrite waits 0.000 s (0 active, 0 older spare)' output
 "$benchmark" --room idle "start save" > output
+if grep -q '^Texture bindings per frame' output; then exit 1; fi
 if grep -Eq 'Targeted worker notifications|GPU submissions per frame|Early GPU submissions|ms/frame|instructions/µs|µs/draw|µs/check|µs/submit|per submission|^3800–3900 ' output; then exit 1; fi
 "$benchmark" --leave-room clean "start save" > output
 grep -q 'Updated progress' output

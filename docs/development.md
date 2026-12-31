@@ -1536,6 +1536,12 @@ counters reset at `ECHORA_PROFILE_FROM` while the cache stays warm.
 These counts describe address translation. Texture content checks
 still run independently.
 
+The benchmark reports texture binding cache hits and misses per
+present interval and the hit rate over all recorded lookups. Compare
+both counts alongside draw volume. A high hit rate can still mean
+[thousands of lookups per frame](research.md#copying-cached-texture-bindings-into-the-draw).
+A binding hit says nothing about whether the underlying pixels changed.
+
 The presets divide the busiest guest thread's execution time, replay
 time and draw time by the number of present intervals in the window.
 Compare each with 16.667 ms at 60 Hz. Draw recording runs inside replay,

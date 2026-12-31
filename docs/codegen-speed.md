@@ -2661,6 +2661,12 @@ apply or reset removes that collection's generated counters. A failed
 build leaves an existing collection available for retry. A new collection
 starts fresh. The ordinary install and launch paths do not collect data.
 
+When comparing edits to hot functions, check the build log for LLVM
+control-flow mismatch warnings. In a [texture binding trial](research.md#copying-cached-texture-bindings-into-the-draw)
+the old profile matched the baseline draw function but missed the
+edited one. Collect separate profiles on the same routes for each
+revision and compare the applied builds in both orders.
+
 On a Linux x86-64 test, a profile from the saved forest route changed
 throughput over presents 3,800–4,600 from 10.68 to 11.91 FPS. The 95th
 percentile fell from 132.4 to 117.9 ms. This pair used experimental sharing

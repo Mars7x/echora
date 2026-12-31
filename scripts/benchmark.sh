@@ -179,6 +179,11 @@ if draws and draw_time is not None:
 replay = notes.get("stat: replay thread us")
 if replay is not None:
     print(f"GPU replay {replay / intervals / 1000:.3f} ms/frame (60 Hz budget {1000 / 60:.3f} ms)")
+hits = notes.get("stat: texture binding memo hits", 0)
+misses = notes.get("stat: texture binding memo misses", 0)
+if hits + misses:
+    print(f"Texture bindings per frame {hits / intervals:,.2f} hits, "
+          f"{misses / intervals:,.2f} misses ({hits / (hits + misses):.1%} hit rate)")
 checks = notes.get("stat: texture checks")
 check_time = notes.get("stat: texture check microseconds")
 if checks and check_time is not None:
