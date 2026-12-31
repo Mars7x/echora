@@ -6184,6 +6184,22 @@ For 65,536 calls to the eight newly classified commands the median
 fell from 3.081 to 1.860 ms, faster in every pair. The original batch
 went from 1.855 to 1.857 ms. Both batches exclude replay and publication.
 
+We trained a fresh host profile on both routes. The code and read-only
+data of all six translated libraries matched the installed build.
+We reversed the order for the second pair on each route.
+
+| Route | First pair, baseline → extended FPS | Second pair, baseline → extended FPS |
+| --- | ---: | ---: |
+| Forest | 34.825 → 34.680 | 34.628 → 34.986 |
+| Room | 34.954 → 34.492 | 34.288 → 34.912 |
+
+Each route changed winner when we reversed the order. The differences
+in the two-run averages do not establish a gameplay improvement.
+Keep the cheaper recording path in source. The installed local runner
+remains the packed raster build. All 9,600 intervals exceeded 16.67 ms,
+both saves verified, and no run skipped GPU work, submitted stale
+commands or timed out on sync.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
