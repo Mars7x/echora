@@ -1002,7 +1002,11 @@ Each row gives the memory mode, texture size in bytes and median ns
 per check. The `true` rows rotate through fully mapped live memory.
 The live cases include both AVX2 paths and the fallback one byte above
 16 MiB. The reference test compares unaligned reads through the last
-byte of the mapping on both sides of this boundary.
+byte of the mapping on both sides of this boundary. It also checks
+a 256 KiB texture starting at every byte offset in a 64-byte line.
+The [aligned scratch buffer](research.md#aligning-the-texture-sample-buffer)
+changes only the destination of the reads. Guest addresses can still
+be unaligned.
 The `false` rows use checked memory with the second half missing.
 
 For a GPU replay, look under `nvn.gpu_notes` in the trial's

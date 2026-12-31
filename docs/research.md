@@ -8548,6 +8548,46 @@ The forest averaged 35.457 FPS with a 42.114 ms p95. The room averaged
 All 2,400 intervals exceeded 16.67 ms. No GPU operations were skipped,
 no submissions were stale and no sync timed out. Both save hashes matched.
 
+### Aligning the texture sample buffer
+
+The AVX2 sampler writes two 32-byte halves per chunk. Aligning the
+thread-local buffer to 32 bytes keeps each store within a cache line
+on the Ryzen 7 5800X3D. The source addresses, readability mask, hash
+and number of bytes read stay the same. The reference test now covers
+all 64 guest address offsets within a line for a 256 KiB texture.
+
+On CPU 4 we rotated the destination in eight-byte steps within a line.
+Each batch gathered and hashed 2,048 samples. After two warmups, the
+median of 16 batches for 256 KiB textures in a 64 MiB working set was
+811 and 816 ns for the two aligned positions and 828–836 ns for the
+other six. Results varied more with a 512 MiB working set.
+
+We compared an eight-byte offset with an aligned buffer in the same
+private executable. Each pair shows offset → aligned. We ran aligned
+first in forest A and room B. Both paths used 100 items per submission
+and the same six translated libraries and guest library. Reusing host
+compiler feedback gave 190 control-flow mismatch warnings.
+
+| Route | Checks | µs/check | Replay ms/frame | FPS | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest A | 461,075 → 454,518 | 2.618 → 2.549 | 21.911 → 20.980 | 34.626 → 35.987 | 39.549 → 38.769 |
+| Room A | 633,141 → 630,007 | 2.651 → 2.608 | 14.283 → 13.953 | 36.188 → 36.148 | 32.440 → 32.408 |
+| Forest B | 466,884 → 459,475 | 2.582 → 2.581 | 21.524 → 21.356 | 35.120 → 35.411 | 38.689 → 37.885 |
+| Room B | 644,591 → 637,825 | 2.583 → 2.604 | 14.312 → 14.130 | 36.848 → 35.705 | 31.886 → 32.877 |
+
+Every aligned run had fewer checks. Applying each aligned run's
+mean time per size range to the corresponding offset run's counts
+gives estimated savings of 44, 20, 12 and −3 µs/frame in table order.
+This controls for the six size ranges only. The workload also varies
+within each range. We kept the alignment for the lower sampling cost
+in the isolated test and three of four comparisons. The FPS changes
+went in opposite directions between routes. The installed runner
+stayed unchanged.
+
+All 9,600 intervals exceeded 16.667 ms. Both checkpoints matched their
+hashes and no run reported double dispatches, skipped GPU operations,
+stale submissions or sync timeouts.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

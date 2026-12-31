@@ -15998,13 +15998,18 @@ pub(super) fn texture_sample(
     format: u32,
     dimensions: [u32; 3],
 ) -> u64 {
-    // Failed reads keep readable bytes and zero only the missing pages.
+    // A 32-byte aligned destination keeps each AVX2 store within one
+    // 64-byte cache line regardless of the guest address.
+    #[repr(align(32))]
+    struct Scratch(TextureSample);
     thread_local! {
-        static SCRATCH: std::cell::RefCell<TextureSample> =
-            const { std::cell::RefCell::new([0; size_of::<TextureSample>()]) };
+        static SCRATCH: std::cell::RefCell<Scratch> =
+            const { std::cell::RefCell::new(Scratch([0; size_of::<TextureSample>()])) };
     }
     let seed = texture_sample_seed(format, dimensions);
-    SCRATCH.with_borrow_mut(|data| {
+    SCRATCH.with_borrow_mut(|scratch| {
+        // Failed reads preserve readable bytes and zero only missing pages.
+        let data = &mut scratch.0;
         if storage_size <= SAMPLE_DATA as u64 {
             let bytes = &mut data[..storage_size as usize];
             if core.memory.read(base, bytes).is_ok() {
@@ -24315,7 +24320,10 @@ mod pool_tests {
             (base + 4097, (16 << 20) - 1),
             (base + 4096, 16 << 20),
             (base + 4095, (16 << 20) + 1),
-        ] {
+        ]
+        .into_iter()
+        .chain((0..64).map(|offset| (base + offset, 256 << 10)))
+        {
             let expected = super::sample_chunks(seed, start, length, |address, bytes| {
                 core.memory.read(address, bytes).is_ok()
             });
