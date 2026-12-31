@@ -6621,6 +6621,38 @@ from 0.040 to 0.542. We left the translator unchanged. All 9,600
 intervals exceeded 16.667 ms. The saves matched their checksums.
 No run reported skipped GPU work, stale submissions or sync timeouts.
 
+### Testing 128 items per Vulkan submission
+
+After the [earlier batch size tests](#vulkan-batch-sizes-on-the-saved-routes),
+we compared `ECHORA_SUBMIT_ITEMS=128` with the default of 100 on
+the [rebuilt translation](#reusing-draw-setup-after-the-uniform-dependency-check).
+The same binaries ran all twelve trials. We reversed the order for
+the second pair and ran the room before the forest for the third pair.
+Each cell shows 100 → 128. Early submissions are the percentage of
+all submissions triggered by potential CPU dependencies after bounded
+uniform writes. Input wait is total replay time waiting for inputs
+across 800 forest or 1,600 room intervals.
+
+| Route | 128 ran | FPS | p95 ms | Replay ms/frame | Submissions/frame | Early % | Input wait s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | First | 34.575 → 35.524 | 38.949 → 39.668 | 22.119 → 21.358 | 18.72 → 16.08 | 29.9 → 35.7 | 0.155 → 0.124 |
+| Forest | Second | 35.128 → 35.790 | 38.399 → 37.184 | 21.752 → 21.065 | 18.43 → 16.03 | 29.7 → 36.1 | 0.135 → 0.131 |
+| Forest | First | 35.079 → 35.449 | 37.891 → 40.196 | 21.958 → 21.729 | 18.44 → 16.12 | 29.7 → 35.8 | 0.129 → 0.130 |
+| Room | Second | 36.096 → 35.943 | 32.526 → 32.894 | 14.168 → 14.253 | 13.36 → 11.84 | 43.7 → 48.5 | 0.659 → 0.884 |
+| Room | First | 35.258 → 36.110 | 33.769 → 32.531 | 14.090 → 14.145 | 13.30 → 11.82 | 43.5 → 48.6 | 0.736 → 0.904 |
+| Room | Second | 35.354 → 35.262 | 33.113 → 33.264 | 13.914 → 13.971 | 13.34 → 11.84 | 43.5 → 48.6 | 0.742 → 1.035 |
+
+The larger limit saved 0.229–0.761 ms of replay per forest frame
+and improved average FPS in all three forest pairs. Forest p95
+increased twice. In the room, replay took 0.055–0.085 ms longer
+per frame and input waits rose in every pair. Room FPS fell slightly
+twice and rose once. Keep 100 as the default. For a draw-heavy scene
+where replay exceeds the frame budget, test 128 alongside 100 and
+check the effect on scenes with frequent CPU reads of GPU results.
+All 14,400 intervals exceeded 16.667 ms. Both saves retained their
+checksums. The runs reported no skipped GPU operations, stale
+submissions or sync timeouts.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
