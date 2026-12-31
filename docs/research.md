@@ -7108,6 +7108,70 @@ Observer spans do not identify the waiting API. Tracing adds overhead,
 including a file write at the last present. These overlaps help explain
 why guest throughput alone is an unreliable predictor of frame rate.
 
+### Reading command arguments ahead of replay
+
+The x86-64 runner stored each command in 176 bytes. The direct binding
+path reads its name and the first six integer registers. We prefetched
+the name and sixth register three commands ahead within the same list.
+On CPU 4 we alternated builds for 16 pairs after two warm-up pairs,
+using the [binding benchmarks](development.md#timing-queued-bindings).
+Each process checked the final bindings and measured ten batches of
+65,536 commands after three warmups.
+
+| Mix | Original ns/command | Prefetch ns/command | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Texture, uniform, storage and scissor | 12.22 | 12.31 | 6/16 |
+| With vertex buffers | 12.05 | 12.25 | 5/16 |
+| With program changes | 12.85 | 14.38 | 0/16 |
+
+The median of the process medians rose for all three mixes. We dropped
+the prefetch and traced copies in the draw path instead.
+
+### Rechecking guest uniforms across draws
+
+In the forest and room host profiles, 195 of 5,627 and 162 of 5,786
+replay worker samples respectively landed in libc with a return address
+at the draw's guest reader copy. The forest control uploaded 11.90 GB to
+the ring in 800 intervals. The [earlier experiment](#sharing-uniform-uploads-within-one-draw)
+looked for duplicates among descriptors in one draw. This experiment
+compares the same guest address across draws within a submission.
+
+Each recording slot remembers up to 128 uploads to a CPU-cached ring.
+Only guest uniforms of at least 512 bytes qualify. Address and length
+select a candidate. The guest reader compares every byte against the
+previous upload, even when the address and length match. A mismatch or
+a failed comparison takes the original upload path. Matching lengths
+preserve zero padding. A successful upload enters the table only after
+any slot change. Recycling the ring clears the table. Storage buffers,
+GPU-produced uniforms and vertex data stay on their existing paths.
+
+The slot test changed the last byte, shortened the range, forced a read
+failure and checked zero padding, uncached fallback and recycling. The
+triangle test drew two rows in one color and changed the bytes at the
+same address for the third row. Readback preserved both colors on the
+Radeon with dynamic uniforms enabled and disabled.
+
+We trained the host profile on both routes and verified identical code
+and read-only data across all six translated libraries. Each comparison
+used 100 items per submission. The first pair ran reuse first in the
+forest and control first in the room. The second reversed those orders.
+Values run from the control to the new build. Ring bytes include all
+uploads and descriptor padding, averaged over the draw count.
+
+| Route | Pair | Ring bytes/draw | Replay ms/frame | FPS | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 1 | 10,873 → 5,023 | 21.577 → 21.183 | 35.062 → 35.459 | 39.170 → 38.204 |
+| Forest | 2 | 10,913 → 5,115 | 21.753 → 21.367 | 34.930 → 35.202 | 40.538 → 43.034 |
+| Room | 1 | 9,513 → 4,422 | 13.992 → 13.714 | 36.120 → 35.846 | 32.497 → 32.354 |
+| Room | 2 | 9,537 → 4,564 | 14.224 → 13.969 | 36.110 → 36.191 | 32.651 → 32.690 |
+
+The renderer avoided 52–54% of the combined uploaded and reused bytes.
+Replay and time per draw fell in every pair. Room FPS and forest p95
+varied in direction. The second forest trial drew 1,139,470 times
+against 1,125,218 for its control. All 9,600 intervals exceeded 16.67 ms.
+Both checkpoint hashes matched. No run skipped GPU work, used stale
+submissions or timed out on synchronization.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

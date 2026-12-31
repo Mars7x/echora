@@ -1017,6 +1017,9 @@ struct Slot {
     fence: vk::Fence,
     ring: HostBuffer,
     ring_used: u64,
+    // Only CPU uploads bound as read-only uniforms in this recording.
+    // Address and size are hints. The bytes must still match on every hit.
+    uniforms: Box<[(u64, usize, u64); 128]>,
     descriptor_pool: vk::DescriptorPool,
     // If allocation failed, earlier sets still belong to this pool until
     // the slot's fence signals. At most one replacement per submission.
@@ -1104,6 +1107,7 @@ impl Slot {
             fence: vk::Fence::null(),
             ring: HostBuffer::empty(),
             ring_used: 0,
+            uniforms: Box::new([(0, 0, 0); 128]),
             descriptor_pool: vk::DescriptorPool::null(),
             retired_descriptor_pool: None,
             #[cfg(test)]
@@ -3196,6 +3200,43 @@ impl Renderer {
         Ok(placed)
     }
 
+    /// Recheck the complete guest range before reusing an immutable upload.
+    /// An exact length match preserves the descriptor's zero padding.
+    pub(crate) fn upload_guest_uniform(
+        &mut self,
+        guest: u64,
+        length: usize,
+        read: &dyn Fn(u64, &mut [u8]) -> Result<(), String>,
+        matches: Option<&dyn Fn(u64, &[u8]) -> bool>,
+    ) -> Result<(vk::Buffer, u64, u64), String> {
+        let range = descriptor_buffer_range(length);
+        let index = ((guest >> 8) ^ (guest >> 16) ^ (guest >> 24)) as usize & 127;
+        let compare = matches.filter(|_| length >= 512 && self.slot.ring.host_cached);
+        if let Some(equal) = compare {
+            let (address, size, offset) = self.slot.uniforms[index];
+            if address == guest
+                && size == length
+                && equal(guest, self.slot.ring.slice_mut(offset as usize, length))
+            {
+                self.stat("stat: uniform upload bytes reused", range);
+                return Ok((self.slot.ring.buffer, offset, range));
+            }
+        }
+        let (buffer, offset) = self.ring_upload_with(range, 256, |ring| {
+            let (data, padding) = ring.split_at_mut(length);
+            if !data.is_empty() {
+                read(guest, data)?;
+            }
+            padding.fill(0);
+            Ok(())
+        })?;
+        // The upload can flush. Publish only in the slot it actually used.
+        if compare.is_some() {
+            self.slot.uniforms[index] = (guest, length, offset);
+        }
+        Ok((buffer, offset, range))
+    }
+
     /// Upload a descriptor's bytes and initialize the rest of its range.
     pub(crate) fn ring_upload_padded(
         &mut self,
@@ -5242,6 +5283,7 @@ impl Renderer {
         }
         self.slot.pending_reads = pending_reads;
         self.slot.ring_used = 0;
+        self.slot.uniforms.fill((0, 0, 0));
         self.slot.sets_used = 0;
         self.slot.descriptors_used = [0; 4];
         Ok(wait)
@@ -11707,6 +11749,62 @@ mod tests {
             let emergency = &renderer.loop_trace_buffers[0];
             assert_eq!(emergency.completed, Some(serial));
             assert_eq!(emergency.long_or_stopped, [(1, [iterations, 256, 0, 33])]);
+        }
+    }
+
+    #[test]
+    fn guest_uniform_reuse_checks_contents_padding_and_slot_lifetime() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        let mut bytes = [7; 513];
+        let upload = |renderer: &mut Renderer, bytes: &[u8]| {
+            renderer
+                .upload_guest_uniform(
+                    0x1000,
+                    bytes.len(),
+                    &|_, out| {
+                        out.copy_from_slice(bytes);
+                        Ok(())
+                    },
+                    Some(&|_, previous| previous == bytes),
+                )
+                .unwrap()
+        };
+        let cached = renderer.slot.ring.host_cached;
+        let first = upload(&mut renderer, &bytes);
+        assert_eq!(first.2, 528);
+        assert_eq!(renderer.ring_read(first.1 + 513, 15), [0; 15]);
+        let same = upload(&mut renderer, &bytes);
+        assert_eq!(first == same, cached);
+        bytes[512] ^= 1;
+        let changed = upload(&mut renderer, &bytes);
+        assert_ne!(same, changed);
+        assert_eq!(renderer.ring_read(changed.1, bytes.len()), bytes);
+        assert!(
+            renderer
+                .upload_guest_uniform(
+                    0x1000,
+                    bytes.len(),
+                    &|_, _| Err("missing".into()),
+                    Some(&|_, _| false)
+                )
+                .is_err()
+        );
+        assert_eq!(changed == upload(&mut renderer, &bytes), cached);
+        let short = upload(&mut renderer, &bytes[..512]);
+        assert_ne!(short.1, changed.1);
+        renderer.slot.ring.host_cached = false;
+        assert_ne!(short, upload(&mut renderer, &bytes[..512]));
+        renderer.slot.ring.host_cached = cached;
+        // Submit and recycle the slot. No offset may survive its cursor reset.
+        renderer.commands().unwrap();
+        renderer.flush().unwrap();
+        for slot in std::iter::once(&renderer.slot).chain(&renderer.spares) {
+            if slot.ring.buffer == first.0 {
+                assert_eq!(slot.ring_used, 0);
+                assert!(slot.uniforms.iter().all(|&(_, length, _)| length == 0));
+            }
         }
     }
 

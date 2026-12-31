@@ -15333,7 +15333,11 @@ impl Nvn {
         backend
             .renderer
             .next_draw_timing(self.presented_frames, keys, draw.colors, draw.depth);
-        let result = backend.renderer.draw(&draw);
+        let result = backend
+            .renderer
+            .draw_checking_uniforms(&draw, &|guest, previous| {
+                core.memory.equals(guest, previous).unwrap_or(false)
+            });
         if !read_spans.is_empty() {
             backend.queue_reads.record(
                 backend.renderer.completed_serial(),

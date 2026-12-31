@@ -1256,7 +1256,7 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 25 examples
+The common runtime and translator contain the following 26 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
@@ -1270,7 +1270,7 @@ memory layout. Only one title supplied the gameplay measurements.
 | NVN recording and replay | [Read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place), [replay packed raster state](research.md#replaying-packed-raster-state-directly) | Many short recordings, calls and repeated list handles |
 | Draw setup | [Share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [index texture descriptors in blocks](research.md#indexing-texture-descriptors-in-blocks), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Repeated vertex input layouts or texture sampling |
 | GPU submissions | [Adjust the batch limit](research.md#adaptive-vulkan-batching) (opt-in) | Long sequences of draws or dispatches that frequently fill batches |
-| GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait) | Live DMA-BUF pages, partially overlapping submissions or short uniform ranges |
+| GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait), [reuse unchanged guest uniforms](research.md#rechecking-guest-uniforms-across-draws) | Live DMA-BUF pages, overlapping submissions, short GPU uniforms or repeated guest uniforms of at least 512 bytes in a CPU-cached ring |
 | Streaming | [Compare repeated packets in guest memory](research.md#comparing-repeated-streaming-packets-in-guest-memory) | Repeated inputs to the streaming decoder |
 
 Two additional [translator options](codegen-speed.md#direct-register-access-in-calling-windows-opt-in)
@@ -1628,6 +1628,7 @@ the number of bytes reaching a physical bus can be inferred from them.
 |---|---|
 | `stat: ring uploads` | Successful writes into the staging ring. A large upload may need several writes. |
 | `stat: ring upload bytes` | Bytes supplied by the CPU, including initialized padding inside descriptors. Gaps between allocations are excluded. |
+| `stat: uniform upload bytes reused` | Bytes saved by matching complete guest uniform ranges in the current recording slot, including descriptor padding. The benchmark prints these separately from actual ring uploads. |
 | `stat: resident upload bytes` | Portion of ring uploads destined for resident pool buffers. |
 | `stat: ring readback bytes` | Bytes queued for the CPU through the ring. Includes captures and archive requests that may later be canceled. |
 | `stat: resident readback bytes` | Portion of ring readbacks from resident buffers. Packed batches count the requested ranges, including repeated ranges. |

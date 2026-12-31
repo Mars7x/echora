@@ -1391,7 +1391,7 @@ impl Renderer {
             pool: Default::default(),
         };
         let result = self.without_occlusion_count(|renderer| {
-            renderer.draw_with_raster_scale(&draw, Some(Scale::ONE))?;
+            renderer.draw_with_raster_scale(&draw, Some(Scale::ONE), None)?;
             Ok(())
         });
         self.shader_clear_programs[slot] = Some(program);
@@ -1403,7 +1403,17 @@ impl Renderer {
     /// writes, its (stage index, binding) and the token of its contents
     /// after the next flush (`take_reads`).
     pub fn draw(&mut self, draw: &Draw) -> Result<Vec<((usize, u32), u64)>, String> {
-        self.with_bindings(|renderer| renderer.draw_with_raster_scale(draw, None))
+        self.with_bindings(|renderer| renderer.draw_with_raster_scale(draw, None, None))
+    }
+
+    /// Record a draw with a full byte comparison for guest uniform uploads.
+    /// A failed comparison always falls back to the normal guest reader.
+    pub fn draw_checking_uniforms(
+        &mut self,
+        draw: &Draw,
+        equal: &dyn Fn(u64, &[u8]) -> bool,
+    ) -> Result<Vec<((usize, u32), u64)>, String> {
+        self.with_bindings(|renderer| renderer.draw_with_raster_scale(draw, None, Some(equal)))
     }
 
     /// The draw has reserved its ring space. Never expose the source's
@@ -1442,6 +1452,7 @@ impl Renderer {
         &mut self,
         draw: &Draw,
         raster_scale: Option<Scale>,
+        equal: Option<&dyn Fn(u64, &[u8]) -> bool>,
     ) -> Result<Vec<((usize, u32), u64)>, String> {
         let empty = match draw.mesh {
             Some(MeshGroups::Direct(groups)) => groups.contains(&0),
@@ -1705,16 +1716,7 @@ impl Renderer {
                         }
                         (BufferPlan::Bytes(bytes), _) => self.ring_upload_padded(bytes)?,
                         (BufferPlan::Guest(guest, length), Some(read)) => {
-                            let range = descriptor_buffer_range(length);
-                            let (buffer, offset) = self.ring_upload_with(range, 256, |ring| {
-                                let (data, padding) = ring.split_at_mut(length);
-                                if !data.is_empty() {
-                                    read(guest, data)?;
-                                }
-                                padding.fill(0);
-                                Ok(())
-                            })?;
-                            (buffer, offset, range)
+                            self.upload_guest_uniform(guest, length, read, equal)?
                         }
                         (BufferPlan::Guest(..), None) => self.ring_upload_padded(&[])?,
                     };
@@ -2993,6 +2995,33 @@ pub(crate) mod tests {
         renderer.draw(&draw).unwrap();
         let texels = renderer.read_target(7).unwrap();
         assert_eq!(texels[0], [0.0, 1.0, 1.0, 1.0]);
+
+        // Repeat a guest upload, then change its color at the same address
+        // without submitting. The earlier draws must retain the first color.
+        let large_uniform = crate::FastMap::from_iter([((1, 0), (0x1000, 512))]);
+        let color = std::cell::Cell::new([0u8; 512]);
+        let read_color = |_, out: &mut [u8]| {
+            out.copy_from_slice(&color.get());
+            Ok(())
+        };
+        draw.uniforms = &tint_only;
+        draw.guest_uniforms = &large_uniform;
+        draw.read_guest = Some(&read_color);
+        let original = draw.fixed.scissor;
+        for (row, channel) in [0, 0, 8].into_iter().enumerate() {
+            let mut bytes = [0u8; 512];
+            bytes[channel..channel + 4].copy_from_slice(&1.0f32.to_le_bytes());
+            color.set(bytes);
+            draw.fixed.scissor = [0, row as i32, 1, 1];
+            renderer
+                .draw_checking_uniforms(&draw, &|_, previous| previous == color.get())
+                .unwrap();
+        }
+        let pixels = renderer.read_target(7).unwrap();
+        assert_eq!(pixels[0], [1.0, 1.0, 0.0, 1.0]);
+        assert_eq!(pixels[4], pixels[0]);
+        assert_eq!(pixels[8], [0.0, 1.0, 1.0, 1.0]);
+        draw.fixed.scissor = original;
 
         // Bind only the red word. The blue word from the previous upload
         // must be cleared before the shader reads the full vector.

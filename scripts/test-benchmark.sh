@@ -90,6 +90,8 @@ with open("synthetic report.json", "w") as f:
             "stat: queued read waits before uniform update": 1_000,
             "stat: queued read waits before counter report": 24,
             "stat: texture lookups covered by one virtual mapping": 123_456,
+            "stat: ring upload bytes": 5_000_000_000,
+            "stat: uniform upload bytes reused": 6_123_456_789,
             "stat: shared span index lookups": 8_300_000,
             "stat: draw input write lookups reused": 6_400_000,
             "stat: submissions": 2_000,
@@ -193,6 +195,7 @@ grep -Fxq 'Renderer phase commands 0.500 ms/frame' output
 grep -Fxq 'Submission slot reuse 1.803 s over the measured window' output
 grep -Fxq 'Slot reuse breakdown 0.000 s submitter, 1.690 s fence, 0.113 s other' output
 grep -Fxq 'Texture lookups covered by one virtual mapping 123,456' output
+grep -Fxq 'Ring bytes uploaded 5,000,000,000, uniform bytes reused 6,123,456,789' output
 grep -Fxq 'Shared span searches 8,300,000, draw input write checks reused 6,400,000' output
 grep -Fxq 'Memory pool wait preemptions 12,000' output
 grep -Fxq 'Memory pool wait 0.000 s over the measured window' output

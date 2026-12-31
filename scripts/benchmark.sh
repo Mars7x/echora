@@ -192,6 +192,10 @@ imported = notes.get("stat: dma-buf bytes imported", 0)
 reused_bytes = notes.get("stat: dma-buf bytes reused after pool release", 0)
 if imported or reused_bytes:
     print(f"DMA-BUF bytes imported {imported:,}, reused after pool release {reused_bytes:,}")
+uploaded = notes.get("stat: ring upload bytes")
+if uploaded is not None:
+    reused_uniforms = notes.get("stat: uniform upload bytes reused", 0)
+    print(f"Ring bytes uploaded {uploaded:,}, uniform bytes reused {reused_uniforms:,}")
 lookups = notes.get("stat: shared span index lookups")
 reused = notes.get("stat: draw input write lookups reused")
 if lookups is not None and reused is not None:
