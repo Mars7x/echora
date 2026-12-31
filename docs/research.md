@@ -7172,6 +7172,77 @@ against 1,125,218 for its control. All 9,600 intervals exceeded 16.67 ms.
 Both checkpoint hashes matched. No run skipped GPU work, used stale
 submissions or timed out on synchronization.
 
+### Choosing a uniform upload by address and length
+
+After [uniform reuse](#rechecking-guest-uniforms-across-draws), a
+private diagnostic kept the latest successful CPU upload for each
+guest address, length and kind within a recording slot. It compared
+the newly uploaded bytes with the previous copy. It checked only
+remaining uploads to CPU-cached rings. Counts exclude cache hits
+already served by the renderer. The comparison adds work, so we used
+these runs only to measure opportunities.
+
+| Route | Upload kind | Uploads | Same range | Equal contents | Equal payload bytes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Uniform ≥512 bytes | 827,127 | 457,736 | 457,736 | 2,507,744,636 |
+| Room | Uniform ≥512 bytes | 684,111 | 360,218 | 360,218 | 2,564,164,620 |
+| Forest | Uniform <512 bytes | 2,737,673 | 1,491,958 | 1,461,633 | 211,861,424 |
+| Room | Uniform <512 bytes | 2,900,444 | 1,679,884 | 1,619,089 | 235,508,504 |
+| Forest | Guest indices | 252,762 | 128,226 | 128,226 | 80,269,655 |
+| Room | Guest indices | 164,315 | 129,073 | 129,073 | 22,528,075 |
+
+The larger uniforms accounted for most of the duplicate bytes.
+The two routes repeated 78.4% and 77.9% of the remaining payload
+bytes in that group. The original index selected seven bits from
+the XOR of three shifted addresses. Addresses 32 KiB apart could
+pick the same entry and different lengths at one address always did.
+We tried the renderer's existing `FastHasher` on the address and length
+together. The table still has 128 entries. The index only selects a
+candidate. Reuse requires the exact address, length and a comparison
+of every byte. Neither the 512-byte cutoff nor padding rules changed.
+
+One diagnostic executable switched between the two lookups. Reusing
+compiler feedback produced 208 control-flow mismatch warnings. Both
+settings used 100 items per submission and the same translated libraries.
+We measured presents 3800–4600 in the forest and 4000–5600 in the room.
+Ring bytes include all uploads. Reused bytes count matching uniform
+ranges including padding. Both columns are per draw.
+
+| Route | Index | Draws | Ring bytes | Reused bytes | Uploads/draw | µs/draw | Replay ms/frame | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | Hash | 1,113,155 | 3071 | 7917 | 4.775 | 8.799 | 21.519 | 35.315 | 38.786 |
+| Forest | XOR | 1,119,637 | 4987 | 5873 | 5.152 | 8.729 | 21.38 | 35.216 | 39.907 |
+| Room | XOR | 1,380,056 | 4426 | 5015 | 4.411 | 8.725 | 13.975 | 36.171 | 32.213 |
+| Room | Hash | 1,374,706 | 2691 | 6678 | 4.162 | 8.833 | 14.253 | 36.325 | 32.203 |
+| Room | Hash | 1,373,803 | 2790 | 6705 | 4.158 | 8.618 | 13.775 | 35.953 | 32.779 |
+| Room | XOR | 1,372,515 | 4458 | 4989 | 4.408 | 8.677 | 13.825 | 35.968 | 32.566 |
+| Forest | XOR | 1,113,800 | 5069 | 5937 | 5.164 | 8.868 | 21.644 | 35.082 | 39.606 |
+| Forest | Hash | 1,093,258 | 3042 | 7786 | 4.736 | 8.672 | 20.857 | 35.984 | 37.344 |
+
+The new index cut ring bytes per draw by 37–40% in all four pairs.
+It also reduced the number of uploads per draw. Replay duration and
+time per draw rose in the first two pairs and fell in the reversed
+pairs. The second forest trial drew 1.8% fewer times than its control.
+We kept the lower upload traffic. These tests do not establish a
+frame-rate gain. All 12,000 intervals across the probe and comparisons
+exceeded 16.67 ms. No GPU operations were skipped, no submissions were
+stale and no sync timed out. Both checkpoint checksums matched.
+
+The [cache tests](development.md#testing-guest-uniform-reuse) cover
+the two formerly conflicting addresses, two lengths at one address
+and an actual collision under the new index. These and the triangle
+readback test passed on the Radeon with dynamic uniforms enabled and
+disabled.
+
+The release build without the switch uploaded 3,012 bytes per draw
+in the forest and 2,798 in the room. Its reused profile generated
+207 mismatch warnings. The forest drew 1,141,751 times and averaged
+34.820 FPS, with 21.407 FPS over the first 100 intervals and 38.244
+over the next 700. The room averaged 36.708 FPS. Replay averaged
+21.296 and 13.884 ms per frame respectively. All 2,400 intervals
+exceeded 16.67 ms. No GPU operations were skipped, no submissions
+were stale and no sync timed out. Both save hashes matched.
+
 ### Comparing graphics inputs before encoding push constants
 
 The [uniform reuse build](#rechecking-guest-uniforms-across-draws)

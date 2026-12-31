@@ -1019,7 +1019,7 @@ struct Slot {
     ring_used: u64,
     // Only CPU uploads bound as read-only uniforms in this recording.
     // Address and size are hints. The bytes must still match on every hit.
-    uniforms: Box<[(u64, usize, u64); 128]>,
+    uniforms: Box<[(u64, usize, u64); UNIFORM_ENTRIES]>,
     descriptor_pool: vk::DescriptorPool,
     // If allocation failed, earlier sets still belong to this pool until
     // the slot's fence signals. At most one replacement per submission.
@@ -1107,7 +1107,7 @@ impl Slot {
             fence: vk::Fence::null(),
             ring: HostBuffer::empty(),
             ring_used: 0,
-            uniforms: Box::new([(0, 0, 0); 128]),
+            uniforms: Box::new([(0, 0, 0); UNIFORM_ENTRIES]),
             descriptor_pool: vk::DescriptorPool::null(),
             retired_descriptor_pool: None,
             #[cfg(test)]
@@ -1328,6 +1328,14 @@ const MAX_SETS: u32 = 4096;
 
 pub(crate) fn descriptor_buffer_range(length: usize) -> u64 {
     (length as u64).max(16).next_multiple_of(16)
+}
+
+const UNIFORM_ENTRIES: usize = 128;
+
+fn uniform_index(guest: u64, length: usize) -> usize {
+    use std::hash::{BuildHasher, BuildHasherDefault};
+    let hash = BuildHasherDefault::<crate::fast_map::FastHasher>::default();
+    hash.hash_one((guest, length)) as usize % UNIFORM_ENTRIES
 }
 
 /// A descriptor pool for one submission's sets.
@@ -3210,7 +3218,9 @@ impl Renderer {
         matches: Option<&dyn Fn(u64, &[u8]) -> bool>,
     ) -> Result<(vk::Buffer, u64, u64), String> {
         let range = descriptor_buffer_range(length);
-        let index = ((guest >> 8) ^ (guest >> 16) ^ (guest >> 24)) as usize & 127;
+        // Nearby bindings and different lengths at the same address can
+        // displace one another. Mix both fields before choosing a candidate.
+        let index = uniform_index(guest, length);
         let compare = matches.filter(|_| length >= 512 && self.slot.ring.host_cached);
         if let Some(equal) = compare {
             let (address, size, offset) = self.slot.uniforms[index];
@@ -11750,6 +11760,48 @@ mod tests {
             assert_eq!(emergency.completed, Some(serial));
             assert_eq!(emergency.long_or_stopped, [(1, [iterations, 256, 0, 33])]);
         }
+    }
+
+    #[test]
+    fn uniform_cache_distinguishes_ranges_and_checks_colliding_addresses() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        if !renderer.slot.ring.host_cached {
+            return;
+        }
+        // The two addresses used to pick the same slot, as did both
+        // lengths at one address. All three ranges can stay live together.
+        let upload = |renderer: &mut Renderer, guest, length| {
+            renderer
+                .upload_guest_uniform(
+                    guest,
+                    length,
+                    &|_, data| {
+                        data.fill(7);
+                        Ok(())
+                    },
+                    Some(&|_, previous| previous.iter().all(|&v| v == 7)),
+                )
+                .unwrap()
+        };
+        let a = upload(&mut renderer, 0x1000, 512);
+        let b = upload(&mut renderer, 0x9000, 512);
+        let c = upload(&mut renderer, 0x1000, 513);
+        assert_eq!(upload(&mut renderer, 0x1000, 512), a);
+        assert_eq!(upload(&mut renderer, 0x9000, 512), b);
+        assert_eq!(upload(&mut renderer, 0x1000, 513), c);
+
+        // A different address must still go through the reader even
+        // when its bytes compare equal to the displaced upload.
+        let collision = (0x2000..0x20_0000)
+            .step_by(256)
+            .find(|&guest| uniform_index(guest, 512) == uniform_index(0x1000, 512))
+            .unwrap();
+        let d = upload(&mut renderer, collision, 512);
+        assert_ne!(d, a);
+        assert_eq!(upload(&mut renderer, collision, 512), d);
+        assert_ne!(upload(&mut renderer, 0x1000, 512), d);
     }
 
     #[test]

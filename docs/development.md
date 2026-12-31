@@ -776,6 +776,25 @@ Vulkan available, `ECHORA_GPU=1 cargo test -p echora-runtime --lib deferred_text
 checks that two GPU-written handles reach the right slots while the
 next handle stays on the GPU.
 
+## Testing guest uniform reuse
+
+With a Vulkan device available, run the renderer tests for
+[uniform upload reuse](research.md#choosing-a-uniform-upload-by-address-and-length)
+and verify the rendered colors after guest memory changes.
+
+```sh
+for dynamic in 1 0; do
+  ECHORA_DYNAMIC_UNIFORMS=$dynamic cargo test --frozen -p echora-gpu --lib -- \
+    uniform_cache_distinguishes guest_uniform_reuse a_triangle_draws --test-threads=1
+done
+```
+
+These tests return early without a device. The collision test also
+requires a CPU-cached ring. Compare `stat: ring upload bytes` and
+`stat: uniform upload bytes reused` per draw across matching routes.
+The first counts all ring uploads. The second measures avoided uniform
+copies including padding. Hits still read guest memory for comparison.
+
 ## Testing uniform updates
 
 Run `cargo test -p echora-runtime --lib uniform_update` to check the
