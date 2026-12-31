@@ -226,6 +226,11 @@ if "stat: replay thread ns waiting for inputs" in notes:
 submissions = notes.get("stat: submissions")
 if submissions:
     print(f"GPU submissions {submissions:,}")
+    print(f"GPU submissions per frame {submissions / intervals:.2f}")
+    early = notes.get("stat: early CPU dependency submissions")
+    if early is not None:
+        print(f"Early GPU submissions for CPU dependencies {early:,} "
+              f"({early / submissions:.1%} of submissions)")
     submit_ns = notes.get("stat: submit thread ns in vkQueueSubmit")
     if submit_ns is not None:
         print(f"Submission thread {submit_ns / 1e9:.3f} s at "

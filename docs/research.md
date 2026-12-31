@@ -6590,6 +6590,37 @@ All 7,200 measured intervals exceeded 16.667 ms. The saves retained
 their checksums. No run reported skipped GPU work, stale submissions
 or sync timeouts.
 
+### Prefetching pointers in comparison loops
+
+After the [guest memory measurements](#large-pages-for-shared-guest-memory-on-linux)
+we tried an x86-64 T0 prefetch in two structured comparison loops.
+Both loaded a pointer from an indexed table and later used it as the
+base of a load. The trial looked up the guest reservation once at loop
+entry and checked the pointer against its length before each hint.
+We kept guest loads, stores and their permission checks in order.
+The first prototype called the address lookup inside the loop.
+We moved it out before timing and verified both hints in the assembly.
+
+We collected fresh compiler feedback for the two changed functions on
+both routes and retained the existing profiles for other functions.
+We refreshed the ordered byte count and checked that only the first
+of six translated libraries changed among the executable and shared
+libraries. The timed library had no profiling counters. Each cell
+shows control → trial. Guest work and rates refer to thread 85.
+
+| Route | Trial ran | FPS | p95 ms | Billion instructions | Instructions/µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | First | 35.044 → 34.122 | 39.413 → 43.901 | 33.54 → 36.93 | 2,509 → 2,657 |
+| Forest | Second | 35.042 → 34.490 | 38.387 → 42.968 | 33.61 → 34.97 | 2,526 → 2,564 |
+| Room | Second | 35.264 → 35.806 | 33.367 → 33.065 | 71.22 → 68.64 | 2,663 → 2,635 |
+| Room | First | 35.547 → 35.587 | 33.250 → 33.147 | 64.20 → 70.42 | 2,428 → 2,671 |
+
+Both forest runs executed more instructions and took longer on
+thread 85 despite higher instruction rates. Room FPS gains ranged
+from 0.040 to 0.542. We left the translator unchanged. All 9,600
+intervals exceeded 16.667 ms. The saves matched their checksums.
+No run reported skipped GPU work, stale submissions or sync timeouts.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

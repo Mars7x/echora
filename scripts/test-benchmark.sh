@@ -93,6 +93,7 @@ with open("synthetic report.json", "w") as f:
             "stat: shared span index lookups": 8_300_000,
             "stat: draw input write lookups reused": 6_400_000,
             "stat: submissions": 2_000,
+            "stat: early CPU dependency submissions": 615,
             "stat: submit thread ns in vkQueueSubmit": 629_520_000,
             "before profile: stat: images retained by later texture pool users": 345,
             "before profile: stat: texture pool waits for retired views": 3,
@@ -119,6 +120,7 @@ with open("synthetic report.json", "w") as f:
             "thread_window_instructions": {"1": 6_000_000_000, "42": 4_000_000_000},
         }}
     if case == "rotated":
+        nvn["gpu_notes"]["stat: submissions"] = 1_600
         nvn["gpu_notes"]["stat: texture pool rotations"] = 12
         nvn["gpu_notes"]["stat: texture pool descriptors synchronized"] = 1_045
     if case == "idle":
@@ -169,6 +171,8 @@ grep -Fxq 'Deferred uniform updates 1,203' output
 grep -Fxq 'Queued read waits before uniform update 1,000' output
 grep -Fxq 'Queued read waits before counter report 24' output
 grep -Fxq 'GPU submissions 2,000' output
+grep -Fxq 'GPU submissions per frame 1.25' output
+grep -Fxq 'Early GPU submissions for CPU dependencies 615 (30.8% of submissions)' output
 grep -Fxq 'Submission thread 0.630 s at 314.76 µs/submit' output
 grep -Fxq 'Loading images retained by later texture pool users 345, waits 3' output
 grep -Fxq 'Images retained by later texture pool users 1,200, waits 8' output
@@ -196,16 +200,19 @@ grep -Fxq 'Deferred uniform reads 1817' output
 grep -Fxq 'GPU replay 43.125 ms/frame (60 Hz budget 16.667 ms)' output
 grep -Fxq 'Guest thread 42 execution 3.125 ms/frame' output
 grep -Fxq 'Draw calls 0.015 ms/frame' output
+grep -Fxq 'GPU submissions per frame 2.50' output
 grep -Fxq 'Guest thread 42 ran 4,000,000,000 instructions in 2.500 s (1600.00 instructions/µs)' output
 grep -Fxq 'Draw calls 1,000 at 12.345 µs/draw' output
 grep -q '^3800–4600 ' output
 grep -q '^3800–3900 ' output
 grep -q '^3900–4600 ' output
 "$benchmark" --room rotated "start save" > output
+grep -Fxq "GPU submissions per frame 1.00" output
+if grep -q "^Early GPU submissions" output; then exit 1; fi
 grep -Fxq 'Texture pool rotations 12, descriptors synchronized 1,045' output
 grep -Fxq 'Texture pool rewrite waits 0.000 s (0 active, 0 older spare)' output
 "$benchmark" --room idle "start save" > output
-if grep -Eq 'ms/frame|instructions/µs|µs/draw|µs/check|µs/submit|per submission|^3800–3900 ' output; then exit 1; fi
+if grep -Eq 'GPU submissions per frame|Early GPU submissions|ms/frame|instructions/µs|µs/draw|µs/check|µs/submit|per submission|^3800–3900 ' output; then exit 1; fi
 "$benchmark" --leave-room clean "start save" > output
 grep -q 'Updated progress' output
 if "$benchmark" --leave-room unchanged "start save" > output 2>&1; then exit 1; fi

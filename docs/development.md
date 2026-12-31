@@ -1543,6 +1543,15 @@ measures the host wait, so it can include scheduling delays. An explicit
 flush or a poll outside slot rotation contributes to none of these three
 numbers. Older reports show only the total.
 
+GPU submissions per frame divides the measured Vulkan submissions by
+the number of present intervals. When the renderer reports early GPU
+submissions for CPU dependencies, the percentage uses all measured
+submissions as its denominator. A compute dispatch with bounded uniform
+writes can submit a batch of at least 32 items early so a later CPU read
+has less work to wait for. An early submission can finish before the read.
+The batch limit set by `ECHORA_SUBMIT_ITEMS` applies separately.
+Compare input waits, pool waits and frame times alongside these counters.
+
 For a before-and-after graphics measurement, use the same game data,
 driver, settings and warmed shader cache. Run each build through the same
 scene, alternating builds on the same boot. For the forest in the supported
