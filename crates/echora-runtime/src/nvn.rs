@@ -6378,6 +6378,33 @@ impl Nvn {
         }
     }
 
+    /// One completed pre-wait round. A call may need another round
+    /// if replay recorded new writes while the worker released the lock.
+    pub(crate) fn note_gpu_pre_wait(
+        &mut self,
+        sync: Option<u64>,
+        marker: u64,
+        elapsed: std::time::Duration,
+    ) {
+        let Some(backend) = self.gpu.as_mut() else {
+            return;
+        };
+        let (checks, ns) = match (sync, marker) {
+            (None, 0) => (
+                "stat: mapped read submission checks",
+                "stat: mapped read submission ns",
+            ),
+            (None, _) => (
+                "stat: mapped read marker checks",
+                "stat: mapped read marker ns",
+            ),
+            (Some(_), 0) => ("stat: sync submission checks", "stat: sync submission ns"),
+            (Some(_), _) => ("stat: sync marker checks", "stat: sync marker ns"),
+        };
+        backend.stat(checks, 1);
+        backend.stat(ns, elapsed.as_nanos() as u64);
+    }
+
     /// A guest thread held the NVN state `time` for call `name`.
     pub fn note_held(&mut self, name: &str, time: std::time::Duration) {
         thread_local! {

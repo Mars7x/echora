@@ -7470,7 +7470,10 @@ impl Nvn {
             .min(backend.observable_serial);
         if !backend.page_table_writes
             || target <= done
-            || backend.unbounded_write_serial > done
+            // shared_write_serial includes every unbounded writer as a
+            // lower bound. Only one at or beyond the target rules out
+            // stopping at an earlier batch without checking the range.
+            || backend.unbounded_write_serial >= target
             || length == 0
             || super::debug_var_os("ECHORA_UNBOUNDED_WRITE_WAITS").is_some()
         {
@@ -25627,6 +25630,17 @@ mod replay_input_wait_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn invalidate_stops_at_the_last_alias_writer() {
+        check_earlier_writer(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalidate_waits_for_an_unbounded_writer_before_disjoint_writes() {
+        check_earlier_writer(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_earlier_writer(bounded: bool) {
         let Some((mut nvn, _memory, _, base, alias)) = imported_pool_fixture() else {
             return;
         };
@@ -25636,7 +25650,7 @@ mod replay_input_wait_tests {
         backend.renderer.flush().unwrap();
         backend.renderer.upload_resident(base, 0, &[1; 16]).unwrap();
         let first = backend.renderer.recorded_serial();
-        backend.record_page_table_write(first, Some(vec![first_span].into()));
+        backend.record_page_table_write(first, bounded.then(|| vec![first_span].into()));
         backend.renderer.submit_through(first).unwrap();
         backend
             .renderer
@@ -25648,6 +25662,16 @@ mod replay_input_wait_tests {
         backend.observable_serial = second;
         let completed = backend.renderer.completed_serial();
         assert_eq!(nvn.earlier_pool_writer(1, 0, 9), None);
+        // Outside both bounded spans, an unknown first write is still
+        // a dependency. A bounded first write can be ruled out.
+        assert_eq!(
+            nvn.earlier_pool_writer(1, 12, 4),
+            Some(if bounded {
+                completed
+            } else {
+                first.max(completed)
+            })
+        );
         assert_eq!(nvn.earlier_pool_writer(1, 0, 8), Some(first.max(completed)));
         assert_eq!(
             nvn.pool_read_wait_serial(1, 0, 8).unwrap(),
@@ -25671,7 +25695,16 @@ mod replay_input_wait_tests {
         backend.renderer.wait_for(first).unwrap();
         assert!(nvn.pool_read_disjoint(1, 0, 8));
         assert!(!nvn.pool_read_disjoint(1, 0, 9));
-        eprintln!("checked earlier writer on imported guest memory");
+        if !bounded {
+            // Later work can become unbounded too. The previously
+            // disjoint read must then depend on the new batch.
+            let backend = nvn.gpu.as_mut().unwrap();
+            backend.record_page_table_write(second, None);
+            assert_eq!(nvn.earlier_pool_writer(1, 0, 8), None);
+            eprintln!("checked earlier unbounded writer on imported guest memory");
+        } else {
+            eprintln!("checked earlier writer on imported guest memory");
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -5507,6 +5507,128 @@ repeated at 28.138 FPS in the forest and 27.218 in the room. The p95
 times were 47.042 and 40.457 ms. All replay checks passed, the
 checkpoint checksums matched and every interval exceeded 16.67 ms.
 
+### Submitting mapped writes at guest signals
+
+A private diagnostic timed waits before the actual mapped read or
+blocking sync call. The duration includes selecting a writer, releasing
+the NVN lock, waiting for GPU progress and reacquiring the lock.
+One call can check multiple writers if replay advances. Times below
+sum across workers, so they can overlap. A marker can signal before
+the batch ends. A whole submission can instead use its timeline signal.
+
+| Route | Wait target | Checks | Poll sleeps | Timeline waits | µs/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Sync marker | 448 | 6,016 | 0 | 836 |
+| Forest | Mapped read marker | 397 | 6,031 | 0 | 914 |
+| Forest | Mapped read submission | 1,167 | 0 | 858 | 1,200 |
+| Room | Sync marker | 1 | 6 | 0 | 0.3 |
+| Room | Mapped read marker | 2,055 | 59,404 | 0 | 3,842 |
+| Room | Mapped read submission | 1,595 | 0 | 1,473 | 1,233 |
+
+A trial submitted a recording when a guest sync or event marked new
+page-table writes in that recording. The CPU still waited for the
+required marker or batch and rechecked the dependencies. We compared
+both policies in the same binary with the usual 100-item limit.
+The two wait columns include only mapped reads and are ms/frame.
+
+| Route in run order | At signal | Submissions/frame | Marker | Batch | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Room | Yes | 19.81 | 3.805 | 0.545 | 37.390 | 31.529 |
+| Room | No | 13.36 | 3.796 | 1.258 | 36.393 | 32.021 |
+| Forest | No | 18.44 | 0.872 | 1.283 | 35.422 | 37.204 |
+| Forest | Yes | 25.14 | 1.273 | 0.402 | 34.958 | 38.890 |
+| Forest | Yes | 25.45 | 1.241 | 0.436 | 34.663 | 42.689 |
+| Forest | No | 18.66 | 0.949 | 1.223 | 34.942 | 38.525 |
+| Room | No | 13.34 | 3.797 | 1.233 | 36.713 | 31.843 |
+| Room | Yes | 19.79 | 3.939 | 0.477 | 37.143 | 31.858 |
+
+Early submission shortened whole-batch waits on both routes. The room
+gained 0.43–1.00 FPS, while the forest lost 0.28–0.46 FPS and its
+p95 rose in both pairs. The broad rule added over six submissions per
+frame. We dropped it.
+
+The diagnostic and trial reused compiler feedback with 175 and 176
+control-flow mismatches respectively. All six translated bundles
+and the guest library matched the control. The ten runs missed the
+frame budget on all 12,000 intervals. We saw no double dispatches,
+skipped GPU operations, stale submissions or sync timeouts. Both
+checkpoint hashes matched.
+
+To identify a smaller set of signals, we traced presents 4,160–4,219
+on each route. For each batch containing a mapped write followed by
+a signal we recorded the marker, event or sync kind, item count and
+whether the batch contained unbounded writes. We matched the serial
+to later waits, including batches with multiple signals. Batches
+with just one qualifying signal, a guest event after one item with
+bounded writes, accounted for 31.61 of 93.86 ms of whole-batch waits
+in the forest and 40.74 of 72.47 ms in the room. These times exclude
+selecting the writer. They include waits on batches with no signal
+in the trace window in the totals. This diagnostic had 179 compiler
+feedback mismatches. Both routes passed the same integrity checks.
+
+We tried submitting only at guest events after one work item with
+new mapped writes. This trial kept sync fences and longer batches on
+the original path. The averages below count submissions and sum wait
+durations per frame. The sync column adds both kinds of sync pre-wait.
+The marker and batch columns again refer to mapped reads.
+
+| Route | One item | Submissions | Marker ms | Batch ms | Sync ms | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | Yes | 19.97 | 0.918 | 1.025 | 1.197 | 34.708 | 38.388 |
+| Forest | No | 18.54 | 0.922 | 1.111 | 0.829 | 35.208 | 40.700 |
+| Room | No | 13.33 | 4.143 | 1.353 | 0.000 | 36.134 | 32.608 |
+| Room | Yes | 15.44 | 3.896 | 1.038 | 0.005 | 36.867 | 31.662 |
+
+The room gained 0.73 FPS. In the forest additional sync wait time
+exceeded the reduction in whole-batch waits. The forest lost 0.50 FPS.
+We kept ordinary batching. The build had 175 compiler feedback mismatches.
+All six bundles and the guest library matched. Both checkpoint hashes
+passed and all 4,800 intervals exceeded the budget. No run reported
+double dispatches, skipped operations, stale submissions or sync timeouts.
+
+### Waiting through earlier writes with unknown bounds
+
+Previously any pending write with unknown bounds forced the mapped
+read to use the global wait target. The shared file lookup already
+includes the last such batch as a minimum. A later batch can be
+excluded if its writes are all bounded and disjoint from the full
+read through every alias. Unknown writes at or beyond the target,
+incomplete mappings and separate resident mirrors retain the original
+path. The worker checks again after reacquiring the NVN lock.
+
+On Radeon the [mapped read test](development.md#testing-mapped-reads-on-linux)
+first failed because an unbounded writer in batch two prevented the
+lookup from returning that batch when the next one touched only
+adjacent bytes. The revised test passed on imported guest memory.
+A one-byte overlap or a new unbounded write in the later batch still
+prevents taking the earlier fence. The earlier batch must finish even
+when no bounded write overlaps.
+
+A temporary counter found the additional opportunity in five of
+1,112 earlier-writer selections over the forest route. None of the
+1,350 selections in the room used it. We kept the narrower wait for
+other workloads that mix bounded and unbounded writes. The diagnostic
+ran at 35.101 FPS in the forest and 36.695 FPS in the room. With
+176 control-flow mismatches against the host profile, this run
+measures coverage only. The guest libraries matched. Both sessions
+passed the integrity checks and all 2,400 intervals exceeded budget.
+
+The benchmark now reports completed pre-wait checks and elapsed time
+by call and target. We verified the output with a synthetic report
+and two runs of the final source. This build reused feedback with
+253 control-flow mismatches. These runs check the counters, and are
+unsuitable for attributing a throughput change across builds.
+
+| Route | Mapped marker ms/frame | Mapped batch ms/frame | Sync marker ms/frame | FPS | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 0.876 | 1.298 | 1.012 | 34.562 | 41.850 |
+| Room | 3.979 | 1.344 | 0.002 | 36.046 | 32.740 |
+
+Neither run selected a whole-batch sync target. All 2,400 intervals
+exceeded 16.67 ms. The guest library and six translated bundles matched
+the control. Both save hashes matched. No run had double dispatches,
+skipped GPU operations, stale submissions or sync timeouts.
+
 ### Direct forward jumps in split windows
 
 [Forward dispatch](codegen-speed.md#forward-dispatch-opt-in) on the 36

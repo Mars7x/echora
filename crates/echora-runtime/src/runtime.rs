@@ -6478,7 +6478,12 @@ impl Worker {
             let pre_wait = std::time::Instant::now();
             // The replay may record more while the lock is free: a few
             // rounds, so what the call itself waits for has finished.
-            for _ in 0..3 {
+            for round in 0..3 {
+                let started = if round == 0 {
+                    pre_wait
+                } else {
+                    std::time::Instant::now()
+                };
                 let serial = match sync {
                     Some(sync) => nvn.sync_wait_serial(sync),
                     None => {
@@ -6549,6 +6554,7 @@ impl Worker {
                         }
                     }
                 }
+                nvn.note_gpu_pre_wait(sync, marker, started.elapsed());
             }
             crate::timeline::span(
                 self.core.current_thread_id,

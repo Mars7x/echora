@@ -113,6 +113,14 @@ with open("synthetic report.json", "w") as f:
             "stat: shared spans held at submissions": 195_600,
             "stat: replay thread us waiting for the lock": 911_000,
             "stat: replay thread ns waiting for inputs": 1_875_000_000,
+            "stat: mapped read marker checks": 2_050,
+            "stat: mapped read marker ns": 6_000_000_000,
+            "stat: mapped read submission checks": 1_500,
+            "stat: mapped read submission ns": 2_000_000_000,
+            "stat: sync marker checks": 2,
+            "stat: sync marker ns": 0,
+            "stat: sync submission checks": 5,
+            "stat: sync submission ns": 1_600_000,
             "stat: flush ns waiting for the other slot": 1_803_452_056,
             "stat: slot reuse ns submitter": 0,
             "stat: slot reuse ns fence": 1_690_000_000,
@@ -203,6 +211,10 @@ NVN lock held during nvnSyncWait 0.500 ms/frame
 NVN lock held during nvnTextureInitialize 0.250 ms/frame"
 grep -Fxq 'Replay lock wait 0.911 s over the measured window' output
 grep -Fxq 'Replay input wait 1.875 s over the measured window' output
+grep -Fxq 'GPU pre-wait for mapped read marker 2,050 checks, 3.750 ms/frame' output
+grep -Fxq 'GPU pre-wait for mapped read submission 1,500 checks, 1.250 ms/frame' output
+grep -Fxq 'GPU pre-wait for sync marker 2 checks, 0.000 ms/frame' output
+grep -Fxq 'GPU pre-wait for sync submission 5 checks, 0.001 ms/frame' output
 grep -Fxq 'GPU replay 34.500 s over the measured window' output
 grep -Fxq 'GPU replay 21.562 ms/frame (60 Hz budget 16.667 ms)' output
 grep -Fxq 'Texture bindings per frame 1,125.00 hits, 125.00 misses (90.0% hit rate)' output

@@ -852,7 +852,9 @@ The test checks that a write touching that span only through padding
 can proceed. Extending the write by one byte must leave it queued until
 the reader finishes. Resuming replay must update exactly five bytes.
 
-For mapped reads on Linux, run
+## Testing mapped reads on Linux
+
+Run
 `ECHORA_GPU=1 cargo test --frozen -p echora-runtime --lib invalidate_stops_at_the_last_alias_writer -- --nocapture`
 with threaded replay. Look for `checked earlier writer on imported guest memory`.
 The test can return early if the driver cannot import the backing pages.
@@ -861,6 +863,28 @@ finish at the first batch while a second batch remains unsubmitted.
 A marker inside a batch still uses the earlier event check.
 The report counter `stat: mapped reads waiting on the submission timeline`
 counts wait attempts, including retries after the one millisecond timeout.
+
+For [earlier writes with unknown bounds](research.md#waiting-through-earlier-writes-with-unknown-bounds),
+use the filter `invalidate_waits_for_an_unbounded_writer` with the same
+command. Check for `checked earlier unbounded writer on imported guest memory`.
+The test keeps the first submission as a dependency for every byte.
+A later disjoint write can stay unsubmitted. Extending the read by
+one byte into the later write or adding a new unbounded write must
+restore the full dependency.
+
+The [benchmark](research.md#submitting-mapped-writes-at-guest-signals)
+reports GPU pre-waits by call (mapped read or blocking sync) and
+target (marker or submission). Each check counts one selected target,
+even if already complete on the first poll. A single call may check
+up to three targets if replay progresses between checks. Calls with
+no target do not contribute. Timings include selecting the target,
+waiting and reacquiring the NVN lock. They exclude the actual NVN
+call afterward. Durations can overlap across threads. Reports store
+nanoseconds under `stat: mapped read marker ns` and the corresponding
+keys for the other three cases. The benchmark divides by the measured
+present count to report ms/frame.
+
+## Stress testing uniform updates
 
 For a [stress comparison](research.md#queueing-uniform-updates-behind-shared-readers)
 set `ECHORA_UNIFORMS_IN_PLACE=all` on the forest benchmark. This

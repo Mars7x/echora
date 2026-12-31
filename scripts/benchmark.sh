@@ -266,6 +266,14 @@ for label, micros in [
 if "stat: replay thread ns waiting for inputs" in notes:
     seconds = notes["stat: replay thread ns waiting for inputs"] / 1e9
     print(f"Replay input wait {seconds:.3f} s over the measured window")
+for kind in ("mapped read", "sync"):
+    for target in ("marker", "submission"):
+        key = f"stat: {kind} {target}"
+        checks = notes.get(f"{key} checks")
+        ns = notes.get(f"{key} ns")
+        if checks and ns is not None:
+            print(f"GPU pre-wait for {kind} {target} {checks:,} checks, "
+                  f"{ns / intervals / 1e6:.3f} ms/frame")
 submissions = notes.get("stat: submissions")
 if submissions:
     print(f"GPU submissions {submissions:,}")
