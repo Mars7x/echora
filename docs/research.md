@@ -6226,6 +6226,44 @@ remains the packed raster build. All 9,600 intervals exceeded 16.67 ms,
 both saves verified, and no run skipped GPU work, submitted stale
 commands or timed out on sync.
 
+### Waiting for mapped reads and counting parked workers
+
+When a mapped read needs a submitted batch with a tracked timeline
+signal, the guest worker can release the NVN lock and wait for the
+signal. The worker still checks completion under the lock after waking
+and checks for shutdown after a timeout of one millisecond. A marker
+can pass before its batch finishes, so reads that depend on a marker
+keep polling. A Radeon test checked the earlier writer through an
+alias while a later batch stayed unsubmitted.
+
+We compared the installed packed raster build with a fresh build at
+`534b3d6a`. The fresh build also included the [extended recorder](#recording-counters-deferred-textures-and-render-settings)
+and [scheduler counts](#counting-waiting-children-under-the-machine-lock).
+Moving the workspace changed Rust symbol names. We checked the generated
+source for all 200 profiled regions, updated the three batches of
+compiler feedback to match the new symbols, refreshed the library
+order files and trained the host on both routes. These comparisons
+include the build and layout differences.
+
+| Route | Run order | FPS | p95 ms | Parked worker lock time µs/frame | Timeline waits |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Fresh | 34.230 | 38.019 | 135 | 974 |
+| Forest | Installed | 34.437 | 40.158 | 213 | — |
+| Room | Installed | 35.053 | 33.932 | 206 | — |
+| Room | Fresh | 34.867 | 33.617 | 134 | 1,353 |
+| Forest | Installed | 35.133 | 38.542 | 207 | — |
+| Forest | Fresh | 34.959 | 40.414 | 135 | 761 |
+| Room | Fresh | 35.264 | 33.583 | 133 | 1,203 |
+| Room | Installed | 34.963 | 33.779 | 208 | — |
+
+The lock column sums `thread_time_us.lock_held` for parked workers
+10000–10005. They rechecked queues 395–408 times per frame. Their
+lock time fell in every comparison. The fresh build lost 0.17–0.21 FPS
+in the forest and the room changed winner with run order. The installed
+runner remains unchanged. Every one of 9,600 intervals exceeded 16.67 ms.
+Both checkpoint hashes matched and all runs recorded zero skipped GPU
+operations, stale submissions and sync timeouts.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
