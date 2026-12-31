@@ -2545,6 +2545,30 @@ ordering alone, replay with `ECHORA_HUGE_TEXT=0`. To undo the layout,
 move the generated order and size files out of `layout/` and repeat the build.
 Host profile feedback is a separate setting.
 
+Check for stale symbol names after changing the toolchain, dependencies
+or build options. For example, in Bash with GNU binutils, count distinct
+function names in the guest library order file and the subset present
+in the linked library.
+
+```bash
+(
+  cd "$translation" || exit 1
+  export LC_ALL=C
+  library=libechora_guest_shared.so
+  sort -u "layout/$library.order" | wc -l
+  comm -12 <(sort -u "layout/$library.order") \
+    <(nm --defined-only "target/release/$library" |
+      awk '$2 ~ /^[TtWw]$/ {print $3}' | sort -u) | wc -l
+)
+```
+
+The generated build script suppresses linker warnings about unmatched
+entries. A successful link can leave many functions outside the ordered
+prefix. A name match alone does not establish its final position. Inspect
+`nm -n` on the unstripped library to check addresses. If many entries are
+missing, collect a new profile with the matching build and regenerate
+the layout. See the [guest library comparison](research.md#refreshing-guest-library-symbol-order).
+
 ## Profiling translated regions
 
 The [200-region experiment](research.md#extending-foreground-profile-feedback-to-200-regions)

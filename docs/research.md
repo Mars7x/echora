@@ -7356,6 +7356,51 @@ library. These runs do not establish a gameplay speedup.
 All 9,600 intervals exceeded 16.67 ms. No GPU operations were skipped,
 no submissions were stale and no sync timed out. Both save hashes matched.
 
+### Refreshing guest library symbol order
+
+Only 25 of the 100 names in the [guest library order file](codegen-speed.md#profile-guided-code-layout)
+matched the build with streamlined atomics. In a private copy we matched
+53 more by ignoring the Rust crate disambiguator on Echora crates when
+there was exactly one candidate. We used the current symbol names in
+the original rank order and omitted the 22 unresolved entries. This
+controlled experiment kept the old ranking. For routine builds use a
+fresh profile instead.
+
+The same 78 functions occupied 71,363 bytes in each build. Their
+address ranges touched 32 distinct 4 KiB pages before relinking and
+18 after. The first ten went from 13 pages to four. These are static
+counts from symbol addresses and sizes. The executable mapping was
+smaller than a whole 2 MiB page. The runner, six translated libraries
+and exported guest symbol names and types matched.
+
+All eight Radeon runs moved 180 MiB from seven mappings to huge
+pages. The submission limit, windows and guest instruction rate
+calculation follow the [atomic helper trials](#streamlining-guest-atomic-checks).
+
+| Route in run order | Order | Draws | Guest MIPS | Replay ms/frame | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Refreshed | 1,094,786 | 248.33 | 21.331 | 35.359 | 39.047 |
+| Forest | Original | 1,118,878 | 247.63 | 21.444 | 35.565 | 39.632 |
+| Room | Original | 1,377,890 | 269.84 | 14.023 | 35.717 | 33.103 |
+| Room | Refreshed | 1,372,931 | 274.62 | 13.920 | 36.186 | 32.197 |
+| Room | Refreshed | 1,375,455 | 277.15 | 14.029 | 36.360 | 32.224 |
+| Room | Original | 1,371,782 | 269.93 | 13.883 | 35.800 | 32.664 |
+| Forest | Original | 1,116,405 | 247.91 | 21.470 | 35.526 | 39.539 |
+| Forest | Refreshed | 1,093,887 | 252.68 | 20.958 | 36.236 | 37.077 |
+
+The room gained 0.469 and 0.560 FPS in opposite run orders. The
+forest lost 0.206 FPS and gained 0.710 FPS. Both refreshed forest
+runs drew about 2% fewer times than their controls. Guest throughput
+rose and p95 fell in all four pairs, although the first forest
+throughput change was under 0.3%. We retained the private build for
+further comparisons. With only two pairs per route and variable
+draw counts, these results cannot establish a forest FPS gain or
+predict the effect of regenerating the entire layout on another title.
+
+Every one of the 9,600 intervals exceeded 16.67 ms. Neither route
+skipped GPU operations, submitted stale lists or timed out on
+synchronization. Both checkpoint checksums matched.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
