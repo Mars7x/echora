@@ -7896,6 +7896,37 @@ mod tests {
     }
 
     #[test]
+    fn parallel_workers_resume_a_timed_wait_once_without_an_external_signal() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let mut m = thread_machine();
+        m.layout.workers = 2;
+        m.memory
+            .map(0x1000, PAGE_SIZE, READ | EXECUTE, STATE_CODE, "guest code")
+            .unwrap();
+        zero_handle_wait_args(&mut m, 2_000_000);
+        let visits = AtomicUsize::new(0);
+        let started = std::time::Instant::now();
+        let result = m.run_generated(|core| {
+            if visits.fetch_add(1, Relaxed) == 0 {
+                Err(Trap::SupervisorCall { number: 0x18 })
+            } else {
+                Err(Trap::Budget {
+                    pc: core.cpu.pc,
+                    steps: core.steps,
+                })
+            }
+        });
+        assert!(matches!(result, Err(Trap::Budget { pc: 0x1004, .. })));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(2));
+        assert_eq!(visits.load(Relaxed), 2);
+        assert_eq!(m.core.cpu.regs[0], 0xea01);
+        assert_eq!(m.core.cpu.regs[1], u64::from(u32::MAX));
+        assert_eq!(m.synchronization_waits.waiting_count(), 0);
+        assert_eq!(m.double_dispatches, 0);
+    }
+
+    #[test]
     fn timed_wait_parks_then_idles_until_its_deadline_and_returns_timed_out() {
         let mut m = thread_machine();
         zero_handle_wait_args(&mut m, 1_000_000); // 1 ms, no objects

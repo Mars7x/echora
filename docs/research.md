@@ -6740,6 +6740,29 @@ difference. All 14,400 measured intervals exceeded 16.667 ms. No run
 reported duplicate guest dispatches, skipped GPU work, stale submissions
 or sync timeouts. Both checkpoint hashes matched.
 
+### Holding the machine lock until a worker parks
+
+A trial kept the machine lock from a blocking boundary through the
+first parked check. Parallel idle dispatch also left deadline lookup
+to the parking loop. Both builds used adaptive submissions and host
+profiles from both routes. All six translated libraries matched in
+code and read-only data. Each cell shows `9be74e6f` → trial.
+
+| Route | Trial ran | FPS | p95 ms | Parked rechecks/frame | Targeted notifications/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | First | 34.439 → 35.297 | 43.475 → 39.206 | 399 → 416 | 368 → 386 |
+| Forest | Second | 35.580 → 35.007 | 38.684 → 44.743 | 398 → 417 | 367 → 385 |
+| Room | Second | 34.979 → 36.091 | 34.006 → 32.893 | 395 → 417 | 368 → 391 |
+| Room | First | 35.694 → 35.546 | 33.085 → 33.039 | 398 → 418 | 371 → 390 |
+
+The second forest comparison included a test build during the control
+run. Reversing order changed the sign of both FPS differences. Every
+pair showed more notifications and rechecks. We discarded the change
+and kept a two-worker test for resuming a timed wait exactly once.
+All 9,600 intervals exceeded 16.667 ms. No run reported duplicate
+dispatches, skipped GPU operations, stale submissions or sync timeouts.
+Both save checksums matched.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
