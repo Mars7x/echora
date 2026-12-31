@@ -1559,8 +1559,13 @@ summary also lists draw and renderer phases in descending order within
 each group. These timings cover parts of a draw and add instrumentation
 overhead. Leave the switch unset for FPS comparisons.
 
-The machine lock wait belongs to that same busiest guest thread.
-The three largest lock hold totals group all threads by boundary type.
+When the main guest thread differs from the busiest one, the presets
+also report its execution time, machine lock wait and instruction rate
+when available. The runner identifies the main thread in each report.
+For example, [repeated searches](research.md#repeated-searches-on-a-lower-priority-thread)
+can dominate a worker's instruction count while the main thread waits
+on other work. Each lock wait belongs to the named thread. The three
+largest lock hold totals group all threads by boundary type.
 For example, SVC 0x2d includes [physical memory unmapping](research.md#splitting-a-scratch-clear-between-two-threads).
 Hold and wait times can overlap. Use a timeline to establish which
 calls actually blocked a particular thread.

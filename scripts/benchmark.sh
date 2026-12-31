@@ -142,24 +142,32 @@ with open(sys.argv[1]) as report:
     data = json.load(report)
 nvn = data["nvn"]
 notes = nvn["gpu_notes"]
-scheduler = data.get("thread_model", {}).get("scheduler", {})
+model = data.get("thread_model", {})
+scheduler = model.get("scheduler", {})
 lock = scheduler.get("parallel_lock", {})
 # Select by guest execution time. Thread IDs can change across runs.
 intervals = int(sys.argv[3]) - int(sys.argv[5])
 times = scheduler.get("thread_time_us", {})
 instructions = scheduler.get("thread_window_instructions", {})
-if times:
-    thread = max(times, key=lambda tid: times[tid].get("guest", 0))
-    micros = times[thread].get("guest", 0)
-    if micros:
-        print(f"Guest thread {thread} execution {micros / intervals / 1000:.3f} ms/frame")
-        wait = times[thread].get("lock_wait")
-        if wait is not None:
-            print(f"Guest thread {thread} machine lock wait {wait / intervals / 1000:.3f} ms/frame")
+def report_thread(thread, label):
+    micros = times.get(thread, {}).get("guest", 0)
+    if not micros:
+        return
+    print(f"{label} {thread} execution {micros / intervals / 1000:.3f} ms/frame")
+    wait = times[thread].get("lock_wait")
+    if wait is not None:
+        print(f"{label} {thread} machine lock wait {wait / intervals / 1000:.3f} ms/frame")
     count = instructions.get(thread)
-    if micros and count:
-        print(f"Guest thread {thread} ran {count:,} instructions in {micros / 1e6:.3f} s "
+    if count:
+        print(f"{label} {thread} ran {count:,} instructions in {micros / 1e6:.3f} s "
               f"({count / micros:.2f} instructions/µs)")
+
+if times:
+    busiest = max(times, key=lambda tid: times[tid].get("guest", 0))
+    report_thread(busiest, "Guest thread")
+    main = model.get("main_thread_id")
+    if main is not None and str(main) != busiest:
+        report_thread(str(main), "Main guest thread")
 held = scheduler.get("boundary_held_us", {})
 for kind, micros in sorted(held.items(), key=lambda pair: -pair[1])[:3]:
     if micros:

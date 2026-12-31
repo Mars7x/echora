@@ -120,15 +120,15 @@ with open("synthetic report.json", "w") as f:
             "stat: texture checks": 400_000,
             "stat: texture check microseconds": 1_123_456,
         })
-        data["thread_model"] = {"scheduler": {
+        data["thread_model"] = {"main_thread_id": 42 if start == 4000 else 7, "scheduler": {
             "worker_notifications": 3_000,
             "worker_notifications_avoided": 7_000,
             "boundary_held_us": {"svc 0x10": 1, "svc 0x2d": 800_000,
                                  "host boundary": 240_000, "svc 0x21": 320_000},
             "parallel_lock": {"wait_us": 20_000_000},
-            "thread_time_us": {"1": {"guest": 100, "lock_wait": 8_000_000},
+            "thread_time_us": {"7": {"guest": 1_200_000, "lock_wait": 160_000},
                                "42": {"guest": 2_500_000, "lock_wait": 400_000}},
-            "thread_window_instructions": {"1": 6_000_000_000, "42": 4_000_000_000},
+            "thread_window_instructions": {"7": 6_000_000_000, "42": 4_000_000_000},
         }}
     if case == "rotated":
         nvn["gpu_notes"]["stat: submissions"] = 1_600
@@ -198,6 +198,8 @@ grep -Fxq 'Replay input wait 1.875 s over the measured window' output
 grep -Fxq 'GPU replay 34.500 s over the measured window' output
 grep -Fxq 'GPU replay 21.562 ms/frame (60 Hz budget 16.667 ms)' output
 grep -Fxq 'Texture bindings per frame 1,125.00 hits, 125.00 misses (90.0% hit rate)' output
+test "$(grep -c 'thread 42 execution' output)" = 1
+if grep -q '^Main guest thread' output; then exit 1; fi
 grep -Fxq 'Draw phase binding textures 1.000 ms/frame' output
 grep -Fxq 'Renderer phase commands 0.500 ms/frame' output
 grep -Fxq 'Submission slot reuse 1.803 s over the measured window' output
@@ -220,6 +222,9 @@ grep -Fxq 'GPU replay 43.125 ms/frame (60 Hz budget 16.667 ms)' output
 grep -Fxq 'Guest thread 42 execution 3.125 ms/frame' output
 grep -Fxq 'Texture bindings per frame 2,250.00 hits, 250.00 misses (90.0% hit rate)' output
 grep -Fxq 'Guest thread 42 machine lock wait 0.500 ms/frame' output
+grep -Fxq 'Main guest thread 7 execution 1.500 ms/frame' output
+grep -Fxq 'Main guest thread 7 machine lock wait 0.200 ms/frame' output
+grep -Fxq 'Main guest thread 7 ran 6,000,000,000 instructions in 1.200 s (5000.00 instructions/µs)' output
 test "$(grep '^Machine lock held during' output)" = "Machine lock held during svc 0x2d 1.000 ms/frame
 Machine lock held during svc 0x21 0.400 ms/frame
 Machine lock held during host boundary 0.300 ms/frame"

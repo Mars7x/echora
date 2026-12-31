@@ -7040,6 +7040,56 @@ on thread 85. The top individual function on threads 1 and 62–72
 accounted for 452 of 27,702 such samples. These counts exclude time
 outside translated libraries and include work overlapping replay.
 
+### Repeated searches on a lower-priority thread
+
+We traced the caller of the [two comparison loops](#why-the-starting-room-instruction-count-varies)
+in a private translation. An initial trace split scans across host workers
+when the guest migrated. A second trace followed guest thread 85 across
+workers. It started a new scan when the slot index stopped increasing
+and printed every eighth scan and any scan whose length changed. We
+grouped samples between the runner's progress messages. Counts at
+window edges are approximate.
+
+| Presents | Sampled scans | Estimated scans per interval | Sampled slots |
+| --- | ---: | ---: | ---: |
+| Forest 3800–3900 | 106 | 8.48 | 90,312 |
+| Forest 3900–4600 | 282 | 3.22 | 240,264 |
+| Room 4000–5600 | 746 | 3.73 | 635,592 |
+
+All 1,134 sampled scans covered 852 slots. Both calls returned nonzero
+addresses for every slot. The slot address, key pointer, two table
+pointers and both result addresses matched the previous observation
+at the same index. Pointer equality cannot establish that the bytes
+or the calls' side effects are unchanged.
+
+We tried x86-64 cache hints in the two translated comparison functions.
+Each kept the last four pairs of addresses in a 2,048-entry table
+indexed by bits of the key pointer. At the first comparison the next
+search could prefetch those addresses within the guest reservation.
+All guest loads, comparisons and writes still ran. We trained those
+functions on both routes. Only the first translated library changed.
+Each pair below shows control → trial with the default 100-item limit.
+Execution times include inline host work, in ms per interval.
+
+| Route | Trial ran | FPS | p95 ms | Thread 85 instructions/µs | Main execution ms | Thread 85 execution ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | First | 36.031 → 35.230 | 37.479 → 41.186 | 2,548 → 2,473 | 10.377 → 10.753 | 16.243 → 16.687 |
+| Room | Second | 35.751 → 36.272 | 32.805 → 32.491 | 2,573 → 2,513 | 8.858 → 8.611 | 16.427 → 16.154 |
+
+Thread 85 executed 67.62 → 64.94 billion instructions in the room.
+Its instruction rate fell in both pairs and forest p95 rose 3.71 ms.
+We dropped the hints. The four reports showed effective priority 55
+for thread 85 and 44 for the main thread, which has higher priority.
+The control runs recorded 57.54 and 111.55 seconds of combined execution
+on guest threads ending at priority 44 versus 12.99 and 26.28 seconds
+on thread 85. These times overlap. Neither the single busiest thread
+nor a sum across workers identifies the critical path by itself.
+
+All 4,800 release intervals exceeded 16.67 ms. The four trace runs,
+two training runs and four release runs reported zero skipped GPU
+operations, stale submissions and sync timeouts. Both checkpoint
+checksums matched.
+
 ### Testing the other word for a terminator
 
 On thread 85 in an earlier room capture, two translated functions
