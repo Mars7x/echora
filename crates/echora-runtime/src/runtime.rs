@@ -6376,6 +6376,7 @@ impl Worker {
                 // that ends soon is not held a whole 100 µs pause (the
                 // forest makes ~55 such waits per frame on thread 1).
                 let mut pause = 10;
+                let mut try_timeline = sync.is_none() && marker == 0;
                 loop {
                     // A stopped run must join this worker even when the
                     // submission never completes.
@@ -6385,10 +6386,36 @@ impl Worker {
                     match nvn.submission_done(serial, marker) {
                         Ok(true) => break,
                         Ok(false) => {
+                            // A timeline signal wakes us without repeated lock
+                            // acquisitions. Recheck the fence even after success:
+                            // the submitter may still be returning from Vulkan.
+                            let wait = if try_timeline {
+                                match nvn.pool_submission_wait(serial, marker) {
+                                    Ok(wait) => wait,
+                                    Err(trap) => {
+                                        self.held_failed = Some(Some(trap));
+                                        return false;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
                             drop(nvn);
                             let let_go = std::time::Instant::now();
-                            std::thread::sleep(std::time::Duration::from_micros(pause));
-                            pause = (pause * 2).min(100);
+                            if let Some(wait) = wait {
+                                match wait.wait(std::time::Duration::from_millis(1)) {
+                                    Ok(done) => try_timeline = !done,
+                                    Err(message) => {
+                                        self.held_failed =
+                                            Some(Some(Trap::InvalidState { message }));
+                                        return false;
+                                    }
+                                }
+                            } else {
+                                try_timeline = false;
+                                std::thread::sleep(std::time::Duration::from_micros(pause));
+                                pause = (pause * 2).min(100);
+                            }
                             let asked_again = std::time::Instant::now();
                             nvn = shared.lock_nvn();
                             released += asked_again - let_go;

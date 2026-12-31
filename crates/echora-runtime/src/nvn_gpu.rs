@@ -25494,6 +25494,19 @@ mod replay_input_wait_tests {
             nvn.pool_read_wait_serial(1, 0, 8).unwrap(),
             (first > completed).then_some((first, 0))
         );
+        assert!(nvn.pool_submission_wait(second, 0).unwrap().is_none());
+        assert!(nvn.pool_submission_wait(first, 1).unwrap().is_none());
+        if Nvn::replay_thread()
+            && nvn
+                .gpu
+                .as_ref()
+                .unwrap()
+                .renderer
+                .supports_submission_wait()
+        {
+            let wait = nvn.pool_submission_wait(first, 0).unwrap().unwrap();
+            assert!(wait.wait(std::time::Duration::from_secs(5)).unwrap());
+        }
         let backend = nvn.gpu.as_mut().unwrap();
         assert!(backend.renderer.flushes < second);
         backend.renderer.wait_for(first).unwrap();

@@ -680,6 +680,16 @@ The test checks that a write touching that span only through padding
 can proceed. Extending the write by one byte must leave it queued until
 the reader finishes. Resuming replay must update exactly five bytes.
 
+For mapped reads on Linux, run
+`ECHORA_GPU=1 cargo test --frozen -p echora-runtime --lib invalidate_stops_at_the_last_alias_writer -- --nocapture`
+with threaded replay. Look for `checked earlier writer on imported guest memory`.
+The test can return early if the driver cannot import the backing pages.
+With timeline semaphores, it checks that waiting through an alias can
+finish at the first batch while a second batch remains unsubmitted.
+A marker inside a batch still uses the earlier event check.
+The report counter `stat: mapped reads waiting on the submission timeline`
+counts wait attempts, including retries after the one millisecond timeout.
+
 For a [stress comparison](research.md#queueing-uniform-updates-behind-shared-readers)
 set `ECHORA_UNIFORMS_IN_PLACE=all` on the forest benchmark. This
 increases the chance of sharing a buffer with a pending GPU read.

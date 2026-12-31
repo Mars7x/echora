@@ -5833,6 +5833,29 @@ impl Nvn {
         true
     }
 
+    /// A mapped read may wait on an already submitted batch outside
+    /// the NVN lock. A marker can pass before the end of its batch.
+    pub(crate) fn pool_submission_wait(
+        &mut self,
+        serial: u64,
+        marker: u64,
+    ) -> Result<Option<echora_gpu::renderer::SubmissionWait>, Trap> {
+        let Some(backend) = self.gpu.as_mut() else {
+            return Ok(None);
+        };
+        if marker != 0 || serial > backend.renderer.flushes {
+            return Ok(None);
+        }
+        let wait = backend
+            .renderer
+            .submission_wait(serial)
+            .map_err(|message| Trap::InvalidState { message })?;
+        if wait.is_some() {
+            backend.stat("stat: mapped reads waiting on the submission timeline", 1);
+        }
+        Ok(wait)
+    }
+
     /// Whether submission `serial` has finished (noting finished ones).
     pub fn submission_done(&mut self, serial: u64, marker: u64) -> Result<bool, Trap> {
         if self.gpu_marker_done(marker) {
