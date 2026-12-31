@@ -565,14 +565,20 @@ export LD_LIBRARY_PATH="$release:$(rustc --print target-libdir)"
 ldd work/bench-simd | grep libechora_guest_shared
 taskset -c 4 work/bench-simd words
 taskset -c 4 work/bench-simd integer
+taskset -c 4 work/bench-simd float
 taskset -c 4 work/bench-simd transfers
 taskset -c 4 work/bench-simd replicate
 taskset -c 4 work/bench-simd roots
 ```
 
 Each line gives a case, total nanoseconds and a checksum. Divide by
-500,000 calls for `words`, [`integer`](research.md#integer-vector-operations-on-words) or [`roots`](research.md#vector-square-roots-on-positive-normal-inputs)
+500,000 calls for `words`, [`float`](research.md#scalar-conversions-and-pairwise-sums), [`integer`](research.md#integer-vector-operations-on-words) or [`roots`](research.md#vector-square-roots-on-positive-normal-inputs)
 and 250,000 for `transfers` or [`replicate`](research.md#replicating-loaded-elements-across-vector-lanes).
+Float cases give source and destination precision (S or D) and a flag
+for an exact input set. The mixed set divides integers by eleven.
+Pairwise Add cases use exactly representable sums and give the
+full-width flag and starting FPSR (16 means IXC set). The checksum
+includes the final FPSR.
 Integer cases report the full-width flag for unary operations. NOT
 uses bytes and the other unary operations use 32-bit words. ADDW uses
 16-bit addends and reports the signed and upper-half flags in order.

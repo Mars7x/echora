@@ -5,20 +5,22 @@ use echora_guest_shared::{
     cpu::Cpu,
     memory::{Memory, READ, STATE_NORMAL, WRITE},
     simd::{
-        FpSize, VecFpUnaryOp, VecIntOp::*, VecLongOp, VecUnaryOp, load_replicate,
-        transfer_multiple, vec_fp_unary, vec_int, vec_long, vec_unary,
+        FPSR_IXC, FpSize, VecFpOp, VecFpUnaryOp, VecIntOp::*, VecLongOp, VecUnaryOp, fp_convert,
+        load_replicate, transfer_multiple, vec_fp_pairwise, vec_fp_unary, vec_int, vec_long,
+        vec_unary,
     },
 };
 use std::time::Instant;
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some("float") => float(),
         Some("integer") => integer(),
         Some("words") => words(),
         Some("transfers") => transfers(),
         Some("replicate") => replicate(),
         Some("roots") => roots(),
-        _ => panic!("expected integer, words, transfers, replicate or roots"),
+        _ => panic!("expected float, integer, words, transfers, replicate or roots"),
     }
 }
 
@@ -184,6 +186,68 @@ fn integer() {
                 sum = sum.wrapping_add(cpu.vectors[0]);
             }
             println!("Addw-{signed}-{upper} {} {sum}", start.elapsed().as_nanos());
+        }
+    }
+}
+
+fn float() {
+    let mut cpu = Cpu::default();
+    for (from, to, exact) in [
+        (FpSize::S, FpSize::D, true),
+        (FpSize::D, FpSize::S, true),
+        (FpSize::D, FpSize::S, false),
+    ] {
+        for i in 1..32 {
+            let x = (i as f64 - 16.0) / if exact { 8.0 } else { 11.0 };
+            cpu.vectors[i] = match from {
+                FpSize::S => u128::from((x as f32).to_bits()),
+                FpSize::D => u128::from(x.to_bits()),
+            };
+        }
+        cpu.fpsr = 0;
+        let mut sum = 0u128;
+        let start = Instant::now();
+        for i in 0..500_000 {
+            fp_convert(&mut cpu, 0, 1 + (i % 31) as u8, from, to).unwrap();
+            sum = sum.wrapping_add(cpu.vectors[0]);
+        }
+        println!(
+            "{from:?}-{to:?}-{exact} {} {sum}-{}",
+            start.elapsed().as_nanos(),
+            cpu.fpsr
+        );
+    }
+    for i in 1..32 {
+        cpu.vectors[i] = 0;
+        for lane in 0..4 {
+            let x = (i * 4 + lane) as f32 / 8.0;
+            cpu.vectors[i] |= u128::from(x.to_bits()) << (lane * 32);
+        }
+    }
+    for q in [false, true] {
+        for flags in [0, FPSR_IXC] {
+            cpu.fpsr = flags;
+            let mut sum = 0u128;
+            let start = Instant::now();
+            for i in 0..500_000 {
+                vec_fp_pairwise(
+                    &mut cpu,
+                    VecFpOp::Add,
+                    FpSize::S,
+                    q,
+                    false,
+                    0,
+                    1 + (i % 31) as u8,
+                    1 + ((i / 31) % 31) as u8,
+                )
+                .unwrap();
+                sum = sum.wrapping_add(cpu.vectors[0]);
+            }
+            println!(
+                "Add-{q}-{flags} {} {sum}-{}",
+                start.elapsed().as_nanos(),
+                cpu.fpsr
+            );
         }
     }
 }

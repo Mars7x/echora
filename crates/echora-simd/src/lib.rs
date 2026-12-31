@@ -5601,7 +5601,7 @@ mod sticky_inexact_tests {
 
     #[test]
     fn packed_pairwise_float_matches_full_scalar_state() {
-        let candidates: [[u32; 4]; 7] = [
+        let candidates: [[u32; 4]; 10] = [
             [1.0f32.to_bits(), 2.0f32.to_bits(), 0, 0x8000_0000],
             [0x8000_0000, 0x8000_0000, 0x0080_0001, 0x8080_0000],
             [0x7f7f_ffff, 0x7f7f_ffff, 0x8000_0000, 0],
@@ -5609,10 +5609,18 @@ mod sticky_inexact_tests {
             [0x7fc0_0001, 0x7fa0_0001, 0x0080_0000, 1],
             [0x3f80_0000, 0x3380_0000, 0x40a0_0000, 0xc0a0_0000],
             [0x8000_0000, 0, 0x3f80_0000, 0x3f80_0000],
+            [0x0080_0000, 0x7f7f_ffff, 0x7f7f_ffff, 0x0080_0000],
+            [0x3f80_0000, 0x3f80_0000, 0x3f80_0001, 0x3380_0000],
+            [0x0100_0000, 0x0080_0001, 0x0080_0001, 0x8100_0000],
         ];
         for n in candidates.map(from_lanes_u32) {
             for m in candidates.map(from_lanes_u32) {
-                for (fpcr, fpsr) in [(0, 0), (0, FPSR_IXC), (FPCR_FZ | FPCR_DN, FPSR_IXC)] {
+                for (fpcr, fpsr) in [
+                    (0, 0),
+                    (FPCR_FZ | FPCR_DN, FPSR_QC),
+                    (0, FPSR_IXC),
+                    (FPCR_FZ | FPCR_DN, FPSR_IXC),
+                ] {
                     for (q, count) in [(false, 1u32), (true, 2)] {
                         for op in [
                             VecFpOp::Add,
@@ -6995,6 +7003,30 @@ mod sticky_inexact_tests {
         cpu.vectors[1] = u128::from(d(2.3));
         fp_to_fixed(&mut cpu, 0, 1, 64, FpSize::D, true, 1).unwrap();
         assert_eq!((cpu.regs[0], cpu.fpsr), (4, FPSR_IXC), "fcvtzs #1 inexact");
+    }
+
+    #[test]
+    fn narrowing_matches_exact_at_single_precision_rounding_boundaries() {
+        for exponent in 1..=254u32 {
+            for fraction in [0, 1, 0x007f_fffe, 0x007f_ffff] {
+                let base = f64::from(f32::from_bits((exponent << 23) | fraction)).to_bits();
+                for offset in [-1, 0, 1, (1 << 28) - 1, 1 << 28, (1 << 28) + 1] {
+                    for sign in [0, 1u64 << 63] {
+                        let mut cpu = Cpu {
+                            fpcr: FPCR_FZ,
+                            fpsr: FPSR_QC,
+                            ..Cpu::default()
+                        };
+                        cpu.vectors[1] =
+                            u128::from(base.wrapping_add_signed(offset) | sign) | (u128::MAX << 64);
+                        let mut exact = cpu.clone();
+                        fp_convert_exact(&mut exact, 1, 1, FpSize::D, FpSize::S).unwrap();
+                        fp_convert(&mut cpu, 1, 1, FpSize::D, FpSize::S).unwrap();
+                        assert_eq!(cpu, exact);
+                    }
+                }
+            }
+        }
     }
 
     /// The fast paths of `fp_unary` (FSQRT, FRINT*), `fp_convert` and

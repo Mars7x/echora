@@ -6932,6 +6932,79 @@ both routes. All 9,600 intervals exceeded 16.667 ms. No run reported
 duplicate dispatches, skipped GPU operations, stale submissions or
 sync timeouts. Both save checksums matched.
 
+### Scalar conversions and pairwise sums
+
+The [operation samples](#integer-vector-operations-on-words) included
+4,732 single-to-double conversions in the forest and 12,680 in the
+room. The reverse direction produced 3,340 and 9,348 samples.
+Two-lane single-precision FADDP accounted for another 7,030 and
+18,026 samples. These samples did not record the inexact flag (IXC).
+
+A trial widened normal singles and signed zeros directly. Within the
+normal single range, a double is exactly representable as a single
+if its low 29 fraction bits are zero. The trial used this check for
+IXC and left tiny, overflowing and special inputs to the exact helper.
+A test compared full CPU state for 12,192 narrowings around rounding
+boundaries across all 254 normal single exponents.
+
+On x86-64 the trial also evaluated the scalar addition rounding
+error calculation (TwoSum) on packed pairs when IXC was clear.
+It kept the existing checks for special values, denormals and
+overflow. With IXC already set the calculation is unnecessary.
+
+We ran [the shared library benchmark](development.md#timing-shared-vector-operations)
+on CPU 4 in alternating order. After two warmup pairs, checksums and
+final FPSR matched for all 12 measured pairs. The additions used exact
+sums so a clear IXC stayed clear for all 500,000 calls.
+
+| Operation | Control ns/call | Trial ns/call | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Single to double | 5.59 | 4.19 | 12 |
+| Double to single, exact inputs | 6.18 | 4.22 | 12 |
+| Double to single, mixed inputs | 6.22 | 4.59 | 12 |
+| FADDP, two lanes, IXC clear | 34.65 | 8.20 | 12 |
+| FADDP, four lanes, IXC clear | 62.68 | 8.61 | 12 |
+| FADDP, two lanes, IXC set | 7.94 | 7.94 | 3 |
+| FADDP, four lanes, IXC set | 8.16 | 8.16 | 6 |
+
+The executable and six translated libraries matched by hash. Only
+the guest shared library changed. Each comparison shows `abe16007`
+→ trial, with default GPU batching.
+
+| Route | Trial ran | FPS | p95 ms | Forest final 700 FPS |
+| --- | --- | ---: | ---: | ---: |
+| Forest | First | 35.705 → 35.054 | 38.585 → 42.375 | 38.063 → 37.787 |
+| Room | Second | 35.724 → 36.104 | 33.200 → 32.296 | |
+| Forest | Second | 35.052 → 35.246 | 41.190 → 38.235 | 37.668 → 37.439 |
+| Room | First | 36.476 → 36.031 | 32.246 → 32.542 | |
+
+Reversing order reversed both FPS differences. The final 700 forest
+intervals favored the control in both pairs. We then tested scalar
+conversions alone with the original pairwise implementation.
+
+| Route | Conversion trial ran | FPS | p95 ms | Forest final 700 FPS |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Second | 35.323 → 35.248 | 40.223 → 38.751 | 37.773 → 37.518 |
+| Room | First | 36.177 → 36.231 | 32.307 → 32.625 | |
+| Forest, sampled | First | 35.292 → 34.610 | 37.990 → 43.064 | 37.441 → 37.495 |
+| Room, sampled | Second | 35.188 → 35.256 | 32.855 → 33.230 | |
+
+On guest threads 1 and 62–72 the host sampler found the scalar
+conversion entry and its exact fallback in 71/15,602 → 53/15,540
+forest samples and 207/31,099 → 116/30,703 room samples. Despite
+fewer samples the room gained less than 0.07 FPS in either order
+and both full forest runs lost throughput. The sampled forest trial
+also processed 30,206 more draws. We kept the benchmark and tests
+and dropped both implementation changes. All 19,200 intervals exceeded
+16.667 ms. No run reported duplicate dispatches, skipped GPU operations,
+stale submissions or sync timeouts. Both save checksums matched.
+
+In the sampled controls, the [two comparison loops](#why-the-starting-room-instruction-count-varies)
+together accounted for 5,933 of 19,862 samples in translated libraries
+on thread 85. The top individual function on threads 1 and 62–72
+accounted for 452 of 27,702 such samples. These counts exclude time
+outside translated libraries and include work overlapping replay.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
