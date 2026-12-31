@@ -116,6 +116,8 @@ with open("synthetic report.json", "w") as f:
             "stat: texture check microseconds": 1_123_456,
         })
         data["thread_model"] = {"scheduler": {
+            "worker_notifications": 3_000,
+            "worker_notifications_avoided": 7_000,
             "parallel_lock": {"wait_us": 20_000_000},
             "thread_time_us": {"1": {"guest": 100, "lock_wait": 8_000_000},
                                "42": {"guest": 2_500_000}},
@@ -172,6 +174,7 @@ grep -Fxq 'Deferred buffer clears 1,100' output
 grep -Fxq 'Deferred uniform updates 1,203' output
 grep -Fxq 'Queued read waits before uniform update 1,000' output
 grep -Fxq 'Queued read waits before counter report 24' output
+grep -Fxq 'Targeted worker notifications 3,000, avoided 7,000 (70.0% of requests)' output
 grep -Fxq 'GPU submissions 2,000' output
 grep -Fxq 'GPU submissions per frame 1.25' output
 grep -Fxq 'GPU submissions at item limit 1,180 (59.0% of submissions)' output
@@ -212,11 +215,11 @@ grep -q '^3800–3900 ' output
 grep -q '^3900–4600 ' output
 "$benchmark" --room rotated "start save" > output
 grep -Fxq "GPU submissions per frame 1.00" output
-if grep -Eq "^Early GPU submissions|^GPU submissions at item limit|^Adaptive GPU submissions" output; then exit 1; fi
+if grep -Eq "^Targeted worker notifications|^Early GPU submissions|^GPU submissions at item limit|^Adaptive GPU submissions" output; then exit 1; fi
 grep -Fxq 'Texture pool rotations 12, descriptors synchronized 1,045' output
 grep -Fxq 'Texture pool rewrite waits 0.000 s (0 active, 0 older spare)' output
 "$benchmark" --room idle "start save" > output
-if grep -Eq 'GPU submissions per frame|Early GPU submissions|ms/frame|instructions/µs|µs/draw|µs/check|µs/submit|per submission|^3800–3900 ' output; then exit 1; fi
+if grep -Eq 'Targeted worker notifications|GPU submissions per frame|Early GPU submissions|ms/frame|instructions/µs|µs/draw|µs/check|µs/submit|per submission|^3800–3900 ' output; then exit 1; fi
 "$benchmark" --leave-room clean "start save" > output
 grep -q 'Updated progress' output
 if "$benchmark" --leave-room unchanged "start save" > output 2>&1; then exit 1; fi

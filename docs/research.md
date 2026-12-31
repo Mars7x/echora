@@ -6697,6 +6697,49 @@ on other titles. All 14,400 timed intervals exceeded 16.667 ms. Both
 checkpoint hashes matched. No timed run reported skipped GPU work,
 stale submissions or synchronization timeouts.
 
+### One targeted notification per worker wait
+
+On guest threads 1 and 62–72 the [host sampler](codegen-speed.md#select-regions-from-a-local-run)
+recorded 1,222 of 17,199 forest samples and 2,052 of 32,871 room
+samples at the return from the C library system call wrapper. Stack
+words pointed to several callers including the Rust condition variable
+wait and the scheduler's worker notification loop.
+
+A worker now sets its bit under the machine lock just before waiting
+on its condition variable. The scheduler clears that bit when it
+selects the worker for notification. The worker also clears it when
+it regains the lock, covering timeouts and spurious wakes. It checks
+for runnable work before waiting again. Deadlock detection still uses
+all eligible workers, including those whose notification is in flight.
+Audio and shutdown still notify all workers.
+
+The first two pairs used [adaptive batching](#adaptive-vulkan-batching)
+in opposite orders. The third used the default 100-item limit. Both
+builds used compiler feedback from both routes. The code and read-only
+data matched in all six translated libraries. Each timing cell shows
+the control at `44c532f9` → the new scheduler. Lock time sums the
+reported microseconds for parked workers (IDs 10000 and above) per
+frame. These counters truncate each interval to whole microseconds.
+The last column gives the percentage of targeted notifications avoided.
+
+| Route | Batching | New ran | FPS | p95 ms | Parked lock µs/frame | Avoided |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Adaptive | First | 35.241 → 34.103 | 39.593 → 47.715 | 134.4 → 39.6 | 71.1% |
+| Forest | Adaptive | Second | 35.057 → 35.589 | 40.567 → 40.447 | 125.6 → 34.1 | 71.1% |
+| Forest | Fixed | First | 35.348 → 35.338 | 37.660 → 38.197 | 125.2 → 39.1 | 71.3% |
+| Room | Adaptive | Second | 34.910 → 35.247 | 33.457 → 33.272 | 129.6 → 28.5 | 71.2% |
+| Room | Adaptive | First | 35.019 → 35.480 | 33.495 → 32.991 | 132.6 → 32.9 | 71.2% |
+| Room | Fixed | Second | 34.996 → 35.504 | 33.540 → 33.290 | 133.1 → 33.1 | 71.3% |
+
+We kept the change for lower parked lock time in every pair and
+higher room FPS in all three. Forest results varied. In the first
+pair the new scheduler processed 38,179 more draws across the window.
+The first 100 intervals fell from 23.920 to 20.613 FPS and the next
+700 from 37.797 to 37.620. The draw count alone cannot explain the
+difference. All 14,400 measured intervals exceeded 16.667 ms. No run
+reported duplicate guest dispatches, skipped GPU work, stale submissions
+or sync timeouts. Both checkpoint hashes matched.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

@@ -358,6 +358,11 @@ pub struct Machine {
     parallel: bool,
     /// Workers parked without a thread, waiting for one to become runnable.
     parked_workers: usize,
+    /// One bit per worker waiting on its condvar without a scheduled wake.
+    /// Protected by the machine lock, including the transition into wait.
+    sleeping_workers: u64,
+    worker_notifications: u64,
+    worker_notifications_avoided: u64,
     /// Audio frames (or audio-out releases) the audio thread did, against
     /// those left to guest threads' scans.
     audio_thread_frames: u64,
@@ -498,6 +503,9 @@ impl Machine {
             preemptions: 0,
             parallel: false,
             parked_workers: 0,
+            sleeping_workers: 0,
+            worker_notifications: 0,
+            worker_notifications_avoided: 0,
             audio_thread_frames: 0,
             lock_stats: [0; 3],
             boundary_kinds: vec![0; 0x84],
@@ -2025,6 +2033,17 @@ impl Machine {
             .map(|(_, _, id)| id)
     }
 
+    /// A worker about to park still checks for work under this lock.
+    /// Once asleep it needs only one notification before the next check,
+    /// even if several boundaries make eligible threads runnable.
+    fn claim_worker_wakes(&mut self, eligible: u64) -> u64 {
+        let wake = eligible & self.sleeping_workers;
+        self.sleeping_workers &= !wake;
+        self.worker_notifications += u64::from(wake.count_ones());
+        self.worker_notifications_avoided += u64::from((eligible ^ wake).count_ones());
+        wake
+    }
+
     /// Request preemptions and return the parked workers to wake before
     /// the current worker resumes its thread.
     fn schedule_workers(&mut self) -> u64 {
@@ -3105,6 +3124,7 @@ impl Machine {
         self.preempt_flags.clear();
         self.preempt_stops.clear();
         self.parked_workers = 0;
+        self.sleeping_workers = 0;
         // The first stop is the run's result; its core is the one reports see.
         let global = self.core.steps;
         let mut stop = None;
@@ -3351,6 +3371,8 @@ impl Machine {
                     .is_some_and(|from| self.nvn.presented_frames == from)
                 {
                     self.lock_stats = [0; 3];
+                    self.worker_notifications = 0;
+                    self.worker_notifications_avoided = 0;
                     self.lock_free_nvn_calls = 0;
                     self.lock_free_yields = 0;
                     self.recorded_nvn_calls = 0;
@@ -4953,6 +4975,8 @@ impl Machine {
             "steps":self.core.steps,
             "host_check_at":self.core.host_check_at,
             "attention":self.core.attention,
+            "worker_notifications":self.worker_notifications,
+            "worker_notifications_avoided":self.worker_notifications_avoided,
             "parallel_lock":{"audio_thread_frames":self.audio_thread_frames,"boundaries":self.lock_stats[0],"wait_us":self.lock_stats[1],"held_us":self.lock_stats[2],"lock_free_nvn_calls":self.lock_free_nvn_calls,"lock_free_yields":self.lock_free_yields,"recorded_nvn_calls":self.recorded_nvn_calls,"nvn_wait_us":self.nvn_lock_stats[0],"nvn_held_us":self.nvn_lock_stats[1],"nvn_thread_wait_us":self.nvn_thread_wait.iter().map(|(thread, wait)| (thread.to_string(), *wait)).collect::<BTreeMap<_, _>>()},
             "thread_window_instructions":self.thread_instructions().into_iter().map(|(thread, count)| (thread.to_string(), count - self.profile_instructions.get(&thread).copied().unwrap_or(0))).collect::<BTreeMap<_, _>>(),
             "thread_time_us":self.thread_time.iter().map(|(thread, [run, wait, held])| (thread.to_string(), serde_json::json!({"guest": run, "lock_wait": wait, "lock_held": held}))).collect::<BTreeMap<_, _>>(),
@@ -5975,6 +5999,7 @@ impl Worker {
                 match outcome {
                     Ok(()) => {
                         let spare = machine.schedule_workers();
+                        let spare = machine.claim_worker_wakes(spare);
                         self.swap_out(&mut machine, true);
                         // A yield that kept this thread: the next ones for a
                         // moment return without the lock (a thread made
@@ -6040,7 +6065,8 @@ impl Worker {
                         // another parked worker's core.
                         let others = machine.parked_workers_with_work() & !(1 << self.index);
                         let elsewhere = others != 0;
-                        shared.wake_workers(others);
+                        // A worker already notified can still prevent deadlock.
+                        shared.wake_workers(machine.claim_worker_wakes(others));
                         if everyone_parked && deadline.is_none() && !elsewhere {
                             machine.parked_workers -= 1;
                             return self.stop(
@@ -6070,10 +6096,14 @@ impl Worker {
                             time[0] += 1;
                             time[2] += held_since.elapsed().as_micros() as u64;
                         }
+                        let bit = 1u64 << self.index;
+                        machine.sleeping_workers |= bit;
                         machine = shared.wake[usize::from(self.index)]
                             .wait_timeout(machine, wait)
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .0;
+                        // Also disarm after timeouts, broadcasts and spurious wakes.
+                        machine.sleeping_workers &= !bit;
                         held_since = std::time::Instant::now();
                     }
                     Err(trap) => {
@@ -7449,6 +7479,20 @@ mod tests {
     }
 
     #[test]
+    fn each_sleeping_worker_needs_one_notification_per_wait() {
+        let mut m = thread_machine();
+        m.sleeping_workers = 0b110;
+        assert_eq!(m.claim_worker_wakes(0b011), 0b010);
+        assert_eq!(m.claim_worker_wakes(0b010), 0);
+        assert_eq!(m.claim_worker_wakes(0b110), 0b100);
+        assert_eq!(m.sleeping_workers, 0);
+        m.sleeping_workers |= 0b010;
+        assert_eq!(m.claim_worker_wakes(0b110), 0b010);
+        assert_eq!(m.worker_notifications, 3);
+        assert_eq!(m.worker_notifications_avoided, 4);
+    }
+
+    #[test]
     fn worker_wakes_match_individual_scheduling_checks() {
         let mut m = thread_machine();
         let child = mutex_test_child(&mut m, 28, true);
@@ -7477,6 +7521,15 @@ mod tests {
                             "workers {workers}, mask {mask:#x}, busy {busy:?}, hold {hold:?}"
                         );
                         assert_eq!(m.worker_core, Some(0));
+                        // A notification in flight suppresses another signal,
+                        // but the work must remain visible for deadlock checks.
+                        for sleeping in [0, 0b10_1010, (1 << workers) - 1] {
+                            m.sleeping_workers = sleeping;
+                            assert_eq!(m.claim_worker_wakes(wake), sleeping & wake);
+                            assert_eq!(m.sleeping_workers, sleeping & !wake);
+                            assert_eq!(m.parked_workers_with_work(), wake);
+                            assert_eq!(m.claim_worker_wakes(wake), 0);
+                        }
                     }
                 }
             }

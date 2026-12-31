@@ -155,6 +155,11 @@ if times:
     if micros and count:
         print(f"Guest thread {thread} ran {count:,} instructions in {micros / 1e6:.3f} s "
               f"({count / micros:.2f} instructions/µs)")
+sent = scheduler.get("worker_notifications", 0)
+avoided = scheduler.get("worker_notifications_avoided", 0)
+if sent + avoided:
+    print(f"Targeted worker notifications {sent:,}, avoided {avoided:,} "
+          f"({avoided / (sent + avoided):.1%} of requests)")
 for source in ("binary", "SPIR-V"):
     key = f"stat: programs from {source}"
     if key in notes and f"{key} us" in notes:

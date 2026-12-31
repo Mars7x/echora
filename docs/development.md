@@ -485,6 +485,15 @@ the wake mask with an individual scheduling check for every idle worker.
 Run each diagnostic placement setting in a fresh process because the
 scheduler reads some settings once at startup.
 
+The [notification test](research.md#one-targeted-notification-per-worker-wait)
+runs with `cargo test -p echora-runtime --lib each_sleeping_worker`.
+The route benchmark reports targeted worker notifications sent and
+avoided. Under `thread_model.scheduler`, `worker_notifications` counts
+workers selected for notification and `worker_notifications_avoided`
+counts eligible workers that had already been selected or had yet to
+start waiting. Both reset at the profile boundary. Audio and shutdown
+broadcasts are excluded. These counters do not measure kernel wakeups.
+
 For the [timing comparison](research.md#choosing-which-workers-to-wake),
 leave the scheduling overrides unset. Disable debug assertions in the
 runtime for this benchmark because they recheck the runnable list
@@ -1232,14 +1241,14 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 22 examples
+The common runtime and translator contain the following 23 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
 
 | Area | Shared behavior | When it helps |
 | --- | --- | --- |
-| Scheduling | [Reuse wake scans](research.md#scanning-waits-after-a-yield), [count waiting children](research.md#counting-waiting-children-under-the-machine-lock), [select eligible workers](research.md#selecting-workers-for-preemption), [interrupt pool waits](research.md#preempting-guest-threads-during-memory-pool-waits) | Frequent yields, priority changes or a worker waiting for replay |
+| Scheduling | [Reuse wake scans](research.md#scanning-waits-after-a-yield), [count waiting children](research.md#counting-waiting-children-under-the-machine-lock), [select eligible workers](research.md#selecting-workers-for-preemption), [avoid repeat notifications](research.md#one-targeted-notification-per-worker-wait), [interrupt pool waits](research.md#preempting-guest-threads-during-memory-pool-waits) | Frequent yields, priority changes or a worker waiting for replay |
 | Guest memory | [Group written pages](research.md#tracking-host-writes-in-groups-of-64-pages), [use native aligned additions and swaps](research.md#native-aligned-atomic-additions-and-swaps) | Bulk mappings or shared counters and locks |
 | SIMD | [Compare four 32-bit lanes together](research.md#comparing-four-32-bit-lanes-together), [transfer consecutive registers and interleaved elements](research.md#transferring-multiple-vector-registers) | Integer comparisons and LD1–LD4 or ST1–ST4 through shared vector helpers |
 | Translation | [Recognize byte comparisons with separate sign branches](research.md#byte-comparisons-with-separate-sign-branches) | The guest compiler emits the matching instruction sequence |
