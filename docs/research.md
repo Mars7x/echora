@@ -1075,6 +1075,32 @@ grew from 6.56 to 6.85 s. FPS rose from 25.326 to 25.482 while guest
 thread 85 ran 1.48 billion fewer instructions. These two profiled
 runs do not establish a gameplay gain.
 
+### Counting waiting children under the machine lock
+
+When a worker parks or rechecks an empty queue, it can need the number
+of waiting guest threads while it holds the machine lock. Walking all
+the child records scales with the number of threads, including those
+that have never started or that exited with a handle still open.
+
+Each started child is either runnable or waiting. The scheduler now
+tracks successful starts and terminations and subtracts the length
+of the existing runnable map. Closing a running thread's handle does
+not affect this count. A failed termination leaves the count intact.
+The main thread still contributes separately.
+
+The [count benchmark](development.md#timing-waiting-thread-counts)
+ran three times on logical CPU 4 during a translation build. Values
+are medians of the three process medians for 100,000 queries.
+
+| Children | Full scan ms | From started and runnable counts ms |
+| ---: | ---: | ---: |
+| 8 | 2.123 | 0.106 |
+| 64 | 18.469 | 0.106 |
+| 128 | 38.467 | 0.108 |
+
+This measures only the query, excluding work to change thread state,
+contention and time spent waiting for the next runnable thread.
+
 ### Selecting workers for preemption
 
 An ordinary forest run with [host feedback](#host-feedback-after-queue-changes)

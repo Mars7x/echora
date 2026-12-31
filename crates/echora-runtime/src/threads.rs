@@ -97,6 +97,9 @@ pub(crate) struct ThreadCollection {
     /// Runnable threads' scheduling fields, in ID order. The scheduler
     /// reads these together without looking up each full thread record.
     runnable: BTreeMap<u64, Scheduling>,
+    /// Started children retain their running reference across waits and
+    /// handle closure. Only a successful start or termination changes it.
+    started: usize,
 }
 
 /// The logical core a thread runs on: its ideal core, else one of its
@@ -139,6 +142,7 @@ impl ThreadCollection {
             tls_anchor: None,
             threads: BTreeMap::new(),
             runnable: Default::default(),
+            started: 0,
         }
     }
 
@@ -183,21 +187,17 @@ impl ThreadCollection {
     }
 
     pub(crate) fn runnable_count(&self) -> usize {
-        self.runnable_ids().count()
+        self.runnable.len()
     }
 
     pub(crate) fn waiting_count(&self) -> usize {
-        self.threads
-            .values()
-            .filter(|thread| thread.state == ThreadState::Waiting)
-            .count()
+        // Parked workers ask under the machine lock, often with no work.
+        // A started child is either runnable or waiting.
+        self.started - self.runnable_count()
     }
 
     pub(crate) fn started_count(&self) -> usize {
-        self.threads
-            .values()
-            .filter(|thread| thread.state.holds_running_reference())
-            .count()
+        self.started
     }
 
     pub(crate) fn terminated_count(&self) -> usize {
@@ -346,6 +346,7 @@ impl ThreadCollection {
         }
         thread.logical_processor_id = Some(processor);
         thread.state = ThreadState::Runnable;
+        self.started += 1;
         self.runnable.insert(id, thread.scheduling());
         Ok(())
     }
@@ -687,12 +688,12 @@ impl ThreadCollection {
         if thread.handle_open || thread.mutex_owner_references != 0 {
             thread.cpu = cpu.clone();
             thread.state = ThreadState::Terminated;
-            self.runnable.remove(&id);
             thread.signaled = true;
-            return Ok(());
+        } else {
+            Self::unmap_owned_tls(memory, thread.tls_address)?;
+            self.threads.remove(&id);
         }
-        Self::unmap_owned_tls(memory, thread.tls_address)?;
-        self.threads.remove(&id);
+        self.started -= 1;
         self.runnable.remove(&id);
         Ok(())
     }
@@ -1645,6 +1646,8 @@ mod tests {
         let mappings = memory.mappings().cloned().collect::<Vec<_>>();
         assert!(threads.terminate(&mut memory, id, &final_cpu).is_err());
         assert_eq!(threads.report(), before);
+        assert_eq!(threads.started_count(), 1);
+        assert_eq!(threads.waiting_count(), 0);
         assert_eq!(threads.saved_cpu(id).unwrap(), original_cpu);
         assert_eq!(memory.mappings().cloned().collect::<Vec<_>>(), mappings);
         assert_eq!(memory.read_u64(0x11000).unwrap(), 0xaaaa_bbbb_cccc_dddd);
@@ -1662,6 +1665,7 @@ mod tests {
         threads.terminate(&mut memory, id, &final_cpu).unwrap();
         assert_eq!(threads.len(), 0);
         assert_eq!(threads.runnable_count(), 0);
+        assert_eq!(threads.started_count(), 0);
         assert_eq!(memory.query(0x11000).state, STATE_FREE);
         assert_eq!(read_page(&memory, TLS_ANCHOR), vec![0xa5; 0x1000]);
         assert_eq!(read_page(&memory, STACK_ALIAS), vec![0x6d; 0x1000]);
@@ -2003,6 +2007,99 @@ mod tests {
         assert_eq!(threads.next_id().unwrap(), 3);
         assert_eq!(read_page(&memory, TLS_ANCHOR), vec![0xa5; 0x1000]);
         assert_eq!(read_page(&memory, STACK_ALIAS), vec![0x6d; 0x1000]);
+    }
+
+    #[test]
+    fn started_counts_match_child_states_across_waits_and_termination() {
+        let (mut memory, mut threads, mut services) = fixture();
+        let check = |threads: &ThreadCollection| {
+            let count = |state| {
+                threads
+                    .threads
+                    .values()
+                    .filter(|t| t.state == state)
+                    .count()
+            };
+            let runnable = count(ThreadState::Runnable);
+            let waiting = count(ThreadState::Waiting);
+            assert_eq!(threads.runnable_count(), runnable);
+            assert_eq!(threads.waiting_count(), waiting);
+            assert_eq!(threads.started_count(), runnable + waiting);
+        };
+        for _ in 0..8 {
+            let (id, _) = create_reserved(&mut threads, &mut memory, &mut services);
+            check(&threads);
+            threads.start(id).unwrap();
+            assert!(threads.start(id).is_err());
+            check(&threads);
+            let cpu = threads.saved_cpu(id).unwrap();
+            threads.block_wait(id, &cpu).unwrap();
+            assert!(threads.terminate(&mut memory, id, &cpu).is_err());
+            if id % 2 == 0 {
+                threads.close(&mut memory, id).unwrap();
+            }
+            check(&threads);
+        }
+        for id in (2..10).rev() {
+            if id % 2 == 0 {
+                threads.complete_wait(id, 0).unwrap();
+            } else {
+                threads.complete_synchronization_wait(id, 0, 1).unwrap();
+            }
+            check(&threads);
+            let cpu = threads.saved_cpu(id).unwrap();
+            threads.terminate(&mut memory, id, &cpu).unwrap();
+            check(&threads);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual parked worker count benchmark"]
+    fn parked_worker_count_cost() {
+        use std::hint::black_box;
+        for children in [8, 64, 128] {
+            let (mut memory, mut threads, _) = fixture();
+            for id in 2..children + 2 {
+                threads
+                    .create(&mut memory, TLS_ANCHOR, request(id, 0x200 + id as u32))
+                    .unwrap();
+                threads.start(id).unwrap();
+                if id % 4 != 0 {
+                    let cpu = threads.saved_cpu(id).unwrap();
+                    threads.block_wait(id, &cpu).unwrap();
+                }
+            }
+            let mut times = [Vec::new(), Vec::new()];
+            for pass in 0..26 {
+                let scan = [0, 1, 1, 0][pass % 4];
+                let now = std::time::Instant::now();
+                let mut sum = 0;
+                for _ in 0..100_000 {
+                    let threads = black_box(&threads);
+                    sum += if scan == 1 {
+                        threads
+                            .threads
+                            .values()
+                            .filter(|thread| thread.state == ThreadState::Waiting)
+                            .count()
+                    } else {
+                        threads.waiting_count()
+                    };
+                }
+                let elapsed = now.elapsed();
+                assert_eq!(sum, children as usize * 75_000);
+                if pass >= 4 {
+                    times[scan].push(elapsed.as_nanos());
+                }
+            }
+            for v in &mut times {
+                v.sort_unstable();
+            }
+            eprintln!(
+                "{children} children, 100k counts, scan {} ns, indexed {} ns",
+                times[1][5], times[0][5]
+            );
+        }
     }
 
     #[test]

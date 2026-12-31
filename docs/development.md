@@ -449,6 +449,23 @@ cargo test --offline --locked -p echora-runtime --test wait_timeouts --test sync
 The processor query benchmark has no outstanding timers. Use the
 deadline tests to check long slices and the serial path.
 
+## Timing waiting thread counts
+
+Run the [count comparison](research.md#counting-waiting-children-under-the-machine-lock)
+with three quarters of the child threads waiting.
+
+```sh
+cargo test --frozen -p echora-runtime --lib \
+  --config 'profile.test.package.echora-runtime.opt-level=3' \
+  parked_worker_count_cost -- --ignored --nocapture
+```
+
+Each method counts waiting children 100,000 times per batch. The
+benchmark reverses the order each pair and reports the median of
+eleven batches per method after two warmups each. Use
+`started_counts_match_child_states` to compare all three counts
+with the individual thread states across waits and terminations.
+
 ## Timing scheduler yields
 
 Use the [buffer benchmark](#timing-concurrent-buffer-calls) command
@@ -1173,14 +1190,14 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 17 examples
+The common runtime and translator contain the following 18 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
 
 | Area | Shared behavior | When it helps |
 | --- | --- | --- |
-| Scheduling | [Reuse wake scans](research.md#scanning-waits-after-a-yield), [select eligible workers](research.md#selecting-workers-for-preemption), [interrupt pool waits](research.md#preempting-guest-threads-during-memory-pool-waits) | Frequent yields, priority changes or a worker waiting for replay |
+| Scheduling | [Reuse wake scans](research.md#scanning-waits-after-a-yield), [count waiting children](research.md#counting-waiting-children-under-the-machine-lock), [select eligible workers](research.md#selecting-workers-for-preemption), [interrupt pool waits](research.md#preempting-guest-threads-during-memory-pool-waits) | Frequent yields, priority changes or a worker waiting for replay |
 | Guest memory | [Group written pages](research.md#tracking-host-writes-in-groups-of-64-pages), [use native aligned additions and swaps](research.md#native-aligned-atomic-additions-and-swaps) | Bulk mappings or shared counters and locks |
 | Translation | [Recognize byte comparisons with separate sign branches](research.md#byte-comparisons-with-separate-sign-branches) | The guest compiler emits the matching instruction sequence |
 | NVN recording and replay | [Read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place), [replay packed raster state](research.md#replaying-packed-raster-state-directly) | Many short recordings, calls and repeated list handles |
