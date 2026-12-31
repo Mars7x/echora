@@ -811,6 +811,21 @@ zero padding through the end of the descriptor range. Compare `stat: ring upload
 The first counts all ring uploads. The second measures avoided uniform
 copies including padding. Hits still read guest memory for comparison.
 
+### Timing uniform cache hits
+
+On a Vulkan device with a CPU-cached ring, use an optimized test build.
+
+```sh
+cargo test --frozen --config 'profile.test.package.echora-gpu.opt-level=3' \
+  -p echora-gpu --lib uniform_hit_cost -- --ignored --nocapture --test-threads=1
+```
+
+Each line gives the guest length in bytes and median nanoseconds for
+131,072 hits over eleven passes after two warmups. The benchmark checks
+the padded byte count after each pass and rejects fresh uploads. It
+uses a matching host slice for the comparison, excluding guest address
+translation and Vulkan draw submission.
+
 ## Testing uniform updates
 
 Run `cargo test -p echora-runtime --lib uniform_update` to check the
@@ -1657,6 +1672,13 @@ that thread, including attempts that find no work. The runtime sums
 both replay and lock durations before rounding each total to whole
 microseconds. Earlier builds dropped fractional microseconds on every
 piece and lock attempt. The resulting undercount depends on chunk size.
+
+The three `NVN lock held during` lines rank guest calls by total time
+holding the NVN state lock, divided by the number of measured frame
+intervals. The runtime subtracts time spent outside the lock and waiting
+to reacquire it, then rounds down to whole microseconds per call. These
+durations may overlap the replay thread's lock wait. They do not show
+how often replay needed the lock during a particular call.
 
 Texture checks include sampling and comparisons with cached data.
 The reported cost per check divides total check time by the number

@@ -818,7 +818,12 @@ impl Renderer {
     /// (the same name may be held at several addresses).
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn counted(&self, name: &str) -> u64 {
-        self.stats.get(name).copied().unwrap_or(0)
+        let reused = match name {
+            "stat: uniform upload bytes reused" => self.reused_uniform_bytes,
+            _ => 0,
+        };
+        reused
+            + self.stats.get(name).copied().unwrap_or(0)
             + self
                 .counts
                 .iter()
@@ -848,6 +853,12 @@ impl Renderer {
                 }
             };
             *self.stats.entry(name).or_default() += amount;
+        }
+        if self.reused_uniform_bytes != 0 {
+            self.stats.insert(
+                "stat: uniform upload bytes reused",
+                std::mem::take(&mut self.reused_uniform_bytes),
+            );
         }
         if self.staged_uploads != 0 {
             self.stats.insert(

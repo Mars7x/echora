@@ -81,6 +81,11 @@ with open("synthetic report.json", "w") as f:
             "stat: replay deferred mapped uniform reads": 1817,
             "stat: replay thread us": 34_500_000,
             "stat: replay thread pieces": 279_328,
+            "before profile: stat: nvn held us by old": 9_000_000,
+            "stat: nvn held us by nvnTextureInitialize": 400_000,
+            "stat: nvn held us by nvnTextureFinalize": 123,
+            "stat: nvn held us by nvnSyncWait": 800_000,
+            "stat: nvn held us by nvnMemoryPoolInvalidateMappedRange": 1_600_000,
             "stat: CPU reads waiting for shared transfers": 12,
             "stat: shared buffer clears": 800,
             "stat: shared uniform updates": 1_234,
@@ -193,6 +198,9 @@ grep -Fxq 'Submission thread 0.630 s at 314.76 µs/submit' output
 grep -Fxq 'Loading images retained by later texture pool users 345, waits 3' output
 grep -Fxq 'Images retained by later texture pool users 1,200, waits 8' output
 grep -Fxq 'Shared memory ranges 97.8 per submission' output
+test "$(grep '^NVN lock held during' output)" = "NVN lock held during nvnMemoryPoolInvalidateMappedRange 1.000 ms/frame
+NVN lock held during nvnSyncWait 0.500 ms/frame
+NVN lock held during nvnTextureInitialize 0.250 ms/frame"
 grep -Fxq 'Replay lock wait 0.911 s over the measured window' output
 grep -Fxq 'Replay input wait 1.875 s over the measured window' output
 grep -Fxq 'GPU replay 34.500 s over the measured window' output

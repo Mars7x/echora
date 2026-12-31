@@ -7454,6 +7454,56 @@ The [Radeon tests](development.md#testing-guest-uniform-reuse) passed
 with dynamic uniforms on and off. They cover last-byte changes, padding,
 slot recycling and pixel readback after changing a binding in place.
 
+### Counting reused uniform bytes
+
+Each hit on a [guest uniform](#reusing-short-guest-uniforms) used to
+look up a statistics entry by the address of its name. The renderer
+now increments a dedicated byte count and publishes it when collecting
+statistics. A report containing only hits still includes the padded
+bytes saved, even if there were no fresh uploads.
+
+We alternated [optimized test binaries](development.md#timing-uniform-cache-hits)
+on CPU 4. In an initial 16 pairs the direct counter won 11 pairs at
+4 KiB but its median batch took 5.9% longer. We repeated the experiment
+with two warmup pairs and 48 measured pairs. The times below are medians
+for 131,072 consecutive hits. Savings per hit use the median difference
+within pairs.
+
+| Bytes | Map ms | Direct ms | Faster pairs | Saved ns/hit |
+| ---: | ---: | ---: | ---: | ---: |
+| 12 | 1.430 | 1.126 | 48/48 | 2.34 |
+| 128 | 1.501 | 1.140 | 48/48 | 2.74 |
+| 512 | 1.893 | 1.425 | 48/48 | 3.56 |
+| 4096 | 5.369 | 4.906 | 38/48 | 3.48 |
+
+We trained each host build on both routes. The six translated bundles
+and shared guest library matched. With 100 items per submission we
+ran the direct counter first in the forest and second in the room.
+Replay wait measures acquisition of the NVN lock. The copy-back column
+times the flush before publishing resident results. These durations
+can overlap and should not be added.
+
+| Route | Counter | FPS | p95 ms | Replay ms/frame | Replay wait ms/frame | Copy-back ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Direct | 34.939 | 40.533 | 21.519 | 2.277 | 0.636 |
+| Forest | Map | 35.065 | 41.003 | 21.541 | 2.323 | 0.402 |
+| Room | Map | 36.181 | 32.856 | 13.855 | 0.696 | 0.255 |
+| Room | Direct | 36.514 | 31.994 | 13.791 | 0.678 | 0.268 |
+
+The direct counter saved time in isolation. One pair per route with
+opposite FPS changes gives no clear gameplay result. All 4,800 measured
+intervals exceeded 16.67 ms. Both checkpoints retained their checksums.
+No GPU operations were skipped, no submissions were stale and no sync
+timed out.
+
+The largest guest NVN lock holders on the direct build were
+`nvnSyncWait` in the forest (0.854 ms/frame) and
+`nvnMemoryPoolInvalidateMappedRange` in the room (0.588 ms/frame).
+The renderer recovered all 830,488 forest and 990,717 room resident
+ranges from completed visibility reports, with zero mirror readback
+batches. The counters record completion after flushing. They do not
+show how many reports were already available before the flush.
+
 ### Separating the forest approach from the deck
 
 We used the [uniform index build](#choosing-a-uniform-upload-by-address-and-length)

@@ -172,6 +172,13 @@ held = scheduler.get("boundary_held_us", {})
 for kind, micros in sorted(held.items(), key=lambda pair: -pair[1])[:3]:
     if micros:
         print(f"Machine lock held during {kind} {micros / intervals / 1000:.3f} ms/frame")
+# The guest calls below hold the NVN lock. Their durations can overlap
+# the replay worker's acquisition timer and do not measure its wait.
+prefix = "stat: nvn held us by "
+holders = [(micros, name[len(prefix):]) for name, micros in notes.items()
+           if name.startswith(prefix) and micros]
+for micros, name in sorted(holders, reverse=True)[:3]:
+    print(f"NVN lock held during {name} {micros / intervals / 1000:.3f} ms/frame")
 sent = scheduler.get("worker_notifications", 0)
 avoided = scheduler.get("worker_notifications_avoided", 0)
 if sent + avoided:

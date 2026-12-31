@@ -764,6 +764,7 @@ pub struct Renderer {
     // directly and fold them into the named statistics once per report.
     pub(crate) staged_uploads: u64,
     pub(crate) staged_upload_bytes: u64,
+    pub(crate) reused_uniform_bytes: u64,
     /// Rendering passes ended, by the source line that ended them (for
     /// the statistics: a pass that ends between draws costs a store and
     /// load of every attachment).
@@ -1598,6 +1599,7 @@ impl Renderer {
             counts: FastMap::default(),
             staged_uploads: 0,
             staged_upload_bytes: 0,
+            reused_uniform_bytes: 0,
             pass_ends: FastMap::default(),
             debug_buffers: Vec::new(),
             loop_trace_buffers: Vec::new(),
@@ -3236,7 +3238,7 @@ impl Renderer {
                 && size == length
                 && equal(guest, self.slot.ring.slice_mut(offset as usize, length))
             {
-                self.stat("stat: uniform upload bytes reused", range);
+                self.reused_uniform_bytes += range;
                 return Ok((self.slot.ring.buffer, offset, range));
             }
         }
@@ -11813,6 +11815,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual timing of guest uniform cache hits on Vulkan"]
+    fn uniform_hit_cost() {
+        use std::hint::black_box;
+        let mut renderer = renderer().expect("a Vulkan device is required");
+        assert!(renderer.slot.ring.host_cached, "requires a CPU-cached ring");
+        const HITS: u64 = 131_072;
+        for length in [12, 128, 512, 4096] {
+            let bytes = vec![7; length];
+            let upload = |renderer: &mut Renderer| {
+                renderer
+                    .upload_guest_uniform(
+                        black_box(0x1000),
+                        black_box(length),
+                        &|_, out| {
+                            out.copy_from_slice(&bytes);
+                            Ok(())
+                        },
+                        Some(&|_, previous| previous == black_box(bytes.as_slice())),
+                    )
+                    .unwrap()
+            };
+            let first = upload(&mut renderer);
+            renderer.take_stats();
+            let mut samples = Vec::new();
+            for pass in 0..13 {
+                let start = std::time::Instant::now();
+                for _ in 0..HITS {
+                    black_box(upload(&mut renderer));
+                }
+                let elapsed = start.elapsed();
+                let stats = renderer.take_stats();
+                assert_eq!(stats["stat: uniform upload bytes reused"], HITS * first.2);
+                assert!(!stats.contains_key("stat: ring uploads"));
+                if pass >= 2 {
+                    samples.push(elapsed.as_nanos());
+                }
+            }
+            samples.sort_unstable();
+            println!("uniform {length} ns {}", samples[samples.len() / 2]);
+        }
+    }
+
+    #[test]
     fn short_uniform_reuse_checks_tail_bytes_and_preserves_large_uploads() {
         let Some(mut renderer) = renderer() else {
             return;
@@ -11873,8 +11918,17 @@ mod tests {
         let first = upload(&mut renderer, &bytes);
         assert_eq!(first.2, 528);
         assert_eq!(renderer.ring_read(first.1 + 513, 15), [0; 15]);
+        // A report can contain only hits, with no fresh ring allocations.
+        renderer.take_stats();
         let same = upload(&mut renderer, &bytes);
         assert_eq!(first == same, cached);
+        let key = "stat: uniform upload bytes reused";
+        let reused = if cached { 528 } else { 0 };
+        assert_eq!(renderer.counted(key), reused);
+        let stats = renderer.take_stats();
+        assert_eq!(stats.get(key).copied(), cached.then_some(528));
+        assert_eq!(renderer.counted(key), 0);
+        assert!(!renderer.take_stats().contains_key(key));
         bytes[512] ^= 1;
         let changed = upload(&mut renderer, &bytes);
         assert_ne!(same, changed);
