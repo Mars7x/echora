@@ -889,6 +889,24 @@ The live cases include both AVX2 paths and the fallback one byte above
 byte of the mapping on both sides of this boundary.
 The `false` rows use checked memory with the second half missing.
 
+For a GPU replay, look under `nvn.gpu_notes` in the trial's
+`report.json`. The `stat: texture checks` and `stat: texture check
+microseconds` totals also appear with a suffix for each nonempty
+storage size range. The suffixes are `up to 16 KiB`, `16-64 KiB`,
+`64-256 KiB`, `256-1024 KiB`, `1-16 MiB` and `over 16 MiB`. Each
+finite upper bound belongs to the smaller range. Sizes refer to raw
+storage, including mip levels and padding. The timer includes checks
+against shadows and chunk hashes. A hit that returns a texture already
+checked this frame bypasses the timer.
+
+Divide each range's time by the number of measured frame intervals
+to find the cost per frame. Counts sum exactly. Each duration rounds
+down to whole microseconds after accumulation, so the sum of the six
+times can fall as much as five microseconds below the overall total.
+Run `cargo test -p echora-runtime --lib texture_check_sizes` for a
+CPU-only check of the boundaries and rounding. See the
+[storage size measurements](research.md#texture-check-time-by-storage-size).
+
 ## Testing large tiled uploads
 
 Run `cargo test -p echora-runtime --lib parallel_unpack` to compare

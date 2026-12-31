@@ -650,8 +650,7 @@ pub struct Backend {
     pub(super) replay_pieces: u64,
     draws: u64,
     draw_time: std::time::Duration,
-    texture_checks: u64,
-    texture_check_time: std::time::Duration,
+    texture_checks: TextureChecks,
     /// Draws described in ECHORA_GPU_LOG so far (the first few are).
     traced: u32,
     /// Draws probed (ECHORA_GPU_PROBE).
@@ -1189,8 +1188,7 @@ impl Backend {
             replay_pieces: 0,
             draws: 0,
             draw_time: Default::default(),
-            texture_checks: 0,
-            texture_check_time: Default::default(),
+            texture_checks: TextureChecks::default(),
             traced: 0,
             probed: 0,
             watched_pixels: PixelWatchHistory::default(),
@@ -1781,11 +1779,6 @@ impl Backend {
         self.draw_time += elapsed;
     }
 
-    fn note_texture_check(&mut self, elapsed: std::time::Duration) {
-        self.texture_checks += 1;
-        self.texture_check_time += elapsed;
-    }
-
     /// A counter's value (its name may be held at several addresses).
     pub(super) fn stat_value(&self, name: &str) -> u64 {
         self.stats
@@ -1816,13 +1809,7 @@ impl Backend {
                 self.draw_time.as_micros() as u64,
             );
         }
-        if self.texture_checks != 0 {
-            notes.insert("stat: texture checks".into(), self.texture_checks);
-            notes.insert(
-                "stat: texture check microseconds".into(),
-                self.texture_check_time.as_micros() as u64,
-            );
-        }
+        self.texture_checks.report(&mut notes);
         if self.replay_pieces != 0 {
             notes.insert("stat: replay thread pieces".into(), self.replay_pieces);
             notes.insert(
@@ -2823,8 +2810,7 @@ impl Nvn {
             backend.replay_pieces = 0;
             backend.draws = 0;
             backend.draw_time = Default::default();
-            backend.texture_checks = 0;
-            backend.texture_check_time = Default::default();
+            backend.texture_checks = TextureChecks::default();
             backend.renderer.restart_timing();
             backend.projection_counts.set([0; 4]);
             backend.shared_guest_index.get_mut().walks.set([0; 2]);
@@ -6692,7 +6678,7 @@ impl Nvn {
                 } else {
                     backend.texture_checked.remove(&texture);
                 }
-                backend.note_texture_check(check_time);
+                backend.texture_checks.record(storage_size, check_time);
                 if shadowed {
                     backend.stat("stat: texture checks against a shadow", 1);
                 }
@@ -7238,7 +7224,7 @@ impl Nvn {
             );
             *backend.notes.entry(note).or_default() += 1;
         }
-        backend.note_texture_check(check_time);
+        backend.texture_checks.record(storage_size, check_time);
         if beyond_limit {
             backend.stat("stat: uploads beyond the host's image limit", 1);
         }
@@ -15919,6 +15905,53 @@ pub(super) struct WordOutcome {
     made: u64,
 }
 
+/// Classify by raw storage size, including checks against shadows and
+/// chunk hashes. Record one duration per check and sum before rounding.
+#[derive(Default)]
+struct TextureChecks([(u64, std::time::Duration); 6]);
+
+impl TextureChecks {
+    fn record(&mut self, bytes: u64, elapsed: std::time::Duration) {
+        const LIMITS: [u64; 5] = [16 << 10, 64 << 10, 256 << 10, 1 << 20, 16 << 20];
+        let bucket = LIMITS.partition_point(|&limit| bytes > limit);
+        let (count, time) = &mut self.0[bucket];
+        *count += 1;
+        *time += elapsed;
+    }
+
+    fn report(&self, notes: &mut BTreeMap<String, u64>) {
+        let labels = [
+            "up to 16 KiB",
+            "16-64 KiB",
+            "64-256 KiB",
+            "256-1024 KiB",
+            "1-16 MiB",
+            "over 16 MiB",
+        ];
+        let mut total = 0;
+        let mut elapsed = std::time::Duration::ZERO;
+        for (label, (count, time)) in labels.into_iter().zip(self.0) {
+            if count == 0 {
+                continue;
+            }
+            total += count;
+            elapsed += time;
+            notes.insert(format!("stat: texture checks {label}"), count);
+            notes.insert(
+                format!("stat: texture check microseconds {label}"),
+                time.as_micros() as u64,
+            );
+        }
+        if total != 0 {
+            notes.insert("stat: texture checks".into(), total);
+            notes.insert(
+                "stat: texture check microseconds".into(),
+                elapsed.as_micros() as u64,
+            );
+        }
+    }
+}
+
 const SAMPLE_COUNT: usize = 256;
 #[cfg(target_arch = "x86_64")]
 const MAX_GATHER_BYTES: usize = 16 << 20;
@@ -23415,6 +23448,33 @@ mod pool_tests {
     }
 
     #[test]
+    fn texture_check_sizes_include_upper_bounds_and_preserve_submicrosecond_times() {
+        let mut checks = super::TextureChecks::default();
+        let mut notes = std::collections::BTreeMap::new();
+        checks.report(&mut notes);
+        assert!(notes.is_empty());
+        for (label, first, last) in [
+            ("up to 16 KiB", 0, 16 << 10),
+            ("16-64 KiB", (16 << 10) + 1, 64 << 10),
+            ("64-256 KiB", (64 << 10) + 1, 256 << 10),
+            ("256-1024 KiB", (256 << 10) + 1, 1 << 20),
+            ("1-16 MiB", (1 << 20) + 1, 16 << 20),
+            ("over 16 MiB", (16 << 20) + 1, u64::MAX),
+        ] {
+            checks.record(first, std::time::Duration::from_nanos(600));
+            checks.record(last, std::time::Duration::from_nanos(600));
+            checks.report(&mut notes);
+            assert_eq!(notes[&format!("stat: texture checks {label}")], 2);
+            assert_eq!(
+                notes[&format!("stat: texture check microseconds {label}")],
+                1
+            );
+        }
+        assert_eq!(notes["stat: texture checks"], 12);
+        assert_eq!(notes["stat: texture check microseconds"], 7);
+    }
+
+    #[test]
     fn draw_replay_and_texture_times_round_only_after_summing_the_measured_work() {
         let Ok(Some(backend)) = Backend::create(None) else {
             return;
@@ -23427,7 +23487,8 @@ mod pool_tests {
             nvn.gpu
                 .as_mut()
                 .unwrap()
-                .note_texture_check(std::time::Duration::from_nanos(800));
+                .texture_checks
+                .record(65536, std::time::Duration::from_nanos(800));
             nvn.gpu
                 .as_mut()
                 .unwrap()
@@ -23442,6 +23503,7 @@ mod pool_tests {
         assert_eq!(notes["stat: draw microseconds"], 5);
         assert_eq!(notes["stat: texture checks"], 3);
         assert_eq!(notes["stat: texture check microseconds"], 2);
+        assert_eq!(notes["stat: texture checks 16-64 KiB"], 3);
         assert_eq!(notes["stat: replay thread pieces"], 3);
         assert_eq!(notes["stat: replay thread us"], 4);
         assert_eq!(notes["stat: replay thread us waiting for the lock"], 2);
@@ -23450,7 +23512,8 @@ mod pool_tests {
         nvn.gpu
             .as_mut()
             .unwrap()
-            .note_texture_check(std::time::Duration::from_nanos(900));
+            .texture_checks
+            .record(65537, std::time::Duration::from_nanos(900));
         assert_eq!(nvn.gpu_draw_count(), 0);
         nvn.gpu
             .as_mut()
@@ -23463,6 +23526,8 @@ mod pool_tests {
         assert_eq!(notes["stat: draw microseconds"], 0);
         assert_eq!(notes["stat: texture checks"], 1);
         assert_eq!(notes["stat: texture check microseconds"], 0);
+        assert!(!notes.contains_key("stat: texture checks 16-64 KiB"));
+        assert_eq!(notes["stat: texture checks 64-256 KiB"], 1);
         assert_eq!(notes["stat: replay thread pieces"], 1);
         assert_eq!(notes["stat: replay thread us"], 0);
         assert_eq!(notes["stat: replay thread us waiting for the lock"], 0);

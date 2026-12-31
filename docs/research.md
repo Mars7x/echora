@@ -7401,6 +7401,72 @@ Every one of the 9,600 intervals exceeded 16.67 ms. Neither route
 skipped GPU operations, submitted stale lists or timed out on
 synchronization. Both checkpoint checksums matched.
 
+### Prefetching the first texture samples
+
+The AVX2 loop for contiguous live storage above 16 KiB through 1 MiB
+[prefetches 16 chunks ahead](#reading-texture-samples-ahead-on-avx2).
+We also tried prefetching both ends of the first 16 chunks before
+the loop. A standalone check compared all sample bytes and the
+readability mask for 64 starting offsets and eleven storage sizes
+from 16,385 bytes through 16 MiB. All matched the original.
+
+We switched the extra prefetch on and off in one private runner.
+It reused compiler feedback with 176 control-flow mismatch warnings.
+The six translated bundles and shared library matched the
+[refreshed layout](#refreshing-guest-library-symbol-order). We used
+the same submission limit of 100 and the same present windows.
+The time per check includes all storage sizes.
+
+| Route in run order | Extra prefetch | Draws | Checks | µs/check | Check ms/frame | Replay ms/frame | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | On | 1,120,707 | 458,971 | 2.760 | 1.583 | 21.103 | 35.432 | 39.914 |
+| Forest | Off | 1,094,783 | 448,212 | 2.711 | 1.519 | 20.666 | 36.183 | 36.771 |
+| Room | Off | 1,374,017 | 631,958 | 2.676 | 1.057 | 13.661 | 35.715 | 32.673 |
+| Room | On | 1,373,471 | 632,441 | 2.675 | 1.058 | 13.859 | 36.081 | 32.805 |
+
+The forest trial did more work and cost more per check. Room check
+time barely changed. Both routes spent longer in replay. We dropped
+the extra prefetch. All 4,800 intervals exceeded 16.67 ms. There were
+no skipped GPU operations, stale submissions or sync timeouts. Both
+save hashes matched.
+
+### Texture check time by storage size
+
+We split the [existing timer](development.md#testing-texture-cache-checks)
+by storage size without adding clock reads. Each check contributes to
+one range. We sum its duration with the other checks before rounding
+the overall total. This includes complete shadow comparisons and
+chunk hash checks, so a size range alone cannot identify the sampler.
+
+A separate runner with the original prefetch schedule produced the
+following counts and times. The compiler reported 207 control-flow
+mismatches against the reused host profile. We used these runs to
+locate costs within each route. The previous table used a different
+executable. Each upper bound below is inclusive.
+
+| Raw storage | Forest checks | Forest ms/frame | Room checks | Room ms/frame |
+| --- | ---: | ---: | ---: | ---: |
+| Up to 16 KiB | 69,089 | 0.0671 | 91,520 | 0.0430 |
+| 16–64 KiB | 75,128 | 0.2309 | 120,424 | 0.1823 |
+| 64–256 KiB | 151,219 | 0.5790 | 186,234 | 0.3529 |
+| 256–1024 KiB | 117,938 | 0.4625 | 165,222 | 0.3174 |
+| 1–16 MiB | 40,495 | 0.1829 | 64,452 | 0.1389 |
+| Over 16 MiB | 2,412 | 0.0187 | 4,801 | 0.0181 |
+| Total | 456,281 | 1.5411 | 632,653 | 1.0527 |
+
+The counts matched the totals. Summing the reported whole microseconds
+by range lost 1 µs in the forest and 3 µs in the room over the full
+windows. Storage above 64 KiB through 1 MiB accounted for 67.6% and
+63.7% of check time respectively. Even saving all 1.541 ms of forest
+checks would leave 19.640 ms of the observed 21.181 ms of replay if
+other work stayed constant. Draws alone occupied 12.040 ms in the
+forest and 7.374 ms in the room. The timers can overlap.
+
+The forest averaged 35.457 FPS with a 42.114 ms p95. The room averaged
+36.132 FPS with a 32.280 ms p95 and 13.717 ms of replay per interval.
+All 2,400 intervals exceeded 16.67 ms. No GPU operations were skipped,
+no submissions were stale and no sync timed out. Both save hashes matched.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
