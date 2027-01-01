@@ -3217,6 +3217,65 @@ one push per range across the first three draws. It checks a fresh
 submission, changes each part of the index binding independently,
 changes the page table and switches programs.
 
+### Reusing index bindings across offsets
+
+We counted Vulkan index binds with the [exact offset check](#repeated-indexed-draws)
+on both routes. Of 681,934 forest binds, 472,659 changed only the byte
+offset. In the room 585,270 of 868,693 binds changed only the offset.
+The private counter build reused compiler feedback with one control
+flow mismatch.
+
+The shared renderer now binds at byte zero when the first element
+and exclusive end fit in 32 bits. It passes the first element to
+`vkCmdDrawIndexed`. Larger ranges keep the exact binding offset
+and use first index zero. The [validated range](#checking-indexed-draw-ranges)
+already accounts for the guest's first index. This works for both
+shared memory and uploads, which can begin anywhere in the ring.
+
+Tests cover all three index widths and the 32-bit boundary. On
+Lavapipe with validation enabled and on RADV we drew a full strip
+and a degenerate strip at different offsets with one binding. The
+second color left the first strip's pixels intact. Changing type
+or buffer still issued a bind.
+
+We ran the [indexed draw benchmark](development.md#timing-indexed-draws)
+on CPU 4 with two warmup pairs and 16 measured pairs per case,
+alternating order. Times are medians of process medians in ns/draw.
+Lavapipe used one software worker.
+
+| Driver | Offset | Exact binding | Common base | Faster pairs |
+| --- | --- | ---: | ---: | ---: |
+| Lavapipe | Fixed | 5,085.25 | 5,079.25 | 9/16 |
+| Lavapipe | Alternating | 5,129.25 | 5,065.25 | 13/16 |
+| RADV | Fixed | 980.50 | 972.00 | 8/16 |
+| RADV | Alternating | 988.00 | 984.25 | 9/16 |
+
+The alternating case improved on Lavapipe. RADV recording was close
+in both cases. For gameplay we trained on both routes. Host feedback
+applied without warnings and all seven translated libraries matched
+by hash. Both builds used adaptive submissions and warm shader caches.
+The table shows `1acc1f97` → common base. The last column counts binds
+per frame on the new build only.
+
+| Route | Common base ran | FPS | p95 ms | µs/draw | Binds/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 37.030 → 37.153 | 35.848 → 36.269 | 8.383 → 8.279 | 256.34 |
+| Forest | First | 36.779 → 36.887 | 37.195 → 35.655 | 8.356 → 8.275 | 253.26 |
+| Room | First | 38.635 → 38.518 | 30.643 → 30.696 | 8.600 → 8.414 | 181.31 |
+| Room | Second | 38.837 → 39.045 | 30.336 → 29.975 | 8.509 → 8.433 | 176.16 |
+
+The earlier probe averaged 852.42 and 542.93 binds per frame in
+the forest and room respectively. Draw counts vary between runs.
+We kept the change for fewer commands and lower draw time in all
+four comparisons. Forest FPS increased slightly in both orders.
+Room FPS and both routes' p95 moved in both directions. Only one
+title was tested. The installed runner stayed unchanged.
+
+All 9,600 comparison intervals exceeded 16.667 ms. Both checkpoint
+hashes matched. No measured window compiled programs from SPIR-V,
+skipped GPU operations, submitted stale work, timed out on sync or
+dispatched a thread twice concurrently.
+
 ### Recording draws with uploaded textures
 
 One instrumented forest run spent [4.35 ms per frame on texture

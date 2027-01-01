@@ -643,12 +643,29 @@ pub enum Indices {
 }
 
 /// Validated bytes used by a nonempty draw. Uploaded slices begin at
-/// the first selected index, so the Vulkan draw always starts at zero.
+/// the first selected index. The binding uses the resulting buffer offset.
 enum IndexPlan<'a> {
     None,
     Upload(&'a [u8], vk::IndexType),
     Guest(u64, u64, vk::IndexType),
     Shared(vk::Buffer, u64, vk::IndexType),
+}
+
+/// Split a validated, aligned byte offset into the Vulkan binding
+/// offset and firstIndex. Use a common base for slices of the same
+/// buffer when the entire index range fits in 32-bit element offsets.
+fn index_binding(offset: u64, kind: vk::IndexType, count: u32) -> (u64, u32) {
+    let first = match kind {
+        vk::IndexType::UINT8_KHR => offset,
+        vk::IndexType::UINT16 => offset / 2,
+        vk::IndexType::UINT32 => offset / 4,
+        _ => unreachable!("validated by Indices::plan"),
+    };
+    if first <= u64::from(u32::MAX - count) {
+        (0, first as u32)
+    } else {
+        (offset, 0)
+    }
 }
 
 impl Indices {
@@ -2274,18 +2291,19 @@ impl Renderer {
                     }
                 }
             } else if let Some(((buffer, offset), kind)) = index {
-                // Index binding survives non-indexed draws and shader changes.
-                if self.graphics.index != index {
-                    device.cmd_bind_index_buffer(commands, buffer, offset, kind);
-                    self.graphics.index = index;
-                    #[cfg(test)]
+                // The plan already applied draw.first to the source range.
+                let (base, first) = index_binding(offset, kind, draw.count);
+                let binding = Some(((buffer, base), kind));
+                if self.graphics.index != binding {
+                    device.cmd_bind_index_buffer(commands, buffer, base, kind);
+                    self.graphics.index = binding;
                     self.stat("stat: graphics index binds", 1);
                 }
                 device.cmd_draw_indexed(
                     commands,
                     draw.count,
                     draw.instances,
-                    0,
+                    first,
                     draw.base_vertex,
                     draw.first_instance,
                 );
@@ -2475,6 +2493,24 @@ pub(crate) mod tests {
             push_fields: 0,
             texture_pool_bindings: 0,
         })
+    }
+
+    #[test]
+    fn index_binding_preserves_the_selected_range_without_wrapping() {
+        for (kind, width) in [
+            (vk::IndexType::UINT8_KHR, 1),
+            (vk::IndexType::UINT16, 2),
+            (vk::IndexType::UINT32, 4),
+        ] {
+            let limit = u64::from(u32::MAX - 4);
+            for start in [0, 1, 256, limit, limit + 1, 1 << 32, 1 << 49] {
+                let offset = start * width;
+                let (base, first) = super::index_binding(offset, kind, 4);
+                assert_eq!(base + u64::from(first) * width, offset);
+                assert!(first.checked_add(4).is_some());
+                assert_eq!(base, if start <= limit { 0 } else { offset });
+            }
+        }
     }
 
     #[test]
@@ -2841,10 +2877,17 @@ pub(crate) mod tests {
                 ]);
                 draw.uniforms_in_place = &shared;
             }
+            let alternate = std::env::var_os("ECHORA_BENCH_INDEX_OFFSETS").is_some();
+            if alternate {
+                indices.write(16, &[0, 0, 1, 0, 2, 0, 3, 0]);
+            }
             for pass in 0..11 {
                 renderer.draw(&draw).unwrap();
                 let start = std::time::Instant::now();
-                for _ in 0..1024 {
+                for i in 0..1024 {
+                    if alternate {
+                        draw.first = (i & 1) * 8;
+                    }
                     renderer.draw(&draw).unwrap();
                 }
                 let elapsed = start.elapsed();
@@ -2971,8 +3014,22 @@ pub(crate) mod tests {
             };
             renderer.draw(&draw).unwrap();
         }
-        assert_eq!(renderer.take_stats()["stat: graphics index binds"], 4);
+        assert_eq!(renderer.take_stats()["stat: graphics index binds"], 3);
         renderer.flush().unwrap();
+        // The strip at 0 covers the first column. The degenerate strip
+        // at 16 must leave it black even though both share one binding.
+        for (offset, color) in [(0, &black), (16, &red)] {
+            draw.uniforms = color;
+            draw.indices = Indices::Shared {
+                buffer: indices.buffer,
+                offset,
+                bytes: 32 - offset,
+                kind: vk::IndexType::UINT16,
+            };
+            renderer.draw(&draw).unwrap();
+        }
+        assert_eq!(renderer.take_stats()["stat: graphics index binds"], 1);
+        assert_eq!(renderer.read_target(7).unwrap()[0], [0.0, 1.0, 0.0, 1.0]);
         // Four u32 indices at the exact end of a shared buffer. If
         // first is applied twice, the draw would read past the allocation.
         draw.indices = Indices::Shared {

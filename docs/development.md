@@ -199,6 +199,13 @@ in nanoseconds per draw. Each batch starts with one untimed draw, times
 1,024 more and flushes after the timer stops. Compare the medians across
 alternating runs. See the [recording results](research.md#repeated-indexed-draws).
 
+Set `ECHORA_BENCH_INDEX_OFFSETS=1` to alternate between two copies
+of the strip at byte offsets 0 and 16. The default repeats the first
+strip. The gameplay report counts Vulkan index buffer binds in
+`nvn.gpu_notes["stat: graphics index binds"]`. A new command buffer,
+a different buffer or index type, or a change in the required binding
+base can cause a bind. See the [offset comparison](research.md#reusing-index-bindings-across-offsets).
+
 To repeat the same two uniform bindings across draws, set
 `ECHORA_BENCH_SHARED_UNIFORMS=1` on the indexed draw benchmark.
 The default benchmark copies both uniforms into the ring on every
@@ -1644,7 +1651,7 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 45 examples
+The common runtime and translator contain the following 46 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
@@ -1656,7 +1663,7 @@ memory layout. Only one title supplied the gameplay measurements.
 | SIMD | [Compare four 32-bit lanes together](research.md#comparing-four-32-bit-lanes-together), [process unary operations and widening adds](research.md#integer-vector-operations-on-words), [replicate loaded elements](research.md#replicating-loaded-elements-across-vector-lanes), [transfer consecutive registers and interleaved elements](research.md#transferring-multiple-vector-registers) | Integer comparisons, bit operations, ADDW, LD1R–LD4R, LD1–LD4 or ST1–ST4 through shared vector helpers |
 | Translation | [Recognize byte comparisons with separate sign branches](research.md#byte-comparisons-with-separate-sign-branches) | The guest compiler emits the matching instruction sequence |
 | NVN recording and replay | [Streamline nested calls](research.md#replaying-single-handles-and-prefetching-sibling-commands), [separate command recording from object calls](research.md#separating-command-recording-from-object-calls), [read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place), [replay packed raster state](research.md#replaying-packed-raster-state-directly), [update state entries in place](research.md#updating-recorded-state-entries-in-place), [reuse captured blend colors](research.md#reusing-blend-color-storage), [separate live lookups from archive restores](research.md#separating-live-command-list-lookups-from-archive-restores) | Large command batches, short recordings, nested calls, repeated list handles or frequent vertex and raster state changes |
-| Draw setup | [Share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [reuse resolved graphics programs](research.md#reusing-resolved-graphics-programs), [index texture descriptors in blocks](research.md#indexing-texture-descriptors-in-blocks), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [read flags from live texture pools](research.md#looking-up-texture-pool-flags), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Repeated vertex input layouts, translated stage pairs or texture sampling |
+| Draw setup | [Reuse index bindings across offsets](research.md#reusing-index-bindings-across-offsets), [share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [reuse resolved graphics programs](research.md#reusing-resolved-graphics-programs), [index texture descriptors in blocks](research.md#indexing-texture-descriptors-in-blocks), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [read flags from live texture pools](research.md#looking-up-texture-pool-flags), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Multiple slices of one index buffer, repeated vertex layouts, translated stage pairs or texture sampling |
 | GPU submissions | [Adjust the batch limit](research.md#adaptive-vulkan-batching) and [submit uniform writes earlier](research.md#submitting-bounded-uniform-writes-earlier) (both opt-in) | Long sequences of draws that fill batches or compute writes followed by CPU reads |
 | GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait), [reuse unchanged guest uniforms](research.md#reusing-short-guest-uniforms), [inline visibility report lookups](research.md#inlining-the-visibility-history-lookup), [recheck the last resident pool](research.md#rechecking-the-last-resident-memory-pool), [check packed imports earlier](research.md#checking-packed-imports-before-a-long-reverse-scan) | Repeated pool accesses, packed imports, live DMA-BUF pages, overlapping submissions, short GPU uniforms, repeated nonempty guest uniforms in a CPU-cached ring or visibility report reads |
 | Vulkan synchronization | [Reuse dispatch barriers](research.md#sharing-full-barriers-across-compute-dispatches) | Consecutive compute work or a full barrier next to a dispatch |
