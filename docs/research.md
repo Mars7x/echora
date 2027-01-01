@@ -6299,6 +6299,71 @@ exceeded 16.667 ms. No measured window compiled programs from SPIR-V.
 All runs finished without skipped GPU operations, stale submissions,
 sync timeouts or double dispatches. Both save hashes matched.
 
+### Reusing eight columns of a packed matrix
+
+One HMMA instruction consumes eight columns of B. The packed
+cooperative path can combine two instructions into one 16-column
+multiply. A later single instruction can use either half of that
+cached B if the inner dimension, register numbers and write versions
+match. The other eight columns contribute only to discarded results.
+The translator places C in the selected half and reads D back from
+the same half. Reusing D as C also requires the same column position.
+A request for both halves still requires the entire ordered pair.
+
+The simulator compared all 32 lanes against forced reloads with half
+and single precision accumulators. Tests exercise both halves, zero
+and nonzero C, matching and mismatched product positions, K=8 and
+K=16, and individual register rewrites. One overwrite test keeps
+the second B outside the first destination so an identity copy in the
+reference cannot change which instructions pair. A second case checks
+the result when the copy does change the pairing.
+
+At room present 4,160 all 77 captured compute modules passed
+`spirv-val --target-env vulkan1.3`. Comparing with 77 earlier modules
+by key, only the matrix shader changed. It shrank from 419,332 to
+417,244 bytes, with 199 → 190 matrix loads and 2,734 → 2,698 ordinary
+stores. It retained 125 matrix multiply-adds, 125 matrix stores and
+289 barriers. The private capture build reused host feedback with
+control flow warnings. The measured builds applied the same feedback
+without warnings and matched all six translated libraries and the
+guest library by hash.
+
+We used adaptive submissions and compared `91328911` → trial. With
+`ECHORA_GPU_TIME=items`, the matrix dispatch ran once per interval.
+Times are exclusive GPU ms/frame.
+
+| Route | Trial ran | Matrix | All dispatches |
+| --- | --- | ---: | ---: |
+| Forest | First | 0.6469 → 0.6399 | 5.1727 → 5.2112 |
+| Forest | Second | 0.6520 → 0.6263 | 5.1909 → 5.1367 |
+| Room | Second | 0.6523 → 0.6386 | 5.0461 → 4.9977 |
+| Room | First | 0.6525 → 0.6393 | 5.0331 → 4.9814 |
+
+The dispatch took 7–26 µs less per frame. We then disabled item
+timestamps. Separate executables showed longer CPU replay in all
+four pairs despite the shorter GPU dispatch. To check for variation
+from the host build, a private executable selected either translation
+at shader compilation time.
+
+| Executables | Route | Trial ran | FPS | p95 ms | Replay ms/frame |
+| --- | --- | --- | ---: | ---: | ---: |
+| Separate | Forest | Second | 37.326 → 36.748 | 36.235 → 36.302 | 20.079 → 20.578 |
+| Separate | Forest | First | 36.187 → 36.763 | 42.203 → 38.399 | 20.631 → 20.886 |
+| Separate | Room | First | 39.100 → 38.597 | 30.394 → 30.642 | 13.538 → 13.801 |
+| Separate | Room | Second | 38.785 → 39.028 | 30.435 → 30.265 | 13.430 → 14.048 |
+| Same | Forest | Second | 36.870 → 37.101 | 38.328 → 37.283 | 20.333 → 20.397 |
+| Same | Forest | First | 37.071 → 37.151 | 36.562 → 37.601 | 20.352 → 20.096 |
+| Same | Room | First | 39.166 → 39.210 | 30.004 → 30.132 | 14.016 → 13.632 |
+| Same | Room | Second | 39.262 → 39.166 | 29.910 → 29.867 | 13.895 → 14.015 |
+
+We kept the translation because it removed loads and reduced the
+matrix dispatch time in all four timed pairs. The CPU replay slowdown
+did not repeat consistently in one executable. The gameplay results
+do not establish a repeatable overall FPS gain. Only one title was
+tested. All 28,800 measured intervals exceeded 16.667 ms. No run
+reported skipped GPU operations, stale submissions, sync timeouts
+or double dispatches. Both checkpoint hashes matched.
+
 ### Caching zero page table entries
 
 The [marker trace](#what-keeps-marker-waits-open) highlighted a

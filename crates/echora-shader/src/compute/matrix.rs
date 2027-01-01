@@ -558,19 +558,23 @@ impl Emitter {
                 b_key.versions[2 * n + j] = version;
             }
         }
+        // A single HMMA consumes only eight columns. The other columns
+        // cannot affect its product, so either half of a cached pair can
+        // supply B. Keep C and D in the corresponding columns throughout.
         let b_reused = self
             .matrix_reuse
             .b
             .iter()
             .flatten()
-            .find(|(key, _)| *key == b_key)
-            .map(|&(_, matrix)| matrix);
+            .find_map(|(key, matrix)| key.matching_half(&b_key).map(|half| (*matrix, half)));
+        let first_half = b_reused.map_or(0, |(_, half)| half);
         // RZ supplies positive zero in every component. Only splat when
         // both packed halves (or the sole live half) agree.
         let zero_c = halves_in.iter().all(|&(_, _, c)| c == 255);
         let c_count = if single { 4 } else { 2 };
         let c_reused = self.matrix_reuse.d.iter().flatten().find_map(|cached| {
-            if cached.single != single
+            if cached.first_half != first_half
+                || cached.single != single
                 || cached.registers.len() != halves_in.len()
                 || !cached
                     .registers
@@ -648,18 +652,19 @@ impl Emitter {
             if zero_c || c_reused.is_some() {
                 break;
             }
+            let n = n as u32 + first_half;
             if single {
                 for i in 0..4u32 {
                     let bits = self.register_or_zero(next(c, i as u8));
                     let value = self.value(op::BITCAST, self.f32, &[bits]);
-                    let offset = 16 * 8 * (i >> 1) + (i & 1) + 8 * n as u32;
+                    let offset = 16 * 8 * (i >> 1) + (i & 1) + 8 * n;
                     let pointer = self.scratch_element(wide, self.f32, rows, offset);
                     self.function.emit(op::STORE, &[pointer, value]);
                 }
             } else {
                 for m in 0..2u32 {
                     let value = self.register_or_zero(next(c, m as u8));
-                    let offset = 256 + 64 * m + 4 * n as u32;
+                    let offset = 256 + 64 * m + 4 * n;
                     let pointer = self.scratch_element(words, self.u32, lane, offset);
                     self.function.emit(op::STORE, &[pointer, value]);
                 }
@@ -705,7 +710,7 @@ impl Emitter {
             let versions = self.versions(a, a_count).collect();
             self.matrix_reuse.a = Some((a, k16, versions, a_matrix));
         }
-        let b_matrix = b_reused.unwrap_or_else(|| {
+        let b_matrix = b_reused.map(|(matrix, _)| matrix).unwrap_or_else(|| {
             let matrix = self.value(
                 op::COOPERATIVE_MATRIX_LOAD,
                 b_type,
@@ -743,16 +748,17 @@ impl Emitter {
             if d == 255 {
                 continue;
             }
+            let n = n as u32 + first_half;
             if single {
                 for i in 0..4u32 {
-                    let offset = 16 * 8 * (i >> 1) + (i & 1) + 8 * n as u32;
+                    let offset = 16 * 8 * (i >> 1) + (i & 1) + 8 * n;
                     let pointer = self.scratch_element(wide, self.f32, rows, offset);
                     let value = self.value(op::LOAD, self.f32, &[pointer]);
                     self.write_float(d.saturating_add(i as u8), value);
                 }
             } else {
                 for m in 0..2u32 {
-                    let offset = 256 + 64 * m + 4 * n as u32;
+                    let offset = 256 + 64 * m + 4 * n;
                     let pointer = self.scratch_element(words, self.u32, lane, offset);
                     let value = self.value(op::LOAD, self.u32, &[pointer]);
                     self.write_register(d.saturating_add(m as u8), value);
@@ -779,6 +785,7 @@ impl Emitter {
                 .flat_map(|&d| self.versions(d, c_count))
                 .collect();
             CachedAccumulator {
+                first_half,
                 registers,
                 single,
                 versions,
@@ -1422,8 +1429,26 @@ struct PackedB {
     versions: [u32; 4],
 }
 
+impl PackedB {
+    fn matching_half(&self, request: &Self) -> Option<u32> {
+        if request.registers[1].is_some() {
+            return (self == request).then_some(0);
+        }
+        if self.k16 != request.k16 {
+            return None;
+        }
+        (0..2)
+            .find(|&half| {
+                self.registers[half] == request.registers[0]
+                    && self.versions[2 * half..2 * half + 2] == request.versions[..2]
+            })
+            .map(|half| half as u32)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CachedAccumulator {
+    first_half: u32,
     registers: Vec<u8>,
     single: bool,
     versions: Vec<u32>,

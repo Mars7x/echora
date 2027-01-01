@@ -6931,17 +6931,45 @@ mod tests {
                 assert_eq!(actual, expected, "B register {b}, single {single}");
                 assert_eq!(loads, reused_loads + 1);
             }
-            // The full matrix, swapped columns, and a padded single
-            // group all have different B inputs even with unchanged words.
-            for next in [vec![hmma(28, 6, 8), hmma(32, 4, 12)], vec![hmma(28, 4, 8)]] {
+            // A pair must match both halves in order.
+            let swapped = [hmma(28, 6, 8), hmma(32, 4, 12)];
+            let (actual, loads) = run(&[first, &swapped].concat());
+            let (reference, reloads) = run(&[first, &[copy(4)], &swapped].concat());
+            assert_eq!(actual, reference);
+            assert_eq!(loads, reloads);
+
+            // A single group can use either half. Rewrite each live word
+            // to force a fresh, low-half load for the reference result.
+            for b in [4, 6] {
+                for c in [8, 255] {
+                    let next = [hmma(28, b, c)];
+                    let (actual, loads) = run(&[first, &next].concat());
+                    for r in b..b + 2 {
+                        let (reference, reloads) = run(&[first, &[copy(r)], &next].concat());
+                        assert_eq!(actual, reference);
+                        assert_eq!(loads + 1, reloads);
+                    }
+                }
+            }
+            // Reuse an upper-half product only in that same half.
+            for b in [4, 6] {
+                let next = [hmma(28, 6, 8), copy(0), hmma(32, b, 28)];
                 let (actual, loads) = run(&[first, &next].concat());
-                let (reference, reloads) = run(&[first, &[copy(4)], &next].concat());
+                let forced = [next[0], next[1], copy(28), next[2]];
+                let (reference, reloads) = run(&[first, &forced].concat());
                 assert_eq!(actual, reference);
-                assert_eq!(loads, reloads);
+                assert_eq!(loads + usize::from(b == 6), reloads);
             }
             // K=8 uses only the first word per group. K=16 must
             // reload the second word even when no register changed.
             let narrow = |insn: u128| insn & !(1 << 75);
+            // The high half of a K=8 pair ignores the second word too.
+            let pair = [narrow(first[0]), narrow(first[1])];
+            let upper = narrow(hmma(28, 6, 8));
+            let (actual, loads) = run(&[pair[0], pair[1], copy(7), upper]);
+            let (reference, reloads) = run(&[pair[0], pair[1], copy(6), upper]);
+            assert_eq!(actual, reference);
+            assert_eq!(loads + 1, reloads);
             let left = narrow(hmma(16, 4, 8));
             let right = narrow(hmma(28, 4, 8));
             let (actual, loads) = run(&[left, copy(5), right]);
@@ -6955,11 +6983,23 @@ mod tests {
 
             // The result overwrites a B source. Keying on versions
             // after the result write would incorrectly reuse stale B.
-            let overwrite = [hmma(4, 4, 8), hmma(20, 6, 12)];
-            let (actual, loads) = run(&[&overwrite[..], &second[..2]].concat());
-            let (reference, reloads) = run(&[&overwrite[..], &[copy(4)], &second[..2]].concat());
+            // Put the second B outside R4-R7 so both precisions keep
+            // the same pairs with or without the intervening copy.
+            let overwrite = [hmma(4, 4, 8), hmma(20, 24, 12)];
+            let following = [hmma(28, 4, 8), hmma(32, 24, 12)];
+            let (actual, loads) = run(&[&overwrite[..], &following].concat());
+            let (reference, reloads) = run(&[&overwrite[..], &[copy(4)], &following].concat());
             assert_eq!(actual, reference);
             assert_eq!(loads, reloads);
+
+            // With FP32 outputs, R4-R7 overlap the next B. The middle
+            // two instructions pair and the last uses their first half.
+            // Inserting a copy changes that pairing and costs one load.
+            let overlap_b = [hmma(4, 4, 8), hmma(20, 6, 12)];
+            let (actual, loads) = run(&[&overlap_b[..], &second[..2]].concat());
+            let (reference, reloads) = run(&[&overlap_b[..], &[copy(4)], &second[..2]].concat());
+            assert_eq!(actual, reference);
+            assert_eq!(loads + usize::from(single), reloads);
 
             // Overlapping destinations leave the second product's words in
             // the shared registers. The following pair reads those words.
