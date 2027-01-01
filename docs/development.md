@@ -875,8 +875,13 @@ zero keeps all formats stable. Period five changes every fifth pair
 on each round. Period one changes all pairs. The test alternates
 order and prints 16 pairs per period after two warmups. Divide batch
 times by 32,768 before taking the median. For coverage of the cache
-key and retained draws run
-`cargo test --frozen -p echora-runtime --lib program_pair`.
+key, alternating formats, eviction and retained draws run
+`cargo test --frozen -p echora-runtime --lib program_pair`. The
+[four-slot comparison](research.md#keeping-four-program-variants-per-shader-pair)
+uses only the `true` lines from each executable. For periods five
+and one the benchmark alternates two formats per changing pair, so
+both variants fit after warmup. It does not measure eviction pressure
+from five or more variants.
 
 ## Timing queued bindings
 

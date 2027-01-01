@@ -7627,11 +7627,12 @@ instead of allocating both arrays, recounting descriptors and creating
 another shared object. The earlier memo still requires the same
 attribute snapshot. Mesh draws keep their own path.
 
-Each backend holds one program per pair of translated stage addresses.
-It retains both stages so their addresses stay valid. A hit also
-requires matching shader keys, vertex formats, stage arguments and
-layouts. A mismatch replaces the entry. After 2,048 distinct pairs
-the next miss clears the table. Draws keep their own references.
+The first version held one program per pair of translated stage
+addresses. It retained both stages so their addresses stayed valid.
+A hit also required matching shader keys, vertex formats, stage
+arguments and layouts. A mismatch replaced the entry. After 2,048
+distinct pairs the next miss cleared the table. Draws kept their
+own references. We later [retained more than one format per pair](#keeping-four-program-variants-per-shader-pair).
 
 We ran the [program pair benchmark](development.md#timing-graphics-program-allocations)
 on CPU 4 with the host's glibc 2.44. Each batch cycles through 512
@@ -7686,6 +7687,68 @@ diagnostic runs all 12,000 intervals exceeded 16.667 ms. No GPU
 operations were skipped, no submissions were stale, no sync timed
 out and no thread was dispatched twice concurrently. Both checkpoint
 hashes matched.
+
+### Keeping four program variants per shader pair
+
+The single-entry cache missed on 175,418 format changes across the
+two earlier diagnostic runs. We tried adding all 32 vertex formats
+to the hash key. That helped when every pair alternated between
+formats but slowed stable lookups. A second design kept the original
+two stage addresses as the key and compared up to four programs in
+insertion order, newest first. A fifth distinct variant displaces the
+oldest. Hits do not move entries. The global limit remains 2,048
+programs with a full clear on the next miss at the limit.
+
+For each [program pair benchmark](development.md#timing-graphics-program-allocations)
+we took the median of the 16 reuse batches on CPU 4. We reversed the
+order of the three executables on alternate passes and discarded two
+warmup passes. The table gives median ns per program over ten passes.
+The four-slot design beat the single-entry control in all ten passes
+for each workload.
+
+| Formats alternating | Single entry | Formats in key | Four slots |
+| --- | ---: | ---: | ---: |
+| None | 40.03 | 52.97 | 33.21 |
+| Every fifth pair | 49.21 | 55.39 | 35.62 |
+| Every pair | 76.14 | 62.02 | 39.86 |
+
+We compared the trained `9016f4e3` control with the four-slot build.
+Both used fresh host feedback from the same routes, the same six
+translated libraries and guest library, warm shaders and 100 items
+per submission. Values show single entry → four slots.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame | µs/draw |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 36.527 → 37.027 | 37.983 → 36.264 | 20.805 → 20.284 | 8.445 → 8.353 |
+| Forest | First | 37.308 → 36.871 | 36.148 → 36.393 | 20.395 → 20.466 | 8.363 → 8.431 |
+| Room | First | 38.486 → 38.613 | 30.836 → 30.697 | 13.870 → 14.134 | 8.513 → 8.677 |
+| Room | Second | 38.397 → 37.368 | 30.672 → 31.387 | 13.602 → 13.509 | 8.400 → 8.391 |
+
+Both FPS differences reversed with run order. The slower room trial
+spent 3.432 ms/frame waiting on mapped read markers against 3.345
+for the control. Guest thread 85 waited 2.248 ms/frame for the
+machine lock against 1.844. These waits can overlap. The runs give
+no clear evidence of a gameplay speedup.
+
+In a separate diagnostic build we ran the old cache alongside
+the new one on identical requests and constructed a fresh program
+on every call. We checked the shader and pipeline keys, stage
+identities, entries, layouts and descriptor counts. The diagnostic
+build reused the four-slot profile with 56 warnings. Its timings are
+excluded above. All 1,020,999 results matched fresh construction.
+
+| Route | Requests | Single hit rate | Four-slot hit rate | Format misses recovered | Other misses recovered | Hits lost |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 436,158 | 80.87% | 99.63% | 80,877 | 974 | 0 |
+| Room | 584,841 | 83.87% | 99.57% | 91,825 | 6 | 0 |
+
+The fourth slot supplied 9,988 forest hits and 1,829 room hits.
+We kept the four slots for the reduction in repeated program setup.
+The measured windows had 4,100 misses combined against 177,782
+with one slot. Across eight timed and two diagnostic runs all 12,000
+intervals exceeded 16.667 ms. Both checkpoint hashes matched. No GPU
+operations were skipped, no submissions were stale, no sync timed out
+and no thread was dispatched twice concurrently.
 
 ### Shader comparison overlap and prefetch distance
 

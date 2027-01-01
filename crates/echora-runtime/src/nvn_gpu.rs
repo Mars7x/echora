@@ -1924,7 +1924,8 @@ pub(super) struct BoundProgram {
 /// unique for as long as their pair is in this table.
 #[derive(Debug, Default)]
 struct ProgramPairs {
-    pairs: HashMap<(usize, usize), Arc<BoundProgram>>,
+    pairs: HashMap<(usize, usize), [Option<Arc<BoundProgram>>; 4]>,
+    retained: usize,
 }
 
 impl ProgramPairs {
@@ -1939,21 +1940,30 @@ impl ProgramPairs {
             Arc::as_ptr(&stages[0]) as usize,
             Arc::as_ptr(&stages[1]) as usize,
         );
-        if let Some(found) = self.pairs.get(&pair)
-            && found.pipeline.vertex_formats == formats
-            && found.keys == keys
-            && found.entries.as_ref() == entries
-        {
-            return found.clone();
+        if let Some(variants) = self.pairs.get(&pair) {
+            for found in variants.iter().map_while(Option::as_ref) {
+                if found.pipeline.vertex_formats == formats
+                    && found.keys == keys
+                    && found.entries.as_ref() == entries
+                {
+                    return found.clone();
+                }
+            }
         }
-        // Cap retained programs even when a title cycles through shaders.
-        if self.pairs.len() >= 2048 {
+        if self.retained >= 2048 {
             self.pairs.clear();
+            self.retained = 0;
         }
         let mut program = BoundProgram::new(keys, Box::new(stages), Box::new(entries));
         program.pipeline.vertex_formats = formats;
         let program = Arc::new(program);
-        self.pairs.insert(pair, program.clone());
+        // Keep the four newest variants together. Hits never reorder them.
+        let variants = self.pairs.entry(pair).or_default();
+        if variants.last().unwrap().is_none() {
+            self.retained += 1;
+        }
+        variants.rotate_right(1);
+        variants[0] = Some(program.clone());
         program
     }
 }
@@ -16397,6 +16407,32 @@ mod program_tests {
     }
 
     #[test]
+    fn program_pairs_reuse_alternating_vertex_formats() {
+        let mut cache = super::ProgramPairs::default();
+        let stages = [translation(Stage::Vertex), translation(Stage::Fragment)];
+        let entries = [(crate::nvn::Args::default(), GraphicsStageLayout::default()); 2];
+        let mut bind = |slot: usize| {
+            let mut formats = [0; 32];
+            formats[slot] = 7;
+            cache.intern((4, 8), stages.clone(), entries, formats)
+        };
+        let first = bind(0);
+        let last = bind(31);
+        assert!(!Arc::ptr_eq(&first, &last));
+        assert!(Arc::ptr_eq(&first, &bind(0)));
+        assert!(Arc::ptr_eq(&last, &bind(31)));
+        // Fill the last two slots, then displace the oldest variant.
+        bind(1);
+        bind(2);
+        bind(3);
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert!(Arc::ptr_eq(&last, &bind(31)));
+        assert!(!Arc::ptr_eq(&first, &bind(0)));
+        assert_eq!(cache.retained, 4);
+        assert_eq!(cache.pairs.len(), 1);
+    }
+
+    #[test]
     fn program_pair_eviction_preserves_live_draws() {
         let mut cache = super::ProgramPairs::default();
         let entries = [(crate::nvn::Args::default(), GraphicsStageLayout::default()); 2];
@@ -16414,6 +16450,7 @@ mod program_tests {
             add(i);
         }
         assert_eq!(cache.pairs.len(), 1);
+        assert_eq!(cache.retained, 1);
         assert_eq!(Arc::strong_count(&first), 1);
         assert!(Arc::ptr_eq(&first.stages[0], &vertex));
         assert_eq!(first.keys, (4, 0));
