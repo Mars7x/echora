@@ -9628,6 +9628,64 @@ exceeded 16.667 ms. There were no double dispatches, skipped GPU
 operations, stale submissions or sync timeouts. Both save hashes
 matched. The installed runner stayed unchanged.
 
+### Checking packed imports before a long reverse scan
+
+A page table may still point to an old import of the same guest bytes.
+For validation, any live span matching the file, byte range and device
+address suffices. The renderer now tries the nearest ordinary span and
+then the packed groups before scanning earlier ordinary spans and
+superseded imports. Commands that need a buffer handle still search
+all ordinary and superseded spans first. No handles are cached.
+
+A test compares the two searches for 136,080 combinations of file,
+offset, length and device address, including overlapping ranges, empty
+queries and overflowing lengths. It also removes old and packed imports
+and checks that their addresses stop matching.
+
+A private optimized CPU harness used the final lookup functions with
+4 KiB spans, an overlapping ordinary import and one packed group of
+128 ranges. Queries read 64 bytes and advanced by 47 slots. On CPU 4,
+we alternated order for ten pairs after two warmups. Each cell shows
+median ns per lookup over batches of 65,536, handle search → validation.
+
+| Ordinary 4 KiB spans | Nearest hit | Packed hit | Earlier overlapping hit | Miss |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 5.96 → 5.98 | 25.34 → 13.34 | 14.18 → 15.33 | 15.47 → 16.11 |
+| 128 | 10.45 → 10.61 | 146.07 → 18.44 | 85.78 → 77.90 | 88.67 → 78.63 |
+| 512 | 13.31 → 13.26 | 494.19 → 21.20 | 261.74 → 230.31 | 263.71 → 231.21 |
+
+Packed hits improved in every pair. With few ordinary spans, checking
+a packed group can add work on misses or older aliases. The harness
+does not measure the cost of scanning many packed groups.
+
+A private Radeon build selected either order before the final helper
+extraction. Both used page table diagnostics, 100 items per submission
+and identical translated libraries. The compiler reported 149 profile
+mismatches, including both lookup functions. Each pair shows original
+→ packed earlier.
+
+| Route | Draws | Replay ms/frame | FPS | p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Forest, trial first | 1,120,347 → 1,097,902 | 23.409 → 23.272 | 32.146 → 32.225 | 41.412 → 39.886 |
+| Room, control first | 1,386,680 → 1,379,246 | 15.887 → 15.617 | 34.900 → 34.457 | 33.509 → 34.343 |
+
+All 6,364 page table checks passed. No programs compiled from SPIR-V
+during the measured windows. Draw counts varied, throughput was mixed
+and 4,799 of 4,800 intervals exceeded 16.667 ms. The evidence supports
+a cheaper packed lookup. It does not establish an overall FPS gain.
+
+The final build passed another 3,137 page table checks. With asynchronous
+160×90 captures it reached 31.776 FPS in the forest and 33.969 in the
+room. The files covered presents 3801–4599 and 4001–5599, ending one
+present before each stop. None of the 2,398 thumbnails had a mean RGB
+below 5. No interior frame had a 10×10 tile below 5 with both neighbors
+above 60 or above 250 with both neighbors below 195. This screen for
+flashes cannot establish pixel equivalence.
+
+All six runs completed without skipped GPU operations, stale submissions,
+sync timeouts or double dispatches. Both save hashes matched. The
+installed runner stayed unchanged.
+
 ### Texture handle evaluation
 
 Echora follows the inputs of bindless texture handles backwards when

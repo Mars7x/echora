@@ -627,6 +627,11 @@ impl AddressedSpan {
         Some(inside)
     }
 
+    fn device_offset(&self, file: i32, offset: u64, length: u64, device: u64) -> Option<u64> {
+        self.offset(file, offset, length)
+            .filter(|&at| self.address + at == device)
+    }
+
     fn overlaps(&self, file: i32, start: u64, end: u64) -> bool {
         self.file == file && self.start < end && start < self.start + self.size
     }
@@ -2542,8 +2547,29 @@ impl Renderer {
     /// guest file. Previous imports remain valid until the table replaces
     /// their device addresses.
     pub fn shares_device_range(&self, file: i32, offset: u64, length: u64, device: u64) -> bool {
-        self.imported_buffer_at(file, offset, length, device)
-            .is_some()
+        // Only existence matters here. Try the nearest ordinary span, then
+        // packed imports before scanning older spans in the 64 MiB window.
+        let mut candidates = self.addressed_candidates(offset);
+        let matches =
+            |span: &AddressedSpan| span.device_offset(file, offset, length, device).is_some();
+        candidates.next().is_some_and(matches)
+            || self
+                .packed_buffer_at(file, offset, length, device)
+                .is_some()
+            || candidates.chain(&self.superseded).any(matches)
+    }
+
+    fn packed_buffer_at(
+        &self,
+        file: i32,
+        offset: u64,
+        length: u64,
+        device: u64,
+    ) -> Option<(vk::Buffer, u64)> {
+        self.packed.iter().find_map(|group| {
+            let at = group.device_offset(file, offset, length, device)?;
+            Some((group.buffer, at))
+        })
     }
 
     /// Find the buffer *and* offset named by this particular page table.
@@ -2556,22 +2582,13 @@ impl Renderer {
         length: u64,
         device: u64,
     ) -> Option<(vk::Buffer, u64)> {
-        let after = self.addressed.partition_point(|span| span.start <= offset);
-        self.addressed[..after]
-            .iter()
-            .rev()
-            .take_while(|span| span.start + MAX_SHARED_SPAN >= offset)
+        self.addressed_candidates(offset)
             .chain(&self.superseded)
             .find_map(|span| {
-                let at = span.offset(file, offset, length)?;
-                (span.address + at == device).then_some((span.buffer, at))
+                let at = span.device_offset(file, offset, length, device)?;
+                Some((span.buffer, at))
             })
-            .or_else(|| {
-                self.packed.iter().find_map(|group| {
-                    let at = group.device_offset(file, offset, length, device)?;
-                    Some((group.buffer, at))
-                })
-            })
+            .or_else(|| self.packed_buffer_at(file, offset, length, device))
     }
 
     /// Record a reduction on one contiguous interval in imported guest memory.
@@ -5479,13 +5496,17 @@ impl Renderer {
         buffer.destroy(self.device());
     }
 
-    fn addressed_span(&self, file: i32, start: u64, size: u64) -> Option<&AddressedSpan> {
+    fn addressed_candidates(&self, start: u64) -> impl Iterator<Item = &AddressedSpan> {
         // Spans are sorted by start and each is at most MAX_SHARED_SPAN.
         let after = self.addressed.partition_point(|entry| entry.start <= start);
         self.addressed[..after]
             .iter()
             .rev()
-            .take_while(|entry| entry.start + MAX_SHARED_SPAN >= start)
+            .take_while(move |entry| entry.start + MAX_SHARED_SPAN >= start)
+    }
+
+    fn addressed_span(&self, file: i32, start: u64, size: u64) -> Option<&AddressedSpan> {
+        self.addressed_candidates(start)
             .find(|entry| entry.offset(file, start, size).is_some())
     }
 
@@ -11208,6 +11229,54 @@ mod tests {
             assert!(error.contains("page 0x10"));
             assert!(error.contains(&format!("{address:#x}")));
         }
+    }
+
+    #[test]
+    fn shared_range_checks_match_handle_lookup_across_live_and_old_imports() {
+        let Some(mut r) = renderer() else { return };
+        let span = |start, size, address| AddressedSpan {
+            file: 7,
+            start,
+            size,
+            address,
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            #[cfg(target_os = "linux")]
+            imported: 0,
+        };
+        r.addressed.extend([span(8, 32, 100), span(16, 4, 200)]);
+        r.superseded.push(span(12, 16, 300));
+        r.packed.push(PackedSpans {
+            file: 7,
+            bounds: 12..28,
+            max_span: 16,
+            ranges: vec![(12, 16, 0), (16, 4, 16)],
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            address: 400,
+        });
+        for device in [110, 202, 306, 406, 418] {
+            assert!(r.shares_device_range(7, 18, 2, device));
+        }
+        for file in [7, 8] {
+            for offset in 0..42 {
+                for len in [0, 1, 4, 16, u64::MAX] {
+                    for device in 98..422 {
+                        assert_eq!(
+                            r.shares_device_range(file, offset, len, device),
+                            r.imported_buffer_at(file, offset, len, device).is_some(),
+                            "{file} {offset} + {len} at {device}"
+                        );
+                    }
+                }
+            }
+        }
+        r.superseded.clear();
+        r.packed.clear();
+        assert!(!r.shares_device_range(7, 18, 2, 306));
+        assert!(!r.shares_device_range(7, 18, 2, 406));
+        assert!(r.shares_device_range(7, 18, 2, 110));
+        r.addressed.clear();
     }
 
     #[test]
