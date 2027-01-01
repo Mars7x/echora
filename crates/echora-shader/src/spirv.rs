@@ -843,9 +843,14 @@ impl Function {
     /// An instruction with a result of type `ty`; returns the result id.
     pub fn value(&mut self, module: &mut Module, opcode: u16, ty: u32, operands: &[u32]) -> u32 {
         let id = module.id();
-        let mut all = vec![ty, id];
-        all.extend_from_slice(operands);
-        instruction(&mut self.code, opcode, &all);
+        // Append the result fields and operands directly. A temporary
+        // vector here would allocate for every value in the shader.
+        let words = 3 + operands.len();
+        let count = u32::try_from(words).expect("an instruction's length fits");
+        self.code.reserve(words);
+        self.code
+            .extend_from_slice(&[count << 16 | u32::from(opcode), ty, id]);
+        self.code.extend_from_slice(operands);
         id
     }
 
@@ -911,6 +916,20 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&output.stdout).into_owned()
                 + &String::from_utf8_lossy(&output.stderr)
         })
+    }
+
+    #[test]
+    fn result_instructions_match_flat_operands() {
+        let mut module = Module::new();
+        let mut function = Function::new(&mut module, 1, 2);
+        let mut expected = Vec::new();
+        for operands in [&[][..], &[4], &[5, 6], &[7, 8, 9, 10, 11, 12]] {
+            let id = function.value(&mut module, op::COMPOSITE_CONSTRUCT, 3, operands);
+            let mut flat = vec![3, id];
+            flat.extend_from_slice(operands);
+            instruction(&mut expected, op::COMPOSITE_CONSTRUCT, &flat);
+        }
+        assert_eq!(function.code, expected);
     }
 
     #[test]

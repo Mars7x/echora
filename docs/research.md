@@ -6299,6 +6299,53 @@ exceeded 16.667 ms. No measured window compiled programs from SPIR-V.
 All runs finished without skipped GPU operations, stale submissions,
 sync timeouts or double dispatches. Both save hashes matched.
 
+### Writing SPIR-V results directly
+
+A temporary Rust allocator probe counted allocations, zeroed allocations
+and reallocations during queue replay. It sampled about one call in
+1,024 for a stack trace. The forest averaged 10,236 calls per frame
+and the room 4,904. The stack included `Function::value` in 3,165 of
+8,109 forest samples and 546 of 7,784 room samples. These fractions
+measure call frequency. They include bursts of translation even when
+the driver can load the resulting programs from its binary cache.
+
+The SPIR-V writer used to allocate a vector for the result type and
+ID, grow it for the operands, then copy it into the instruction stream.
+It now reserves the full instruction in the output and appends the
+fixed fields and remaining operands separately.
+
+A local optimized Rust harness replayed the instruction streams of
+77 captured compute modules on CPU 4. It supplied the original result
+IDs for 490,707 selected value instructions per batch and passed the
+other instructions through the ordinary emitter. Both writers reproduced
+every stream byte for byte. Across four runs per version in alternating
+order, each with one check and eight timed batches, the median fell
+from 13.586 to 3.614 ms per batch. This isolates instruction writing
+and excludes decoding, driver compilation and execution.
+
+A first version shared a helper across instructions, composite
+constants and function variables. It took 3.849 ms per batch against
+13.598 ms for the control. In paired gameplay runs against `88f2f8a2`
+it lost 0.396 and 0.516 FPS in the room. Forest FPS changed by
+−0.234 and +0.811. We narrowed the change to `Function::value` alone.
+
+The narrower version used the same host profile, seven identical
+translated libraries, adaptive submissions and warm shaders. Each
+pair shows control → direct writer.
+
+| Route | Writer ran | FPS | p95 ms | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Second | 36.863 → 36.421 | 36.883 → 38.365 | 20.393 → 20.702 |
+| Forest | First | 37.131 → 37.207 | 37.454 → 37.683 | 20.125 → 20.097 |
+| Room | First | 38.468 → 38.777 | 30.669 → 30.311 | 13.632 → 13.736 |
+| Room | Second | 38.897 → 38.443 | 30.364 → 30.730 | 14.105 → 13.636 |
+
+The writer saves translation work. Neither route showed a repeatable
+FPS gain, and forest p95 increased in both pairs. All 9,600 intervals
+exceeded 16.667 ms. Both checkpoint hashes matched. No GPU operations
+were skipped, no submissions were stale, no sync timed out and no
+thread was dispatched twice concurrently.
+
 ### Reusing eight columns of a packed matrix
 
 One HMMA instruction consumes eight columns of B. The packed
@@ -8185,6 +8232,27 @@ longer in both. We kept the default settings. Across the two tables
 all 19,200 intervals exceeded 16.667 ms. Both checkpoint hashes
 matched. No GPU operations were skipped, no submissions were stale,
 no sync timed out and no thread was dispatched twice concurrently.
+
+### Comparing system allocators
+
+We ran the same trained `88f2f8a2` executable with adaptive submissions
+and warm shaders. Each trial preloaded a local Linux library only for
+the launcher and its children. The control used glibc. Each row shows
+one pair, control → trial, with the same whole-run resource accounting
+as [the glibc settings test](#allocator-settings-during-gameplay).
+
+| Trial | Route | Trial ran | FPS | p95 ms | Replay ms/frame | Peak MiB | Minor faults (M) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| mimalloc 2.1.2 | Forest | Second | 36.544 → 35.945 | 37.649 → 42.019 | 20.553 → 20.494 | 10,268 → 10,275 | 2.843 → 5.250 |
+| mimalloc 2.1.2 | Room | First | 39.133 → 36.689 | 29.822 → 32.698 | 13.652 → 13.653 | 10,156 → 10,077 | 2.864 → 5.560 |
+| jemalloc 5.3.0 | Forest | First | 37.006 → 36.920 | 36.207 → 38.451 | 20.327 → 19.834 | 10,326 → 10,235 | 2.918 → 6.025 |
+| jemalloc 5.3.0 | Room | Second | 38.891 → 38.335 | 30.407 → 30.818 | 13.788 → 13.172 | 10,169 → 10,044 | 2.951 → 5.632 |
+
+Jemalloc reduced replay time on both routes. Neither library improved
+FPS or p95 in these pairs. Both incurred at least 2.4 million extra
+minor faults per run. Major faults varied widely, including 18,398
+in the first forest control, so these single pairs only screen for a
+promising change. We kept the system allocator.
 
 ### Matching single-slot command names during replay
 
