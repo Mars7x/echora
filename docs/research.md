@@ -6209,6 +6209,59 @@ runs, all 21,600 intervals exceeded 16.667 ms. Both checkpoint hashes
 passed. No runs recorded skipped GPU operations, stale submissions,
 sync timeouts or double dispatches.
 
+### Selecting the result of a predicated floating-point add
+
+Two compute programs using subgroup shuffles branch repeatedly around
+one FP32 addition. We tried executing register and immediate additions
+unconditionally and selecting the sum's bits or the old destination
+using the guest predicate. The trial kept the original path for constant
+buffer reads, directed rounding, saturation, denormal emulation and
+register tracing. The additions retained the no-contraction decoration.
+
+All 77 compute modules captured at room present 4,160 passed Vulkan 1.3
+validation. Compared with the [float atomic build](#direct-page-lookups-for-floating-point-atomic-additions),
+20 changed and lost 886 conditional branches and 39,128 bytes in total.
+The 16×16 and 32×32 workgroups lost 20 and 60 branches respectively.
+
+We used one executable with 100 items per submission and timed GPU
+items individually. The first trial compiled 63 programs in 6.149 s
+in the forest and 11 in 1.216 s in the room. The forest repeat compiled
+three in 382 ms. The room repeat and both controls compiled none.
+Values below are exclusive GPU ms/frame, control → repeat. The changed
+column sums dispatches with the 20 matching keys on each route.
+
+| Route | 16×16 | 32×32 | Changed | All compute |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 0.2974 → 0.2965 | 0.2849 → 0.2840 | 2.4134 → 2.4146 | 5.1441 → 5.1420 |
+| Room | 0.3749 → 0.3770 | 0.3108 → 0.3129 | 2.4795 → 2.4828 | 5.0618 → 5.0812 |
+
+The smaller modules did not reduce aggregate time for those programs.
+We dropped the trial.
+
+### Checking direct lookups for integer atomics
+
+We separately tried extending direct address lookup to every global
+atomic. Nine of 77 compute modules at the same room present changed,
+saving 9,756 bytes. All passed Vulkan 1.3 validation. The sequence
+of atomic instructions, physical pointer types and aligned accesses
+matched after removing numeric SPIR-V identifiers. No shader compiled
+from SPIR-V in the four measured windows.
+
+| Route | Nine changed programs, ms/frame | All compute, ms/frame |
+| --- | ---: | ---: |
+| Forest | 0.8293 → 0.8165 | 5.1848 → 5.1599 |
+| Room | 0.8313 → 0.8342 | 5.0528 → 5.0289 |
+
+Each changed program ran equally often on the two paths within each
+route. The small difference reversed in the room. We kept the direct
+lookup exception limited to global FP32 additions.
+
+Both shader experiments used matching translated libraries. Each
+host build had 171 control-flow mismatches with reused feedback.
+Across the ten instrumented runs all 12,000 intervals exceeded
+16.667 ms. Neither save changed. No run skipped GPU operations,
+submitted stale work, timed out on a sync or recorded a double dispatch.
+
 ### Direct forward jumps in split windows
 
 [Forward dispatch](codegen-speed.md#forward-dispatch-opt-in) on the 36
@@ -7354,6 +7407,47 @@ Room pre-waits spanned several workers, including 1.096 ms/frame on
 thread 62. These intervals help prioritize the GPU work preceding
 [marker waits](#what-keeps-marker-waits-open). They include polling and
 lock reacquisition and cannot predict the saving from any one shader.
+
+### Foreground recording between replay pieces
+
+After [indexing dependencies by both endpoints](#indexing-draw-input-dependencies-by-both-endpoints),
+we traced 60 presents from 4,160 in the forest and 4,600 in the room.
+A private build logged guest program counters and recorder call counts
+at scheduler boundaries. A second build marked only whether each guest
+run made at least one recorder call. Both used 100 items per submission,
+the same translated libraries and reused host feedback with 152
+control-flow mismatches each. Timing includes tracing overhead.
+
+The [gap analysis](development.md#measuring-replay-gaps) uses threads
+1 and 62–72 here. The table shows ms/frame for the second build.
+The five rows after interior gaps partition that time. The last row
+is a subset of solo time.
+
+| Activity | Forest | Room |
+| --- | ---: | ---: |
+| All replay gaps | 4.4371 | 10.3140 |
+| Interior gaps ≥1 ms | 3.8327 | 9.9066 |
+| GPU pre-wait | 1.9517 | 2.9735 |
+| Other traced NVN work or waits | 0.7331 | 1.5269 |
+| One foreground guest run | 0.3558 | 2.9164 |
+| Multiple foreground guest runs | 0.0288 | 1.3161 |
+| No foreground guest run | 0.7634 | 1.1738 |
+| Solo time in runs with recorder calls | 0.2985 | 2.7277 |
+
+The private trace measured 0.296 and 2.769 ms/frame in the last row.
+In the second room trace thread 62 contributed 0.864 ms/frame,
+thread 1 contributed 0.599 and thread 64 contributed 0.522. The
+recorder handles commands, buffer management and some queries. Those
+guest runs also include translated instructions, scheduling delays and
+other calls. The total identifies where to profile next. It cannot tell
+how much time the recorder itself takes or whether the GPU was idle.
+
+An independent calculation using a mask for each microsecond matched
+all categories in both second-build traces. Across the four gameplay
+runs all 4,800 intervals exceeded 16.667 ms. Both checkpoint hashes
+matched. No run recorded skipped GPU operations, stale submissions,
+sync timeouts or duplicate dispatches. Writing each trace produced a
+long frame, so these runs are unsuitable for comparing frame rates.
 
 ### Comparing four 32-bit lanes together
 

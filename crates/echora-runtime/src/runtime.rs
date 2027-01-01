@@ -5969,7 +5969,8 @@ impl Worker {
                 let held = std::time::Instant::now();
                 machine.lock_free_nvn_calls += std::mem::take(&mut self.lock_free_calls);
                 machine.lock_free_yields += std::mem::take(&mut self.lock_free_yields);
-                machine.recorded_nvn_calls += std::mem::take(&mut self.recorded_calls);
+                let recorded = std::mem::take(&mut self.recorded_calls);
+                machine.recorded_nvn_calls += recorded;
                 let [nvn_waited, nvn_held] = std::mem::take(&mut self.nvn_lock_micros);
                 machine.nvn_lock_stats[0] += nvn_waited;
                 if nvn_waited != 0 {
@@ -6142,6 +6143,11 @@ impl Worker {
                 machine.boundary_held[kind] += held_ns;
                 if crate::timeline::on() {
                     crate::timeline::span(thread, "guest", ran, waited);
+                    // Mark the whole guest run, including time outside the
+                    // recorder. Timing individual calls would perturb replay.
+                    if recorded != 0 {
+                        crate::timeline::span(thread, "guest-with-recorder", ran, waited);
+                    }
                     crate::timeline::span(thread, "machine-lock-wait", waited, held);
                     let name = if kind == 0x0b {
                         format!("svc 0x0b ns {sleep_ns}")

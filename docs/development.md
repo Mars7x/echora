@@ -680,6 +680,32 @@ startup and shutdown, by the total number of iterations across workers.
 Each worker rotates through 256 addresses. All share one pool and the
 test verifies its final buffer count. No GPU is required.
 
+## Measuring replay gaps
+
+Collect a short `ECHORA_TIMELINE` during a repeatable run. Set
+`ECHORA_TIMELINE_FROM` to the first present and
+`ECHORA_TIMELINE_PRESENTS` to the number of intervals. The trace is
+written when that window ends. Use a separate run for FPS measurements.
+Pass the relevant foreground guest thread IDs from your own run.
+For the [two measured routes](research.md#foreground-recording-between-replay-pieces)
+we used the following command.
+
+```sh
+python3 scripts/replay-gaps.py trace.txt 1 62 63 64 65 66 67 68 69 70 71 72
+```
+
+A gap is time outside replay pieces and replay lock waits. All gaps
+include trace boundaries. The remaining rows cover gaps bounded by
+replay on both sides lasting at least 1,000 µs (change with
+`--min-us`). GPU pre-waits take priority over other traced NVN calls,
+lock waits and replay observation. The script divides the remaining
+time by the number of foreground guest runs active at once.
+
+The last row counts solo time inside `guest-with-recorder` spans.
+Each marks an entire guest run with one or more successful recorder
+calls. Older traces lack this marker and report zero for that row.
+Run `python3 scripts/test-replay-gaps.py` to check overlap accounting.
+
 ## Timing short command buffer recordings
 
 Use the [buffer benchmark](#timing-concurrent-buffer-calls) command
