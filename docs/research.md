@@ -4848,6 +4848,96 @@ All ten runs including the slot comparison finished without device
 loss, skipped GPU operations, stale submissions or sync timeouts.
 Both saves retained their checksums.
 
+### Reusing dependency checks as GPU work completes
+
+The [draw input cache](#reusing-draw-input-write-checks) originally
+repeated the guest mapping search whenever another submission completed.
+For each overlapping file range the answer is the maximum of three
+serials, the latest unbounded write, the latest overlapping bounded
+write and the completed submission. With no new writes or projections,
+only the last term can increase. Taking the maximum of the cached answer
+and current completion gives the same result across all aliases.
+An empty search stays empty until a mapping change, even after new
+writes. Republishing a pool clears both kinds of result.
+
+A private runner switched between the two policies with the same
+translated libraries, 100 items per submission and 152 control-flow
+mismatches against reused host feedback. The forest trial went first
+and compiled one shader in 106 ms. The room control went first.
+The other three windows had no SPIR-V compilations. Searches include
+other users of the shared span index. We divide by the draw count to
+account for some of the variation in work.
+
+| Route | Policy | Searches/draw | Reused/draw | Replay ms/frame | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Original | 7.634 | 5.552 | 21.431 | 35.486 | 39.253 |
+| Forest | Updated | 7.597 | 5.673 | 21.619 | 35.401 | 37.370 |
+| Room | Original | 7.443 | 5.816 | 13.864 | 38.632 | 30.497 |
+| Room | Updated | 7.399 | 5.859 | 13.955 | 38.624 | 30.464 |
+
+Searches per draw fell slightly and both runs lost a little FPS. We
+instrumented the original policy to compare every additional hit with
+a fresh search. The 34,451 forest and 53,450 room results all matched.
+The diagnostic showed a much larger source of repeated work.
+
+### Indexing draw input dependencies by both endpoints
+
+The original slot calculation used the starting address. A longer
+binding at that address could overlap a later GPU store, so replay had
+to check its end too. Alternating lengths kept replacing one another.
+Both the preflight and the draw can use the same cache and still miss.
+
+We replayed each request into five additional tables during the same
+diagnostic. All five used both endpoints to pick a slot and retained
+the original revision and completion checks. The counts below include
+only draw input dependency queries. A length miss means that the slot
+held the same start and a different end, regardless of revision.
+
+| Route | Queries | Length misses in original | Original hits | 128 slots | 256 slots | 512 slots | 1,024 slots | 2,048 slots |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 14,445,261 | 5,344,728 | 6,196,454 | 10,701,041 | 11,050,777 | 11,186,785 | 11,275,452 | 11,313,162 |
+| Room | 18,044,914 | 6,171,669 | 8,119,817 | 13,483,230 | 13,882,418 | 13,999,391 | 14,094,098 | 14,124,157 |
+
+Keeping 128 slots captured over 87% of the additional hits seen with
+2,048 slots on each route. We mixed the high bits of two products
+to distinguish aligned addresses and short tails. Reuse still needs
+an exact byte range match. The tests alternate eight and nine bytes
+across a write boundary and force a collision with a 30-byte request.
+They also cover a newly published alias, a new store within the same
+submission and a pending writer surviving an earlier completion.
+
+We compared the combined changes with the original policy in one
+executable, reversing order for pass B. The trial went first in forest
+A and room B. All eight windows used cached programs. The submission
+limit stayed at 100 items and the same guest and translation libraries
+were used throughout. The host build had 152 control-flow mismatches
+with reused feedback. The table shows original → combined.
+
+| Route | Searches/draw | Reused/draw | Replay ms/frame | FPS | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest A | 7.598 → 3.582 | 5.612 → 9.637 | 21.195 → 21.448 | 35.854 → 35.475 | 38.528 → 38.110 |
+| Forest B | 7.644 → 3.526 | 5.576 → 9.741 | 21.089 → 20.910 | 36.248 → 36.448 | 37.031 → 36.451 |
+| Room A | 7.436 → 3.524 | 5.826 → 9.727 | 13.958 → 13.516 | 38.506 → 38.548 | 30.695 → 30.617 |
+| Room B | 7.373 → 3.570 | 5.891 → 9.703 | 13.831 → 13.827 | 38.416 → 38.618 | 30.937 → 30.600 |
+
+The combined policy reduced searches per draw by 52–54% and p95 by
+0.078–0.580 ms in these pairs. Average FPS and replay time improved
+in three of four pairs. The forest results changed direction with
+run order. The repeatable reduction in searches justified keeping
+the shared change. The installed runner stayed unchanged.
+
+A separate verification build repeated the full overlap search on
+every hit. All 10,701,144 forest and 13,427,351 room results matched.
+All 1,374 forest and 2,049 room page tables passed validation. The
+160×90 captures covered presents 3800–4599 and 4000–5599 without gaps.
+None met the [blackout or flash criteria](#overlapping-host-visible-memory-pools).
+These checks cannot rule out subtler artifacts.
+
+Across the four completion trials, two diagnostic runs, eight combined
+comparisons and two verification runs, all 19,200 intervals exceeded
+16.667 ms. Both save hashes matched. No runs recorded skipped GPU
+operations, stale submissions, sync timeouts or double dispatches.
+
 ### Collecting readbacks in submission order
 
 A nonblocking fence poll can see the first submission still running

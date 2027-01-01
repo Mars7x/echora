@@ -1650,6 +1650,12 @@ include callers outside draw preparation. The two counters together
 measure demand for overlap searches, so the ratio of reused checks to
 their sum estimates the fraction of searches avoided. It is not a
 per-draw hit rate. The cache holds no GPU handles or guest data.
+
+The 128 slots are [indexed by both endpoints](research.md#indexing-draw-input-dependencies-by-both-endpoints).
+An exact range match can survive a GPU completion. Replay raises the
+cached serial to at least the completed submission. A new write or
+projection invalidates mapped results. An unmapped result lasts until
+the slot is replaced or a mapping refresh clears the cache.
 Run `cargo test -p echora-runtime --lib gpu::pool_tests` with
 `ECHORA_GPU=1` on a Vulkan host to check changes to write ranges,
 completion, mappings and table extensions.

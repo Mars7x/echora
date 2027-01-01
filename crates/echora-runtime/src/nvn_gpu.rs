@@ -929,7 +929,6 @@ impl SharedRange {
 struct InputWrite {
     guest: std::ops::Range<u64>,
     revision: u64,
-    completed: u64,
     serial: Option<u64>,
 }
 
@@ -9583,18 +9582,23 @@ impl Nvn {
         }
         let mut index = self.shared_guest_index()?;
         let revision = backend.write_revision;
-        // Mix page and subpage bits because uniform starts are often aligned.
-        let slot = ((range.start >> 4) ^ (range.start >> 11) ^ (range.start >> 18)) as usize
-            % index.input_writes.len();
+        // Several bindings can start at the same address but expose
+        // different byte counts. Use high bits of both products so
+        // aligned addresses and short tails both affect the slot.
+        let mix = range.start.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ range.end.wrapping_mul(0x517c_c1b7_2722_0a95);
+        let slot = (mix >> (u64::BITS - index.input_writes.len().ilog2())) as usize;
         if let Some(known) = &index.input_writes[slot]
-            && known.revision == revision
-            && known.completed == completed
             && known.guest == range
+            // An unmapped range stays unmapped until the index changes.
+            && (known.serial.is_none() || known.revision == revision)
         {
             backend
                 .input_write_hits
                 .set(backend.input_write_hits.get() + 1);
-            return known.serial;
+            // With the same writes, completion only raises the lower
+            // bound returned by shared_write_serial for every alias.
+            return known.serial.map(|serial| serial.max(completed));
         }
         let serial = index
             .overlapping(range.clone())
@@ -9603,7 +9607,6 @@ impl Nvn {
         index.input_writes[slot] = Some(InputWrite {
             guest: range,
             revision,
-            completed,
             serial,
         });
         serial
@@ -22397,6 +22400,12 @@ mod pool_tests {
         assert_eq!(nvn.gpu.as_ref().unwrap().input_write_hits.get(), 1);
         assert_eq!(read(&nvn, 9), Some(1));
         assert_eq!(read(&nvn, 8), Some(0));
+        assert_eq!(nvn.gpu.as_ref().unwrap().input_write_hits.get(), 2);
+        // At this base, 30 bytes share the eight-byte slot. A collision
+        // must still distinguish whether the write at byte eight overlaps.
+        assert_eq!(read(&nvn, 30), Some(1));
+        assert_eq!(read(&nvn, 8), Some(0));
+        assert_eq!(nvn.gpu.as_ref().unwrap().input_write_hits.get(), 2);
         nvn.gpu
             .as_mut()
             .unwrap()
@@ -22404,6 +22413,13 @@ mod pool_tests {
         assert_eq!(read(&nvn, 8), Some(1));
         let other = 0x40_4000;
         assert_eq!(nvn.draw_input_write_serial(other..other + 8), None);
+        let hits = nvn.gpu.as_ref().unwrap().input_write_hits.get();
+        nvn.gpu
+            .as_mut()
+            .unwrap()
+            .record_page_table_write(1, store(16));
+        assert_eq!(nvn.draw_input_write_serial(other..other + 8), None);
+        assert_eq!(nvn.gpu.as_ref().unwrap().input_write_hits.get(), hits + 1);
         let backend = nvn.gpu.as_mut().unwrap();
         backend.shared_pools.insert(other, (64, 1, 0));
         backend.record_pool_share(other, 64);
@@ -22452,8 +22468,13 @@ mod pool_tests {
         let initial = nvn.gpu.as_ref().unwrap().renderer.completed_serial();
         assert_eq!(read(&nvn), Some(initial));
         assert_eq!(read(&nvn), Some(initial));
+        let pending = |nvn: &Nvn| nvn.draw_input_write_serial(base + 32..base + 40);
+        assert_eq!(pending(&nvn), Some(second));
+        let hits = nvn.gpu.as_ref().unwrap().input_write_hits.get();
         nvn.gpu.as_mut().unwrap().renderer.wait_for(first).unwrap();
         assert_eq!(read(&nvn), Some(first));
+        assert_eq!(pending(&nvn), Some(second));
+        assert_eq!(nvn.gpu.as_ref().unwrap().input_write_hits.get(), hits + 2);
         nvn.gpu.as_mut().unwrap().renderer.flush().unwrap();
         assert_eq!(read(&nvn), None);
     }
@@ -23551,7 +23572,6 @@ mod pool_tests {
         index.input_writes[7] = Some(super::InputWrite {
             guest: 0x1000..0x1010,
             revision: 2,
-            completed: 3,
             serial: Some(4),
         });
         assert_eq!(index.overlapping(0x1000..0x1010).count(), 2);
