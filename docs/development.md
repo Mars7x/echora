@@ -888,6 +888,13 @@ intervals and one million for ms/frame. These times are inside GPU
 replay and outside the draw timer. A timeline also enables them.
 Leave both timing options off for FPS comparisons.
 
+When moving uniform checks, compare the sum of both
+early timers and total draw time. Program lookup and buffer binding
+can [move into the draw](research.md#predicting-uniform-waits-by-program).
+Run `ECHORA_GPU=1 cargo test -p echora-runtime --lib replay_input_wait_tests::copied_uniform_waits`
+on a Vulkan host to check synchronization when a draw reaches the copy
+without an early check. The test returns early without a GPU backend.
+
 ## Timing graphics program allocations
 
 Use the [queued binding command](#timing-queued-bindings) with

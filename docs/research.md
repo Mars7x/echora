@@ -7816,6 +7816,80 @@ uniform timing checks, all 32,800 intervals exceeded 16.667 ms.
 Both checkpoint hashes matched. No run reported skipped GPU work,
 stale submissions, sync timeouts or concurrent double dispatches.
 
+### Checking uniforms at draw time
+
+The [early check](#timing-uniform-checks-before-a-draw) lets replay
+release the NVN lock while waiting for GPU writes. Recording a draw
+also checks the current ranges before copying uniforms. We measured
+the tradeoff by doing just the latter in a private trial. Checks for
+conditional rendering, clears and uniform updates stayed in place.
+
+Each pair used one release executable trained with both settings on
+both routes, adaptive batching and warm shaders. Values show early
+check → draw only. The last two columns show time waiting outside
+the lock for all replay inputs with early checks and time waiting
+inside the lock for uniform copies with draw-only checks, in ms/frame.
+The latter is included in replay. The draw timer also includes program
+resolution when the early check is off.
+
+| Route | Draw only ran | FPS | p95 ms | Replay ms/frame | Outside | Inside |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Second | 36.674 → 37.511 | 38.002 → 35.465 | 20.378 → 20.109 | 0.203 | 0.512 |
+| Forest | First | 37.098 → 37.287 | 36.268 → 36.491 | 20.223 → 20.339 | 0.184 | 0.508 |
+| Room | First | 38.700 → 38.911 | 30.356 → 30.461 | 14.026 → 13.928 | 0.390 | 0.625 |
+| Room | Second | 39.511 → 39.405 | 29.828 → 29.647 | 13.572 → 13.933 | 0.414 | 0.624 |
+
+The forest gained FPS in both orders. Room results split. The trial
+waited synchronously 1,083–1,123 times in the forest and 2,881–2,910
+times in the room. The control had no synchronous uniform waits.
+This led us to test early checks only for programs that had already
+encountered a wait.
+
+### Predicting uniform waits by program
+
+A second trial recorded a bit in a 256-byte table when copying a
+uniform required a synchronous GPU wait. The bit came from a hash of
+the two program handles. Subsequent draws with that bit set used the
+early check. Reused handles and collisions could add unnecessary early
+checks. Draw recording still checked every copied range.
+
+We trained another executable with both settings on both routes.
+The six translated libraries and guest library matched the previous
+experiment by hash. Both builds applied compiler feedback without
+warnings. One forest training run compiled a shader. None of the
+measured runs did. Values show normal → selective early checks.
+
+| Route | Selective ran | FPS | p95 ms | Replay ms/frame | Deferred uniform reads |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 36.056 → 36.712 | 39.570 → 38.258 | 20.932 → 20.335 | 579 → 559 |
+| Forest | First | 37.102 → 36.978 | 36.998 → 35.721 | 20.139 → 20.338 | 579 → 574 |
+| Room | First | 38.986 → 38.881 | 30.342 → 30.305 | 13.828 → 13.831 | 1,622 → 1,616 |
+| Room | Second | 38.889 → 39.219 | 30.793 → 30.132 | 13.855 → 13.569 | 1,633 → 1,629 |
+
+Selective checks left one synchronous uniform wait per forest run and
+none in the room. Forest p95 improved by about 1.3 ms in both orders.
+FPS and replay time moved in opposite directions between orders on
+both routes.
+
+We repeated each setting once with `ECHORA_GPU_TIME=1`. Early time
+combines program and dependency checks. The draw timer includes
+program lookup and binding uniform buffers. Times are ms/frame.
+
+| Route | Early checks | Early time | Draw program | Bind uniforms | All drawing | Early + drawing |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 1,094,255 → 59,948 | 2.495 → 0.080 | 0.171 → 1.635 | 0.790 → 1.385 | 13.158 → 15.567 | 15.653 → 15.647 |
+| Room | 1,357,311 → 19,371 | 1.695 → 0.038 | 0.100 → 1.115 | 0.472 → 0.879 | 8.245 → 9.858 | 9.940 → 9.896 |
+
+Most of the work moved into the draw. The combined saving was under
+0.05 ms/frame on both routes. We kept the original policy and added
+a test that exercises the draw-time fallback on adjacent bytes with
+and without an outstanding GPU write.
+
+Across both trials and the four timing runs, all 24,000 measured
+intervals exceeded 16.667 ms. Both checkpoint hashes matched.
+There were no skipped GPU operations, stale submissions, sync
+timeouts or double dispatches.
+
 ### Reusing resolved graphics programs
 
 After a present, shader flush or change of vertex attributes the

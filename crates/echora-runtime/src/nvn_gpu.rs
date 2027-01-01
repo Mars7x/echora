@@ -26629,6 +26629,38 @@ mod replay_input_wait_tests {
     }
 
     #[test]
+    fn copied_uniform_waits_only_for_overlapping_bytes_without_preflight() {
+        let Some((mut nvn, stage, gpu, serial)) = uniform_fixture() else {
+            return;
+        };
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        // Only byte nine overlaps the pending write in this piece.
+        let base = 0x10_0000;
+        for offset in [8, 9] {
+            let address = base + offset;
+            let super::DrawInputSource::Copy(writer) = nvn
+                .draw_uniform_source(&stage, 4, address..address + 1, gpu + offset, 1)
+                .unwrap()
+            else {
+                panic!("unaligned single byte must be copied");
+            };
+            assert_eq!(writer, Some(if offset == 9 { serial } else { 0 }));
+            nvn.resolve_draw_input_after(&mut guest, "uniforms", address, 1, Some(writer))
+                .unwrap();
+            assert_eq!(
+                nvn.gpu.as_ref().unwrap().renderer.completed_serial() >= serial,
+                offset == 9
+            );
+        }
+    }
+
+    #[test]
     fn waiting_for_a_uniform_keeps_the_draw_at_the_queue_head() {
         let Some((mut nvn, stage, gpu_address, serial)) = uniform_fixture() else {
             return;
