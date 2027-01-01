@@ -9785,6 +9785,77 @@ once on retry. All 6,400 intervals across the seven runs exceeded
 16.67 ms. No run skipped GPU operations, submitted stale lists or
 timed out on synchronization. Both checkpoint checksums matched.
 
+### Keeping bindings across descriptor changes
+
+When a queue selects a new descriptor epoch it clears its cached
+bindings. A private probe compared the texture and sampler slots in
+each discarded handle against the registrations replaced between the
+two epochs. It retained the last 512 replacements and ignored pool
+identity when testing for overlap. The history covered every
+transition with entries. The 3,871 forest transitions dropped
+521,574 entries and the 6,439 room transitions dropped 784,826.
+None of those handles named a changed slot.
+
+We tried retaining current bindings on forward transitions within a
+frame. Reading any older registration marked the queue for a full
+clear at its next transition. Slot registration still evicted matching
+handles on every queue. Uploads still needed their first check in
+each new frame. In separate diagnostic runs the fraction of ordinary
+binding requests that missed went from 10.07% to 10.08% in the forest
+and 12.93% to 13.01% in the room. The builds reused compiler feedback
+with 294 and three control flow warnings respectively. We dropped the
+change based on the lack of extra hits. The number of entries discarded
+overstates how many would be useful again.
+
+### Looking up texture pool flags
+
+A CPU-uncached texture must reflect guest writes even between draws
+in the same frame. Upload validation and binding reuse both consult
+the pool flags. We tried adding the pool handle to the decoded texture
+properties and looking up flags in the live allocation record. Pools
+without a published allocation still used the object builder.
+
+Each pair below used adaptive submissions and warm shaders. We trained
+the trial and control on both routes. Both applied profiles without
+warnings and used identical guest and translation libraries. The
+control is the release runner from `57dcd881`. Values show control → trial.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame | µs/draw |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 36.147 → 36.815 | 37.935 → 38.759 | 21.083 → 20.685 | 8.614 → 8.410 |
+| Forest | First | 36.603 → 36.848 | 37.160 → 37.571 | 20.791 → 20.347 | 8.437 → 8.304 |
+| Room | First | 39.147 → 38.182 | 30.170 → 31.209 | 13.852 → 13.932 | 8.521 → 8.445 |
+| Room | Second | 39.428 → 38.907 | 29.736 → 30.461 | 13.854 → 13.615 | 8.470 → 8.323 |
+
+Draws took less time in all four pairs. Room FPS fell twice and p95
+increased in all four pairs. We removed the extra field and tested
+just the change to the pool lookup.
+
+The smaller version keeps the existing texture storage lookup. It
+reads the flags from the allocation indexed by the current pool
+handle, falling back to the pool builder until the allocation is
+published. It retains no flags across lookups. We trained this version
+on both routes without warnings and repeated the comparison against
+the same control with matching guest and translation libraries.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame | µs/draw |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 36.578 → 36.725 | 36.534 → 36.616 | 20.432 → 20.538 | 8.341 → 8.236 |
+| Forest | First | 35.977 → 36.709 | 39.731 → 36.309 | 21.163 → 20.440 | 8.435 → 8.272 |
+| Room | First | 38.815 → 38.652 | 30.231 → 30.732 | 14.079 → 13.781 | 8.591 → 8.454 |
+| Room | Second | 39.047 → 39.099 | 29.971 → 29.967 | 14.146 → 13.942 | 8.631 → 8.477 |
+
+We kept the smaller change. Mean time per draw fell 1.3–1.9% in
+all four pairs. Forest FPS improved in both orders, though the second
+control also issued about 25,000 more draws than the trial. Replay
+time fell in both room pairs with under 0.2% difference in draw count.
+Room FPS and p95 were mixed. These comparisons cover one title.
+
+All 19,200 intervals in the two release comparisons exceeded 16.667 ms.
+Both checkpoint hashes matched. All measured runs used warm shaders
+and reported zero skipped GPU operations, stale submissions, sync
+timeouts and double dispatches.
+
 ### Why texture bindings miss
 
 A private host build classified ordinary draw binding misses before

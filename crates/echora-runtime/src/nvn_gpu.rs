@@ -6621,10 +6621,7 @@ impl Nvn {
             .builder
             .get("Storage")
             .ok_or("texture has no storage")?;
-        let pool = self.object(storage.x[0], "MemoryPool")?;
-        // NVN memory pool flags (same bits as NVN1): CPU_UNCACHED 2,
-        // CPU_CACHED 4; the builder default 0x21 gives the CPU no access.
-        let pool_flags = pool.builder.get("Flags").map_or(0x21, |value| value.x[0]);
+        let pool_flags = self.texture_pool_flags(storage.x[0])?;
         let uncached = pool_flags & 2 != 0 && pool_flags & 4 == 0;
         let block = info.bytes_per_block as usize;
         // Untiling and hashing whole textures on every draw costs more than
@@ -9389,13 +9386,23 @@ impl Nvn {
         (sample_type, true)
     }
 
+    /// Read the live allocation when published. A pool handle may be
+    /// reused with different CPU access flags between texture checks.
+    fn texture_pool_flags(&self, pool: u64) -> Result<u64, String> {
+        if let Some(Some(allocation)) = self.memory_pools.get(&pool) {
+            return Ok(allocation.flags);
+        }
+        let object = self.object(pool, "MemoryPool")?;
+        Ok(object.builder.get("Flags").map_or(0x21, |args| args.x[0]))
+    }
+
     fn texture_cpu_uncached(&self, texture: u64) -> bool {
+        // CPU_UNCACHED (2) without CPU_CACHED (4).
         self.objects
             .get(&texture)
             .and_then(|object| object.builder.get("Storage"))
-            .and_then(|storage| self.objects.get(&storage.x[0]))
-            .and_then(|pool| pool.builder.get("Flags"))
-            .is_some_and(|flags| flags.x[0] & 6 == 2)
+            .and_then(|storage| self.texture_pool_flags(storage.x[0]).ok())
+            .is_some_and(|flags| flags & 6 == 2)
     }
 
     fn with_memoized_binding<T>(
@@ -17555,6 +17562,49 @@ mod target_tests {
                 .unwrap();
             assert_eq!(image.len(), 1);
             assert!((image[0][0] - f32::from(value) / 65535.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn texture_cache_policy_follows_the_live_pool_after_reuse() {
+        let mut nvn = Nvn::default();
+        let (pool, texture) = (1, 2);
+        let arg = |x| Args {
+            x,
+            ..Args::default()
+        };
+        nvn.initialize(
+            texture,
+            "Texture",
+            BTreeMap::from([("Storage".into(), arg([pool, 0, 0, 0]))]),
+        )
+        .unwrap();
+        assert!(nvn.texture_pool_flags(pool).is_err());
+        let mut memory = Memory::new(1 << 39);
+        let mut cpu = Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        for (flags, uncached) in [(2, true), (4, false), (6, false)] {
+            nvn.initialize(
+                pool,
+                "MemoryPool",
+                BTreeMap::from([
+                    ("Storage".into(), arg([0x10000, 4096, 0, 0])),
+                    ("Flags".into(), arg([flags, 0, 0, 0])),
+                ]),
+            )
+            .unwrap();
+            assert_eq!(nvn.texture_cpu_uncached(texture), uncached);
+            let allocation = nvn.pool_allocation(pool, None).unwrap();
+            nvn.memory_pools.insert(pool, Some(allocation));
+            assert_eq!(nvn.texture_pool_flags(pool).unwrap(), flags);
+            assert_eq!(nvn.texture_cpu_uncached(texture), uncached);
+            guest.cpu.regs[0] = pool;
+            assert!(nvn.call("nvnMemoryPoolFinalize", &mut guest).unwrap());
+            assert!(nvn.texture_pool_flags(pool).is_err());
         }
     }
 
