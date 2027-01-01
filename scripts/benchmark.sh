@@ -172,6 +172,10 @@ if lock.get("boundaries") and "held_us" in lock and "wait_us" in lock:
     print(f"Machine lock over {lock['boundaries']:,} boundaries "
           f"{lock['held_us'] / intervals / 1000:.3f} ms/frame held, "
           f"{lock['wait_us'] / intervals / 1000:.3f} ms/frame combined waits")
+renderer = scheduler.get("locked_renderer", {})
+if renderer.get("calls") and "held_us" in renderer:
+    print(f"Machine lock during {renderer['calls']:,} renderer calls "
+          f"{renderer['held_us'] / intervals / 1000:.3f} ms/frame")
 streams = [row["timing"] for row in scheduler.get("zstd_profile") or []
            if row.get("decoder") == "stream" and row["timing"].get("parallel_calls")]
 if streams:

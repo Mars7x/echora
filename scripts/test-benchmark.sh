@@ -137,6 +137,7 @@ with open("synthetic report.json", "w") as f:
             "stat: texture check microseconds": 1_123_456,
         })
         data["thread_model"] = {"main_thread_id": 42 if start == 4000 else 7, "scheduler": {
+            "locked_renderer": {"calls": 1_200, "held_us": 80_000},
             "worker_notifications": 3_000,
             "worker_notifications_avoided": 7_000,
             "boundary_held_us": {"svc 0x10": 1, "svc 0x2d": 800_000,
@@ -240,11 +241,13 @@ grep -Fxq 'Texture pool rewrite waits 0.237 s (7 active, 123 older spare)' outpu
 grep -Fxq 'Texture checks 400,000 at 2.809 µs/check' output
 grep -Fxq 'Texture checks 1.123 s over the measured window' output
 grep -Fxq 'Worker lock waits combined 20.000 s over the measured window' output
+grep -Fxq 'Machine lock during 1,200 renderer calls 0.050 ms/frame' output
 grep -Fxq 'Machine lock over 500,000 boundaries 0.850 ms/frame held, 12.500 ms/frame combined waits' output
 ECHORA_AUTO_START=100 ECHORA_AUTO_END=200 ECHORA_AUTO_HOLD=1 \
     "$benchmark" --forest clean "start save" > output
 grep -Fxq 'Deferred uniform reads 1817' output
 grep -Fxq 'GPU replay 43.125 ms/frame (60 Hz budget 16.667 ms)' output
+grep -Fxq 'Machine lock during 1,200 renderer calls 0.100 ms/frame' output
 grep -Fxq 'Guest thread 42 execution 3.125 ms/frame' output
 grep -Fxq 'Texture bindings per frame 2,250.00 hits, 250.00 misses (90.0% hit rate)' output
 grep -Fxq 'Guest thread 42 machine lock wait 0.500 ms/frame' output

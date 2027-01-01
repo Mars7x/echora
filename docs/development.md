@@ -506,6 +506,18 @@ counts eligible workers that had already been selected or had yet to
 start waiting. Both reset at the profile boundary. Audio and shutdown
 broadcasts are excluded. These counters do not measure kernel wakeups.
 
+The [locked renderer measurement](research.md#swapping-the-renderer-at-host-boundaries)
+appears when a worker takes the machine lock and swaps in the renderer.
+`thread_model.scheduler.locked_renderer` reports `calls` and total
+`held_us`. Divide the latter by 1,000 and by the number of measured
+intervals for ms/frame. The timer includes waiting for the NVN lock,
+the call and subsequent worker selection. It excludes time waiting
+for the machine lock. This time already contributes to the host call
+and machine lock totals. Calls handled by the recorder or directly
+under the NVN lock alone do not contribute. The counters reset at
+`ECHORA_PROFILE_FROM`. A present that resets them contributes its
+completed boundary time and one call to the new window.
+
 For the [timing comparison](research.md#choosing-which-workers-to-wake),
 leave the scheduling overrides unset. Disable debug assertions in the
 runtime for this benchmark because they recheck the runnable list

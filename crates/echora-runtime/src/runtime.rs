@@ -388,6 +388,10 @@ pub struct Machine {
     sleeping_workers: u64,
     worker_notifications: u64,
     worker_notifications_avoided: u64,
+    /// Subset of host boundaries that swap in the renderer while holding
+    /// the machine lock. Use the same timing window as boundary_held.
+    locked_renderer_calls: u64,
+    locked_renderer_ns: u64,
     /// Audio frames (or audio-out releases) the audio thread did, against
     /// those left to guest threads' scans.
     audio_thread_frames: u64,
@@ -531,6 +535,8 @@ impl Machine {
             sleeping_workers: 0,
             worker_notifications: 0,
             worker_notifications_avoided: 0,
+            locked_renderer_calls: 0,
+            locked_renderer_ns: 0,
             audio_thread_frames: 0,
             lock_stats: [0; 3],
             boundary_kinds: vec![0; 0x84],
@@ -3444,6 +3450,8 @@ impl Machine {
                     self.lock_stats = [0; 3];
                     self.worker_notifications = 0;
                     self.worker_notifications_avoided = 0;
+                    self.locked_renderer_calls = 0;
+                    self.locked_renderer_ns = 0;
                     self.lock_free_nvn_calls = 0;
                     self.lock_free_yields = 0;
                     self.recorded_nvn_calls = 0;
@@ -5070,6 +5078,7 @@ impl Machine {
             "attention":self.core.attention,
             "worker_notifications":self.worker_notifications,
             "worker_notifications_avoided":self.worker_notifications_avoided,
+            "locked_renderer":{"calls":self.locked_renderer_calls,"held_us":self.locked_renderer_ns / 1000},
             "parallel_lock":{"audio_thread_frames":self.audio_thread_frames,"boundaries":self.lock_stats[0],"wait_us":self.lock_stats[1]/1000,"held_us":self.lock_stats[2]/1000,"lock_free_nvn_calls":self.lock_free_nvn_calls,"lock_free_yields":self.lock_free_yields,"recorded_nvn_calls":self.recorded_nvn_calls,"nvn_wait_us":self.nvn_lock_stats[0],"nvn_held_us":self.nvn_lock_stats[1],"nvn_thread_wait_us":self.nvn_thread_wait.iter().map(|(thread, wait)| (thread.to_string(), *wait)).collect::<BTreeMap<_, _>>()},
             "thread_window_instructions":self.thread_instructions().into_iter().map(|(thread, count)| (thread.to_string(), count - self.profile_instructions.get(&thread).copied().unwrap_or(0))).collect::<BTreeMap<_, _>>(),
             "thread_time_us":self.thread_time.iter().map(|(thread, time)| {
@@ -6141,6 +6150,10 @@ impl Worker {
                 machine.lock_stats[2] += held_ns;
                 machine.thread_time.entry(thread).or_default().held_ns += held_ns;
                 machine.boundary_held[kind] += held_ns;
+                if renderer_call && released.is_none() {
+                    machine.locked_renderer_calls += 1;
+                    machine.locked_renderer_ns += held_ns;
+                }
                 if crate::timeline::on() {
                     crate::timeline::span(thread, "guest", ran, waited);
                     // Mark the whole guest run, including time outside the

@@ -4689,6 +4689,22 @@ All five runs completed without device loss, skipped GPU operations,
 stale submissions or sync timeouts. Every interval missed 16.67 ms.
 The earlier Radeon faults remain unexplained.
 
+We revisited address reuse with the aligned index and a private
+build from `9730b9fa`. We checked 28 layouts against the full lookup,
+comparing the guest address and remaining length on every hit.
+The table uses the last complete 50,000-query block of cumulative
+counts in each sample window. Each column uses the low bits of the
+64 KiB page number. Rebuilding the index discards all entries.
+
+| Window | Queries | 1 slot | 32 slots | 64 slots | 256 slots |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest 4160–4220 | 1,300,000 | 33.6% | 87.3% | 91.2% | 94.8% |
+| Room 4600–4660 | 1,800,000 | 37.7% | 86.7% | 90.7% | 94.1% |
+
+All checked hits agreed. Reuse was high with the same 256-slot
+layout that lost the earlier gameplay comparison. These counts
+alone give no reason to restore it.
+
 ### Counting aligned GPU pool starts
 
 All 15 layouts in the [forest trace](#caching-gpu-address-translations)
@@ -8458,6 +8474,46 @@ forest submissions. They do not establish a room speedup or a benefit
 on other titles. All 14,400 timed intervals exceeded 16.667 ms. Both
 checkpoint hashes matched. No timed run reported skipped GPU work,
 stale submissions or synchronization timeouts.
+
+### Swapping the renderer at host boundaries
+
+On the x86-64 release build the NVN state occupies 14,168 bytes.
+A worker handling a locked renderer call swaps this state with
+the machine's entry table and swaps it back after the call. We
+tried keeping each in a separate allocation and swapping pointers.
+Both runners used compiler feedback from both routes, 100 items
+per submission and warm shaders. All seven guest and translated
+libraries matched by hash. Values show `05f05b2a` → trial.
+Host time covers all host calls under the machine lock in ms/frame.
+
+| Route | Trial ran | FPS | p95 ms | Host time | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 36.705 → 36.150 | 36.985 → 39.196 | 0.819 → 1.017 | 20.968 → 21.036 |
+| Forest | First | 36.893 → 36.707 | 35.934 → 36.945 | 1.117 → 1.012 | 20.489 → 20.621 |
+| Room | First | 38.811 → 38.739 | 30.432 → 30.328 | 1.125 → 0.865 | 13.699 → 14.020 |
+| Room | Second | 38.541 → 38.983 | 30.733 → 30.208 | 1.134 → 1.075 | 13.643 → 13.687 |
+
+Host time fell in three pairs. Both forest trials lost FPS and
+increased p95. Room FPS moved in opposite directions. Replay took
+longer in all four trials. We kept the original state layout.
+All 9,600 intervals exceeded the 60 Hz budget.
+
+With the original layout we then [counted the calls that swap
+the renderer](development.md#testing-worker-scheduling). The build
+reused the control profile with 49 control-flow mismatches. Use
+these runs to locate work only. Both time columns are ms/frame.
+
+| Route | Intervals | Locked renderer calls | Locked renderer time | All host call time |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 800 | 1,540 | 0.076 | 1.090 |
+| Room | 1,600 | 3,151 | 0.062 | 1.169 |
+
+Fewer than two calls per frame used the swap path on either route.
+The entire boundary including scheduling and waiting for the NVN
+lock accounted for about 7% and 5% of host call time respectively.
+The two training, eight comparison and two measurement runs reported
+zero skipped GPU operations, stale submissions, sync timeouts and
+double dispatches. Both checkpoint hashes matched.
 
 ### One targeted notification per worker wait
 
