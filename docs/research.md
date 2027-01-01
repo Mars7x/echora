@@ -5366,6 +5366,53 @@ We retained the publication change in source and left the installed
 build untouched. All four new runs passed the GPU checks, with every
 interval longer than 16.67 ms. The original saves kept their checksums.
 
+### Replay lookups for nested command lists
+
+After [changing atomic address lookups](#direct-page-lookups-for-floating-point-atomic-additions),
+queue execution accounted for 884 of 5,686 replay worker samples in
+the forest and 921 of 5,954 in the room. The instruction reading the
+command name length had 90 and 108 samples. The branch immediately
+after incrementing a list's reference count had 47 and 61. Sampling
+can attribute a stall to a nearby instruction. Both sites motivated
+a closer look at fetching a list under the publication lock.
+
+| Profiled route | Live lists at end | Replay ms/frame | FPS | p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 57,851 | 21.379 | 35.420 | 38.965 |
+| Room | 53,648 | 14.024 | 37.525 | 31.684 |
+
+Both runs used 100 items per submission. All 2,400 intervals exceeded
+16.667 ms. The checkpoint hashes matched and neither run recorded
+skipped GPU operations, stale submissions, sync timeouts or double
+dispatches.
+
+We isolated the live lookup, use-order update and reference acquisition
+and release on CPU 4. Each batch visited 131,072 pseudorandom handles
+at multiples of 64 with an empty command vector per handle. We checked
+the final list clock. Each process used the median of seven batches
+after two warmups. For each trial we reversed process order on alternate
+pairs and measured 16 pairs after two warmup pairs. Values below are
+control → trial medians in ns/lookup, with faster pairs in parentheses.
+
+| Trial | 4,096 lists | 65,536 lists | 262,144 lists |
+| --- | ---: | ---: | ---: |
+| Smaller records | 14.12 → 17.20 (2) | 30.19 → 41.47 (0) | 32.15 → 47.15 (0) |
+| Separate handles | 14.23 → 15.06 (6) | 29.95 → 41.37 (0) | 32.14 → 43.15 (0) |
+| Read tail first | 13.98 → 14.15 (7) | 28.54 → 31.83 (5) | 31.80 → 32.30 (7) |
+| Prefetch vector header | 14.15 → 14.70 (1) | 32.34 → 33.93 (6) | 31.87 → 34.25 (4) |
+
+On x86-64 the original list value and order node occupy 24 and 32 bytes.
+Narrowing the indices and reuse counter reduced those to 16 and 24.
+Keeping the full counter and moving handles into a separate array
+produced a 24-byte value and 16-byte node. Both compact layouts slowed
+every pair at the two larger sizes. The other trials kept the original
+sizes. One checked whether the list was already newest before unlinking
+it. Another prefetched the vector header before updating the order.
+
+We dropped all four changes. The [lookup benchmark](development.md#timing-command-list-lookups)
+isolates one step of replay. These results do not measure command
+execution, contention with publishers or the cost of archive eviction.
+
 ### Direct returns on foreground guest threads
 
 The [host profile](codegen-speed.md#select-regions-from-a-local-run)

@@ -696,6 +696,21 @@ to exercise eight workers. The test checks memory use, handle reuse
 and command contents. The `publishing_at_reused_control_memory` test
 checks that replacement preserves the commands held by a prior submit.
 
+## Timing command list lookups
+
+Use the [buffer benchmark](#timing-concurrent-buffer-calls) command
+with the filter `list_touch_cost`. The test looks up handles in a
+registry of 4,096, 65,536 or 262,144 live lists. Each lookup refreshes
+the use order, takes a shared reference and releases it. The lists
+contain no commands. No GPU or game data is required.
+
+For each size, discard the first two of nine batches and divide the
+median remaining batch time by 131,072 to get ns/lookup. Use the same
+logical CPU across builds and alternate their order. See the
+[layout comparisons](research.md#replay-lookups-for-nested-command-lists).
+To check eviction and reuse separately, run the regular tests with
+filters `command_order_matches_clock_scan` and `command_budget_archives`.
+
 ## Timing register command recording
 
 Use the [buffer benchmark](#timing-concurrent-buffer-calls) command

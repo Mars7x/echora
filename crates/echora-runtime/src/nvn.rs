@@ -16746,6 +16746,40 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "timing command list lookups"]
+    fn list_touch_cost() {
+        eprintln!(
+            "list bytes {}, order node bytes {}",
+            size_of::<super::CommandList>(),
+            size_of::<super::OrderNode>()
+        );
+        for bits in [12, 16, 18] {
+            let count = 1u64 << bits;
+            let mut lists = CommandLists::default();
+            for h in 0..count {
+                lists.seed(h * 64, vec![]);
+            }
+            // Repeat the same random access pattern for each batch.
+            // Use high bits so adjacent handles need not be neighbors.
+            let mut x = 1_234_567u64;
+            let handles: Vec<_> = (0..131_072)
+                .map(|_| {
+                    x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    (x >> (64 - bits)) * 64
+                })
+                .collect();
+            for _ in 0..9 {
+                let start = std::time::Instant::now();
+                for &h in &handles {
+                    std::hint::black_box(lists.use_command_list(h, 0).unwrap());
+                }
+                eprintln!("{count} lists batch ns {}", start.elapsed().as_nanos());
+            }
+            assert_eq!(lists.command_list_clock, count + 9 * 131_072);
+        }
+    }
+
+    #[test]
     fn command_list_order_recycles_slots_and_keeps_idle_handles() {
         let mut nvn = CommandLists::default();
         for handle in 1..=4 {
