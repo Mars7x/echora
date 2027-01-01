@@ -16305,25 +16305,55 @@ fn attribute_format_size(format: vk::Format) -> u64 {
 mod program_tests {
     use super::{Arc, BoundProgram, GraphicsStageLayout, Stage, Translated};
 
+    fn translation(stage: Stage) -> Arc<Translated> {
+        Arc::new(Translated {
+            abi_version: echora_shader_abi::ABI_VERSION,
+            stage,
+            spirv: Vec::new(),
+            descriptors: Vec::new(),
+            loaded_generics: 0,
+            stored_generics: 0,
+            stores: [0; 8],
+            frag_colors: 0,
+            frag_color_components: 0,
+            cbuf_used_sizes: [0; 18],
+            spec_constants: Vec::new(),
+            push_fields: 0,
+            texture_pool_bindings: 0,
+        })
+    }
+
+    #[test]
+    #[ignore = "manual graphics program allocation benchmark"]
+    fn bound_program_cost() {
+        use std::hint::black_box;
+        let vertex = translation(Stage::Vertex);
+        let fragment = translation(Stage::Fragment);
+        let mut programs = Vec::with_capacity(512);
+        for pass in 0..13 {
+            let start = std::time::Instant::now();
+            for _ in 0..64 {
+                for i in 0..512 {
+                    programs.push(Arc::new(BoundProgram::new(
+                        (i, 8),
+                        Box::new([vertex.clone(), fragment.clone()]),
+                        Box::new(
+                            [(crate::nvn::Args::default(), GraphicsStageLayout::default()); 2],
+                        ),
+                    )));
+                }
+                black_box(&programs);
+                programs.clear();
+            }
+            let elapsed = start.elapsed();
+            if pass >= 3 {
+                println!("program ns {}", elapsed.as_nanos());
+            }
+        }
+    }
+
     #[test]
     fn distinct_translations_of_the_same_guest_code_get_distinct_pipelines() {
-        let translation = |stage| {
-            Arc::new(Translated {
-                abi_version: echora_shader_abi::ABI_VERSION,
-                stage,
-                spirv: Vec::new(),
-                descriptors: Vec::new(),
-                loaded_generics: 0,
-                stored_generics: 0,
-                stores: [0; 8],
-                frag_colors: 0,
-                frag_color_components: 0,
-                cbuf_used_sizes: [0; 18],
-                spec_constants: Vec::new(),
-                push_fields: 0,
-                texture_pool_bindings: 0,
-            })
-        };
         let mesh = translation(Stage::Mesh);
         let fragment = translation(Stage::Fragment);
         let bind = |mesh: Arc<Translated>| {

@@ -855,6 +855,18 @@ Use the default settings for both reuse switches. The benchmark reports bytes im
 bytes restored across pool releases. These count mapped spans, including repeated
 uses of the same pages. They do not measure data transfer volume.
 
+## Timing graphics program allocations
+
+Use the [queued binding command](#timing-queued-bindings) with
+`bound_program_cost` as the filter. For the [inline storage trials](research.md#storing-translated-stages-inside-graphics-programs)
+also pass `--config 'profile.test.package.echora-runtime.debug-assertions=false'`
+before the filter. Each batch constructs and drops 64 groups of 512
+shared programs with two translated stages, empty descriptors and
+default layouts. The test prints ten batch times in ns after three
+warmups. Compare medians and keep the allocator settings identical
+within a pair. On glibc, repeat with `MALLOC_TRIM_THRESHOLD_=16777216`
+set only for the test process to check sensitivity to heap trimming.
+
 ## Timing queued bindings
 
 Run this with command logging, frame capture, timelines and NVN

@@ -7618,6 +7618,105 @@ matched. No run recorded skipped GPU operations, stale submissions,
 sync timeouts or duplicate dispatches. Writing each trace produced a
 long frame, so these runs are unsuitable for comparing frame rates.
 
+### Shader comparison overlap and prefetch distance
+
+A private trace recorded the guest range and alignment for each
+[shader window comparison](#comparing-shader-windows-on-avx2) over
+60 presents from 4,160 in the forest and 4,600 in the room. All
+58,626 comparisons matched. Each used a prefix of the saved window
+with the built-in translator. We merged the ranges within each
+submission to estimate how many bytes were checked more than once.
+
+| Route | Comparisons | Bytes/frame | Repeated bytes/frame | Guest starts aligned to 64 bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 31,394 | 5,676,380 | 256 | 100% |
+| Room | 27,232 | 4,263,520 | 256 | 100% |
+
+Even merging all ranges in each present would remove less than
+0.04% of the bytes. Writes between submissions can change the code,
+so the runtime still compares each window on first use per submission.
+
+A local AVX2 harness replayed the sizes and order against matching
+synthetic buffers on CPU 4. It kept guest offsets within a page and
+reference offsets within a cache line. It used separate allocations
+for the two sides and repeated the trace without intervening draws.
+We tested prefetching both lines of each 128-byte group on both sides
+at distances of 1, 2, 4, 8, 12 and 16 groups. We reversed the order
+each pass and dropped two warmups before 16 measured passes.
+
+Eight groups ahead was fastest on both routes, reducing the median
+from 116.2 to 114.5 µs per forest frame and 88.9 to 87.5 µs per room
+frame. Aligning only the reference to 64 bytes saved under 1 µs per
+frame. Neither result justifies extra work in the shared comparison
+loop. These timings exclude cache pressure from other frame activity.
+
+### Storing translated stages inside graphics programs
+
+A graphics program owns two arrays, one for translated stage
+references and one for entries and layouts. Vertex programs use two
+slots and mesh programs use two or three. We tested fixed capacity
+storage for three slots using the [program allocation benchmark](development.md#timing-graphics-program-allocations)
+on glibc 2.39.
+We pinned both builds to CPU 4 and reversed the order each pair.
+After two warmup pairs each cell gives the median batch time in ms
+for 16 pairs. The controls were measured separately for each trial.
+
+| Inline arrays | Default control | Default trial | 16 MiB trim control | 16 MiB trim trial |
+| --- | ---: | ---: | ---: | ---: |
+| Both | 2.736 | 11.220 | 2.720 | 2.403 |
+| Stage references | 2.741 | 8.780 | 2.728 | 2.305 |
+
+Both changes lost all 16 pairs with default allocator settings.
+With `MALLOC_TRIM_THRESHOLD_=16777216` they won 16 and 12 pairs
+respectively. This workload releases 512 programs together and
+immediately allocates another batch. It exposes sensitivity to heap
+trimming. Real draws mix these allocations with other activity.
+We kept the existing storage and tested the allocator separately.
+
+### Allocator settings during gameplay
+
+We tested the original program storage on the glibc 2.44 host. All
+runs used the same trained `5dd6565d` executable, warm shaders, both
+route presets and 100 items per submission. Each pair shows the
+default → trial. We set each variable only for the benchmark command.
+Peak resident memory and minor faults come from Linux
+`getrusage(RUSAGE_CHILDREN)` in a fresh parent for each run. Those
+values include startup and loading. Peak memory reports the largest
+child maximum. FPS, p95 and replay use only the measured intervals.
+
+First we set `MALLOC_TRIM_THRESHOLD_=16777216`.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame | Peak MiB | Minor faults (M) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Second | 36.933 → 34.687 | 36.313 → 44.934 | 20.337 → 21.392 | 10,325 → 10,091 | 3.418 → 6.536 |
+| Room | First | 38.303 → 36.914 | 30.718 → 32.219 | 13.237 → 13.794 | 10,143 → 9,961 | 2.884 → 6.408 |
+| Forest | First | 36.618 → 35.432 | 40.874 → 39.248 | 20.425 → 21.004 | 10,324 → 10,120 | 2.857 → 7.187 |
+| Room | Second | 38.244 → 37.047 | 30.566 → 32.518 | 13.307 → 13.534 | 10,144 → 9,960 | 2.851 → 6.163 |
+
+The trial used less peak memory in all four pairs but incurred
+3.1–4.3 million additional minor faults per run. FPS dropped by
+1.19–2.25 in the forest and 1.20–1.39 in the room. The whole-run
+fault counts cannot identify which phases slowed.
+
+Next we left trimming at the default and set
+`GLIBC_TUNABLES=glibc.malloc.tcache_count=128`. On the host the
+last three batches of the program benchmark took 6.33–6.53 ms with
+this setting and 8.75–8.77 ms with an explicit count of seven.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame | Peak MiB | Minor faults (M) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Second | 37.419 → 36.821 | 36.776 → 36.761 | 20.338 → 20.269 | 10,285 → 10,412 | 2.907 → 2.979 |
+| Room | First | 38.320 → 38.992 | 31.018 → 29.973 | 13.347 → 13.669 | 10,253 → 10,211 | 2.961 → 2.975 |
+| Forest | First | 37.265 → 37.205 | 35.322 → 36.190 | 20.022 → 20.446 | 10,276 → 10,306 | 2.988 → 2.926 |
+| Room | Second | 38.265 → 38.228 | 31.432 → 30.803 | 13.425 → 13.693 | 10,161 → 10,172 | 2.925 → 2.921 |
+
+The larger thread cache lost FPS in both forest pairs. One room
+pair gained 0.672 FPS, but the other lost 0.037 FPS and replay took
+longer in both. We kept the default settings. Across the two tables
+all 19,200 intervals exceeded 16.667 ms. Both checkpoint hashes
+matched. No GPU operations were skipped, no submissions were stale,
+no sync timed out and no thread was dispatched twice concurrently.
+
 ### Matching single-slot command names during replay
 
 The [single-slot path](#single-slot-binding-replay) first removed the
