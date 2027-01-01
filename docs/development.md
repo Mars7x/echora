@@ -1209,6 +1209,11 @@ above. The benchmark requires conditional rendering. Run
 `ECHORA_GPU=1 cargo test -p echora-runtime --lib resident_bindings_keep`
 to check partial CPU writes with cached and uncached memory.
 
+Run `cargo test -p echora-runtime --lib resident_hint_rechecks`
+to compare the [resident pool hint](research.md#rechecking-the-last-resident-memory-pool)
+with a full scan after removal, replacement and overlap. This test
+runs without Vulkan and includes empty bindings at shared endpoints.
+
 ## Testing packed GPU buffers
 
 Run `cargo test -p echora-gpu --lib releasing_part_of_an_import` to

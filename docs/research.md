@@ -9580,6 +9580,54 @@ drawing and the wait for the reports. A separate experiment removing
 duplicate condition checks gave mixed timings and was dropped. Gameplay
 FPS and Radeon stability remain unverified for this change.
 
+### Rechecking the last resident memory pool
+
+The [host profile](#refreshing-host-feedback-after-the-draw-binding-changes)
+showed frequent scans for an existing mirror containing a binding.
+The runtime now remembers only the last matching guest base. For a
+nonempty range it looks up the current pool at that base and checks
+its extent and alias status. A miss, a possible alias or an empty
+binding uses the original iteration order. Empty bindings at a shared
+endpoint can belong to either neighbor. The hint never retains a
+Vulkan handle or bypasses dirty range checks.
+
+A private CPU benchmark used 64 disjoint 16 KiB mirrors. It moved by
+47 pools after each run of consecutive requests, cycling through 512
+positions at 32-byte intervals and looking up 16 bytes at each. Every
+batch checked the sum of selected bases. We alternated the two paths
+on CPU 4 for 20 measured pairs after two warmups. Each time is the
+median over batches of 65,536 lookups.
+
+| Requests per pool | Scan ns/lookup | Hint ns/lookup | Faster pairs |
+| ---: | ---: | ---: | ---: |
+| 1 | 37.45 | 34.99 | 16/20 |
+| 4 | 38.04 | 11.99 | 20/20 |
+| 32 | 31.80 | 5.84 | 20/20 |
+| 512 | 30.76 | 4.21 | 20/20 |
+
+The one-request case cannot reuse a base. Its timing difference
+does not measure a hit. The test excludes the renderer and uses a
+fixed pool population. Separate tests on Lavapipe checked CPU writes
+on both sides of a GPU counter, pending and completed conditions,
+uncached reads and a larger alias sharing a reservation.
+
+A single executable selected either path. Its compiler reported 148
+control-flow mismatches with the refreshed profile, including the
+modified binding function. The six translated bundles and guest library
+matched. We used 100 items per submission and no programs compiled
+from SPIR-V in the measured windows. Each pair shows scan → hint.
+
+| Route | Draws | Replay ms/frame | FPS | p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Forest, hint first | 1,098,202 → 1,116,852 | 21.482 → 21.074 | 35.815 → 35.737 | 38.222 → 39.289 |
+| Room, scan first | 1,377,545 → 1,375,999 | 13.685 → 14.258 | 36.213 → 37.284 | 32.858 → 31.470 |
+
+We retained the faster repeated lookups. Neither route showed an
+improvement in both replay time and throughput. All 4,800 intervals
+exceeded 16.667 ms. There were no double dispatches, skipped GPU
+operations, stale submissions or sync timeouts. Both save hashes
+matched. The installed runner stayed unchanged.
+
 ### Texture handle evaluation
 
 Echora follows the inputs of bindless texture handles backwards when

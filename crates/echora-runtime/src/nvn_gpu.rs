@@ -734,6 +734,8 @@ pub struct Backend {
     /// Storage buffers kept on the GPU between dispatches (when guest
     /// memory cannot be imported), by guest address: see `Resident`.
     resident: HashMap<u64, ResidentPool>,
+    /// Last binding's guest base only. The pool and GPU handle can change.
+    binding_base: std::cell::Cell<Option<u64>>,
     /// Bases with possible aliases. Entries can conservatively outlive
     /// the other pool until this base is removed.
     aliased_mirrors: super::FastSet<u64>,
@@ -1215,6 +1217,7 @@ impl Backend {
             page_table_wrote_after_signal: false,
             page_table_wrote: false,
             resident: HashMap::default(),
+            binding_base: Default::default(),
             aliased_mirrors: Default::default(),
             samples_reports: super::FastSet::default(),
             addressed_mirrors: Default::default(),
@@ -12465,10 +12468,13 @@ impl Nvn {
         let end = guest
             .checked_add(length)
             .ok_or("resident binding overflows")?;
-        let known = backend
-            .resident
-            .values()
-            .find(|pool| pool.base <= guest && end <= pool.base + pool.size);
+        let known = ResidentPool::covering(
+            &backend.resident,
+            &backend.aliased_mirrors,
+            &backend.binding_base,
+            guest,
+            end,
+        );
         // A full overwrite needs no previous contents. Reads still require
         // clean cached bytes or an entire pending GPU result. Ask for the
         // live handle each time and leave private reservations to the full path.
@@ -15637,6 +15643,30 @@ struct ResidentPool {
 }
 
 impl ResidentPool {
+    /// A nonempty binding within a non-aliased mirror has just one
+    /// possible owner. Otherwise keep the original iteration order,
+    /// including at the shared endpoint of two adjacent allocations.
+    fn covering<'a>(
+        pools: &'a HashMap<u64, Self>,
+        aliases: &super::FastSet<u64>,
+        recent: &std::cell::Cell<Option<u64>>,
+        guest: u64,
+        end: u64,
+    ) -> Option<&'a Self> {
+        let contains = |pool: &Self| pool.base <= guest && end <= pool.base + pool.size;
+        if guest < end
+            && let Some(base) = recent.get()
+            && let Some(pool) = pools.get(&base)
+            && contains(pool)
+            && !aliases.contains(&base)
+        {
+            return Some(pool);
+        }
+        let pool = pools.values().find(|pool| contains(pool))?;
+        recent.set(Some(pool.base));
+        Some(pool)
+    }
+
     fn gpu_covers(&self, start: u64, end: u64) -> bool {
         let at = self.gpu_dirty.partition_point(|dirty| dirty.end <= start);
         self.gpu_dirty
@@ -20694,6 +20724,56 @@ mod pool_tests {
     use crate::nvn::{Args, Command, Guest, GuestMemory};
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    fn lookup_pool(base: u64, size: u64) -> super::ResidentPool {
+        super::ResidentPool {
+            base,
+            size,
+            uncached: false,
+            host_visible: true,
+            reports: Default::default(),
+            guest_dirty: Vec::new(),
+            gpu_dirty: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resident_hint_rechecks_replacements_and_respects_ambiguous_order() {
+        use super::ResidentPool;
+        let mut pools = super::HashMap::default();
+        let mut aliases = crate::nvn::FastSet::default();
+        let recent = std::cell::Cell::new(None);
+        pools.insert(16, lookup_pool(16, 16));
+        let lookup = |map: &super::HashMap<u64, ResidentPool>, start, end| {
+            ResidentPool::covering(map, &aliases, &recent, start, end).map(|p| p.size)
+        };
+        assert_eq!(lookup(&pools, 16, 32), Some(16));
+        assert_eq!(recent.get(), Some(16));
+        pools.remove(&16);
+        assert_eq!(lookup(&pools, 16, 20), None);
+        pools.insert(16, lookup_pool(16, 8));
+        assert_eq!(lookup(&pools, 16, 32), None);
+        assert_eq!(lookup(&pools, 16, 24), Some(8));
+        pools.insert(24, lookup_pool(24, 16));
+        for overlap in [false, true] {
+            if overlap {
+                pools.get_mut(&16).unwrap().size = 16;
+                aliases.extend([16, 24]);
+            }
+            for base in [16, 24] {
+                for start in 15..=40 {
+                    for end in start..=41 {
+                        recent.set(Some(base));
+                        let expected = pools
+                            .values()
+                            .find(|p| p.base <= start && end <= p.base + p.size);
+                        let found = ResidentPool::covering(&pools, &aliases, &recent, start, end);
+                        assert_eq!(found.map(|p| p.base), expected.map(|p| p.base));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn mesh_fragment_rebind_wins_over_combined_and_compute_programs() {
