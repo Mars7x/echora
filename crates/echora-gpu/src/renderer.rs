@@ -1286,6 +1286,7 @@ const MAX_WORK_ITEMS: u32 = 1000;
 /// synchronization can always end a batch sooner.
 struct SubmissionBatch {
     limit: u32,
+    dependency_min: u32,
     history: Option<BatchHistory>,
 }
 
@@ -1297,6 +1298,8 @@ struct BatchHistory {
 
 impl SubmissionBatch {
     const EXPANDED: u32 = 128;
+    const NORMAL_MIN: u32 = 32;
+    const EARLY_MIN: u32 = 16;
 
     fn new(setting: Option<&str>) -> Self {
         Self {
@@ -1304,6 +1307,7 @@ impl SubmissionBatch {
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(SUBMIT_ITEMS)
                 .clamp(1, MAX_WORK_ITEMS),
+            dependency_min: Self::NORMAL_MIN,
             history: (setting == Some("adaptive")).then(BatchHistory::default),
         }
     }
@@ -1317,6 +1321,15 @@ impl SubmissionBatch {
         // Leave a gap around half full to avoid switching back and forth
         // when raising the limit itself reduces the number of full batches.
         if history.submissions == 128 {
+            // Underfilled batches leave less work for the GPU to overlap
+            // with a CPU read. Give bounded uniform writes a head start.
+            // Require a window at the ordinary limit before lowering the
+            // minimum, since a larger limit itself reduces the full count.
+            if history.full <= 56 && self.limit == SUBMIT_ITEMS {
+                self.dependency_min = Self::EARLY_MIN;
+            } else if history.full >= 64 {
+                self.dependency_min = Self::NORMAL_MIN;
+            }
             if history.full >= 72 {
                 self.limit = Self::EXPANDED;
             } else if history.full <= 56 {
@@ -4803,8 +4816,7 @@ impl Renderer {
     /// Start GPU work early when the CPU may need a result. Keep small
     /// recordings together so an early submission can overlap useful work.
     pub fn submit_for_cpu_dependency(&mut self) -> Result<(), String> {
-        const MIN_BATCH_ITEMS: u32 = 32;
-        if self.recording && self.work_items >= MIN_BATCH_ITEMS {
+        if self.recording && self.work_items >= self.batch.dependency_min {
             self.flush_async()?;
             self.stat("stat: early CPU dependency submissions", 1);
         }
@@ -5002,6 +5014,9 @@ impl Renderer {
         }
         if self.batch.history.is_some() && self.batch.limit == SubmissionBatch::EXPANDED {
             self.stat("stat: adaptive submissions at expanded limit", 1);
+        }
+        if self.batch.dependency_min == SubmissionBatch::EARLY_MIN {
+            self.stat("stat: adaptive submissions at lower dependency minimum", 1);
         }
         self.batch.submitted(self.work_items);
         self.work_items = 0;
@@ -11173,6 +11188,7 @@ mod tests {
                 for _ in 0..256 {
                     batch.submitted(items);
                     assert_eq!(batch.limit, expected);
+                    assert_eq!(batch.dependency_min, 32);
                 }
             }
         }
@@ -11202,6 +11218,28 @@ mod tests {
             batch.submitted(100);
         }
         assert_eq!(batch.limit, 100);
+    }
+
+    #[test]
+    fn adaptive_dependency_minimum_needs_underfilled_ordinary_batches() {
+        let mut batch = SubmissionBatch::new(Some("adaptive"));
+        for (full, limit, minimum) in [
+            (57, 100, 32),
+            (56, 100, 16),
+            (63, 100, 16),
+            (64, 100, 32),
+            (0, 100, 16),
+            (72, 128, 32),
+            (56, 100, 32),
+            (56, 100, 16),
+        ] {
+            let previous = (batch.limit, batch.dependency_min);
+            for index in 0..128 {
+                assert_eq!((batch.limit, batch.dependency_min), previous);
+                batch.submitted(if index < full { previous.0 } else { 16 });
+            }
+            assert_eq!((batch.limit, batch.dependency_min), (limit, minimum));
+        }
     }
 
     #[test]
@@ -11663,6 +11701,31 @@ mod tests {
         let stats = renderer.take_stats();
         assert_eq!(stats["stat: submissions at item limit"], 2);
         assert_eq!(stats["stat: adaptive submissions at expanded limit"], 2);
+        assert_eq!(stats["stat: early CPU dependency submissions"], 1);
+
+        // Two underfilled windows return to 100 and then lower the
+        // dependency minimum. The earlier flush must retain readbacks.
+        for _ in 0..256 {
+            renderer.batch.submitted(16);
+        }
+        let before = renderer.flushes;
+        renderer.fill_resident(1, 0, 4, 4).unwrap();
+        let token = renderer.read_resident(1, 0, 4).unwrap();
+        for _ in renderer.work_items..15 {
+            renderer.bound_submission().unwrap();
+        }
+        renderer.submit_for_cpu_dependency().unwrap();
+        assert_eq!(renderer.flushes, before);
+        renderer.bound_submission().unwrap();
+        renderer.submit_for_cpu_dependency().unwrap();
+        assert_eq!(renderer.flushes, before + 1);
+        renderer.flush().unwrap();
+        assert_eq!(renderer.take_reads(&[token])[&token], 4u32.to_le_bytes());
+        let stats = renderer.take_stats();
+        assert_eq!(
+            stats["stat: adaptive submissions at lower dependency minimum"],
+            1
+        );
         assert_eq!(stats["stat: early CPU dependency submissions"], 1);
     }
 

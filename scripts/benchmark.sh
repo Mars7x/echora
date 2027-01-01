@@ -317,6 +317,8 @@ if submissions:
         ("GPU submissions at item limit", "stat: submissions at item limit"),
         ("Adaptive GPU submissions with 128-item limit",
          "stat: adaptive submissions at expanded limit"),
+        ("Adaptive GPU submissions with 16-item dependency minimum",
+         "stat: adaptive submissions at lower dependency minimum"),
     ]:
         if counter in notes:
             count = notes[counter]

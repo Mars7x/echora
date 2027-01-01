@@ -108,6 +108,7 @@ with open("synthetic report.json", "w") as f:
             "stat: early CPU dependency submissions": 615,
             "stat: submissions at item limit": 1_180,
             "stat: adaptive submissions at expanded limit": 1_600,
+            "stat: adaptive submissions at lower dependency minimum": 300,
             "stat: submit thread ns in vkQueueSubmit": 629_520_000,
             "before profile: stat: images retained by later texture pool users": 345,
             "before profile: stat: texture pool waits for retired views": 3,
@@ -204,6 +205,7 @@ grep -Fxq 'Targeted worker notifications 3,000, avoided 7,000 (70.0% of requests
 grep -Fxq 'GPU submissions 2,000' output
 grep -Fxq 'GPU submissions per frame 1.25' output
 grep -Fxq 'GPU submissions at item limit 1,180 (59.0% of submissions)' output
+grep -Fxq 'Adaptive GPU submissions with 16-item dependency minimum 300 (15.0% of submissions)' output
 grep -Fxq 'Adaptive GPU submissions with 128-item limit 1,600 (80.0% of submissions)' output
 grep -Fxq 'Early GPU submissions for CPU dependencies 615 (30.8% of submissions)' output
 grep -Fxq 'Submission thread 0.630 s at 314.76 µs/submit' output

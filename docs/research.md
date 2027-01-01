@@ -8476,7 +8476,9 @@ select 128 items for the next group. At most 56 select 100. Between
 those thresholds the limit stays unchanged. The gap reduces switching
 when raising the limit makes full batches less common.
 
-The rule uses no title, address or scene identifiers. It leaves capacity
+The [early submission minimum](#submitting-bounded-uniform-writes-earlier)
+now adapts using the same window. The comparisons below predate that
+change. The rule uses no title, address or scene identifiers. It leaves capacity
 checks, early submissions for CPU dependencies and synchronization in
 place. The setting is read at renderer creation. Numeric limits remain
 fixed and the default stays at 100. The profile reset clears reported
@@ -8507,6 +8509,94 @@ forest submissions. They do not establish a room speedup or a benefit
 on other titles. All 14,400 timed intervals exceeded 16.667 ms. Both
 checkpoint hashes matched. No timed run reported skipped GPU work,
 stale submissions or synchronization timeouts.
+
+### Submitting bounded uniform writes earlier
+
+A compute dispatch that writes a bounded range of uniform data
+can submit the current batch before a draw needs the result on
+the CPU. The ordinary minimum is 32 draws or dispatches. A private
+build varied this minimum and counted the number of items already
+recorded at each such dispatch. The upper limit stayed at 100.
+The CPU still checked the last writer before reading the bytes.
+
+At 32, the forest averaged 5.52–5.58 early submissions per frame
+and the room 5.82–5.88. The forest reached 100 items in about 60%
+of submissions and the room in about 44%. Values show 32 → trial
+in the same executable with warm shaders. Counts and replay time
+are per frame. The mapped column sums worker time waiting for
+mapped read markers and whole submissions in ms/frame. Workers
+can wait concurrently.
+
+| Route | Minimum | Trial ran | Submissions | Mapped | Replay ms | FPS | p95 ms |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 64 | Second | 18.37 → 17.11 | 1.624 → 2.220 | 20.573 → 20.507 | 36.306 → 36.278 | 40.047 → 38.372 |
+| Room | 64 | First | 13.39 → 11.79 | 3.932 → 4.629 | 13.788 → 13.576 | 38.770 → 37.850 | 30.321 → 31.382 |
+| Forest | 16 | First | 18.52 → 20.25 | 1.932 → 1.476 | 20.796 → 21.191 | 36.602 → 36.255 | 36.599 → 38.731 |
+| Room | 16 | Second | 13.38 → 15.33 | 4.238 → 3.591 | 13.374 → 13.751 | 38.448 → 39.423 | 30.789 → 29.839 |
+| Room | 16 | First | 13.36 → 15.38 | 4.142 → 3.585 | 13.814 → 13.299 | 38.460 → 39.180 | 30.654 → 30.251 |
+| Forest | 16 | Second | 18.52 → 20.17 | 1.833 → 1.418 | 20.480 → 20.904 | 36.783 → 36.257 | 35.869 → 41.232 |
+
+Raising the minimum saved submissions but increased mapped waits.
+Lowering it reduced those waits on both routes. Room throughput
+rose 0.72–0.98 FPS. Forest replay took about 0.4 ms longer and
+throughput fell 0.35–0.53 FPS. These differences motivated testing
+the lower minimum only after a window with fewer full batches.
+
+In `ECHORA_SUBMIT_ITEMS=adaptive`, we reused the 128-submission
+window from [adaptive batching](#adaptive-vulkan-batching). The minimum
+starts at 32. A window with at most 56 full batches at the ordinary
+100-item limit selects 16 for the next window. A window with at least
+64 full batches restores 32. The expanded limit can make full batches
+less common, so returning from 128 to 100 items requires another window
+at 100 before selecting 16. Numeric settings and the default keep 32.
+Draws still check their input writers and wait for unfinished work.
+
+We trained the new build on both routes in adaptive mode. In the same
+executable we compared fixed 100 → adaptive. Every measured adaptive
+forest batch used the 128-item limit with the normal minimum. Every
+adaptive room batch used the 100-item limit and the lower minimum.
+The benchmark counts all submissions under each setting, regardless
+of the reason they ended.
+
+| Route | Adaptive ran | Submissions/frame | Mapped ms/frame | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 18.50 → 16.19 | 2.055 → 2.032 | 36.042 → 36.183 | 38.832 → 39.249 |
+| Forest | First | 18.30 → 15.98 | 2.054 → 1.850 | 36.311 → 36.397 | 37.054 → 37.883 |
+| Room | First | 13.37 → 15.35 | 3.997 → 3.638 | 38.529 → 39.054 | 30.523 → 29.967 |
+| Room | Second | 13.39 → 15.38 | 3.892 → 3.588 | 38.727 → 38.931 | 30.251 → 30.185 |
+
+Forest FPS rose slightly while p95 increased in both orders. Room
+FPS and p95 improved even though replay rose from 13.745 to 13.813
+and from 13.715 to 14.232 ms/frame. Mapped waits fell by 0.30–0.36
+ms/frame in the room.
+
+We also compared the previous adaptive mode at `642c7180` → the
+revised adaptive mode. The previous executable trained on both routes
+at fixed 100. Both builds used the same guest and translated libraries.
+The previous room runs stayed at 100 with the 32-item minimum.
+The revised room runs stayed at 100 with the 16-item minimum.
+
+| Route | Revised ran | Submissions/frame | Mapped ms/frame | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 16.08 → 15.94 | 1.769 → 1.954 | 36.727 → 36.940 | 40.487 → 36.432 |
+| Forest | First | 15.92 → 15.94 | 1.884 → 2.108 | 37.114 → 35.860 | 36.290 → 37.799 |
+| Room | First | 13.34 → 15.36 | 3.908 → 3.613 | 38.745 → 38.851 | 30.555 → 30.424 |
+| Room | Second | 13.36 → 15.40 | 3.879 → 3.385 | 38.484 → 39.315 | 30.606 → 29.749 |
+
+The revised mode reduced mapped waits and improved both FPS and p95
+in both room pairs. Forest results varied even though both builds used
+the 128-item limit and 32-item minimum throughout. This variability and
+the single title tested support keeping the change opt-in. The policy
+uses only recent batch counts. It reads no guest identifiers or addresses.
+
+All three release builds applied feedback without warnings. No measured
+release window compiled shaders from SPIR-V. Of 33,600 intervals in the
+28 release runs, only one met the 16.67 ms budget. The four training
+and 28 release runs recorded no skipped GPU operations, stale submissions,
+sync timeouts or double dispatches. Both checkpoint hashes matched.
+The [submission tests](development.md#repeatable-gameplay-benchmarks)
+also checked GPU readback across both early submission thresholds
+on the Radeon RX 9070 XT.
 
 ### Swapping the renderer at host boundaries
 
