@@ -7449,6 +7449,67 @@ matched. No run recorded skipped GPU operations, stale submissions,
 sync timeouts or duplicate dispatches. Writing each trace produced a
 long frame, so these runs are unsuitable for comparing frame rates.
 
+### Recording packed raster state directly
+
+We sampled every 31st attempt per host thread in the recorder, timing
+successful calls on guest threads 1 and 62–72. We used the same windows,
+submission limit and [gap definitions](#foreground-recording-between-replay-pieces)
+as above. A separate mask per microsecond reproduced all gap totals.
+The forest supplied 81,482 samples and the room 76,530. The sampling
+build had 61 control flow mismatches with the host profile.
+
+Times below are sums of elapsed microseconds per frame scaled by 31.
+The solo columns select calls starting in a long interior gap with one
+foreground guest run, outside pre-waits and other traced NVN calls.
+Sums include timing overhead, contention and descheduling. Concurrent
+calls overlap, and the periodic sample can favor particular sequences.
+
+| Sample | Forest | Forest solo | Room | Room solo |
+| --- | ---: | ---: | ---: | ---: |
+| All successful calls | 5,910 | 77 | 6,333 | 944 |
+| Buffer initialization and finalization | 1,741 | 0.8 | 2,376 | 3.5 |
+| Five packed state binds | 260 | 4.8 | 273 | 97.6 |
+
+Buffer lifetime calls led overall, but just four forest and twenty
+room samples started in solo intervals. The five packed state binds
+had 69 and 1,411 samples there. We tested classifying blend, color,
+channel mask, depth/stencil and polygon bindings when caching a thunk.
+Each bind still reads its four or eight bytes from guest memory at
+record time. Logging uses full capture.
+
+We alternated [recording benchmarks](development.md#timing-register-command-recording)
+on CPU 4. Each comparison used two warmup pairs and 16 measured pairs.
+Times are median milliseconds per 65,536 commands. The first trial
+created a common command before checking whether to read packed state.
+The second gave register commands and packed binds separate branches.
+
+| Batch | First control | Common command | Second control | Separate branches | Second trial faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Register | 1.837 | 2.365 | 1.837 | 1.824 | 13 |
+| Counter and state | 1.826 | 2.361 | 1.825 | 1.815 | 13 |
+| Packed | 3.986 | 3.152 | 3.976 | 2.709 | 16 |
+| Array | 5.636 | 5.448 | 5.577 | 5.322 | 16 |
+
+Only the separate branches advanced to gameplay. The same executable
+chose full capture or the shortcut at thunk classification. It reused
+the host profile with 178 control flow mismatches. All six translated
+libraries matched by hash. Both paths submitted up to 100 items per
+batch. Values show control → shortcut.
+
+| Route | Shortcut ran | FPS | p95 ms | Replay ms/frame | Draws |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | First | 35.518 → 36.531 | 39.934 → 37.025 | 21.055 → 20.701 | 1,110,371 → 1,093,913 |
+| Forest | Second | 35.868 → 35.704 | 38.939 → 41.482 | 20.937 → 21.260 | 1,102,869 → 1,131,420 |
+| Room | Second | 38.352 → 37.861 | 30.897 → 30.864 | 13.715 → 13.761 | 1,376,763 → 1,374,194 |
+| Room | First | 38.363 → 38.076 | 30.584 → 30.776 | 14.000 → 13.718 | 1,373,780 → 1,372,916 |
+
+The shortcut cut the isolated packed batch by 32%. In the forest
+the faster run in each pair also issued fewer draws. Both room pairs
+lost FPS. We dropped the shortcut and retained the benchmark and
+page-boundary tests. Across the eight runs all 9,600 intervals exceeded
+16.667 ms. Both checkpoint hashes matched. No run reported skipped GPU
+operations, stale submissions, sync timeouts or double dispatches.
+
 ### Comparing four 32-bit lanes together
 
 In a local build we sampled every 4,093rd call per host thread to

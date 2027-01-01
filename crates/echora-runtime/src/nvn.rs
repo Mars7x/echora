@@ -10085,7 +10085,7 @@ fn stencil_face_property<'a>(
     })
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PackedState {
     Blend,
     Color,
@@ -18009,6 +18009,83 @@ mod tests {
     }
 
     #[test]
+    fn packed_recordings_capture_each_word_before_replay() {
+        let mut nvn = Nvn::default();
+        let (device, buffer, data) = (0x1100, 0x2000, 0x4000);
+        nvn.initialize(device, "Device", BTreeMap::new()).unwrap();
+        let recorder = nvn.recorder();
+        let mut memory = Memory::new(1 << 39);
+        memory
+            .map(data, 4096, READ | WRITE, STATE_NORMAL, "state")
+            .unwrap();
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        made_free(
+            &recorder,
+            &mut core,
+            "nvnCommandBufferInitialize",
+            &[buffer, device],
+        )
+        .unwrap();
+        made_free(
+            &recorder,
+            &mut core,
+            "nvnCommandBufferBeginRecording",
+            &[buffer],
+        )
+        .unwrap();
+        let entry = read_shared(&recorder.command_buffers)[&buffer].clone();
+        for (index, (rest, kind, wide)) in [
+            ("BindBlendState", PackedState::Blend, true),
+            ("BindColorState", PackedState::Color, false),
+            ("BindChannelMaskState", PackedState::ChannelMask, false),
+            ("BindDepthStencilState", PackedState::DepthStencil, true),
+            ("BindPolygonState", PackedState::Polygon, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = intern(&format!("nvnCommandBuffer{rest}"));
+            let bits = if wide {
+                0x1234_5678_90ab_cdef
+            } else {
+                0x90ab_cdef
+            };
+            let address = data + 4096 - if wide { 8 } else { 4 };
+            if wide {
+                core.memory.write_u64(address, bits).unwrap();
+            } else {
+                core.memory.write_u32(address, bits as u32).unwrap();
+            }
+            made_free(&recorder, &mut core, name, &[buffer, address]).unwrap();
+            core.memory.write_u64(data + 4088, 0).unwrap();
+            made_free(&recorder, &mut core, name, &[buffer, address]).unwrap();
+            made_free(&recorder, &mut core, name, &[buffer, 0]).unwrap();
+            assert!(made_free(&recorder, &mut core, name, &[buffer, data + 4096]).is_err());
+            let object = lock_shared(&entry);
+            let recording = object.recording.as_ref().unwrap();
+            let count = 3 * (index + 1);
+            assert_eq!(recording.commands.len(), count);
+            assert_eq!(
+                recording.command_memory,
+                count as u64 * COMMAND_MEMORY_PER_COMMAND
+            );
+            let commands = &recording.commands[count - 3..];
+            for (command, expected) in commands.iter().zip([bits, 0]) {
+                assert_eq!(command.name, name);
+                assert_eq!(command.x[1], address);
+                assert_eq!(command.states.packed(), Some((kind, expected)));
+                assert!(command.captured.is_empty());
+            }
+            assert!(commands[2].states.0.is_none());
+        }
+    }
+
+    #[test]
     fn register_recordings_match_full_capture() {
         let mut nvn = Nvn::default();
         let (device, buffer) = (0x1100, 0x2000);
@@ -18170,6 +18247,19 @@ mod tests {
                 ],
             ),
             (
+                "packed",
+                [
+                    "nvnCommandBufferBindBlendState",
+                    "nvnCommandBufferBindColorState",
+                    "nvnCommandBufferBindChannelMaskState",
+                    "nvnCommandBufferBindPolygonState",
+                    "nvnCommandBufferBindDepthStencilState",
+                    "nvnCommandBufferBindBlendState",
+                    "nvnCommandBufferBindColorState",
+                    "nvnCommandBufferBindPolygonState",
+                ],
+            ),
+            (
                 "array",
                 [
                     "nvnCommandBufferSetViewports",
@@ -18195,7 +18285,7 @@ mod tests {
                 for i in 0..8192 {
                     for &(name, call) in &calls {
                         core.cpu.regs[0] = buffer;
-                        core.cpu.regs[1] = i;
+                        core.cpu.regs[1] = if label == "packed" { data } else { i };
                         assert!(recorder.call(name, call, &mut core).unwrap());
                     }
                 }
@@ -18203,7 +18293,21 @@ mod tests {
                 let mut object = lock_shared(&entry);
                 let recording = object.recording.as_mut().unwrap();
                 assert_eq!(recording.commands.len(), 65536);
-                assert_eq!(recording.commands.last().unwrap().x[1], 8191);
+                if label == "packed" {
+                    assert_eq!(
+                        recording
+                            .commands
+                            .last()
+                            .unwrap()
+                            .states
+                            .packed()
+                            .unwrap()
+                            .1,
+                        123
+                    );
+                } else {
+                    assert_eq!(recording.commands.last().unwrap().x[1], 8191);
+                }
                 if label == "array" {
                     assert_eq!(recording.commands[0].captured, [123, 0, 0, 0]);
                     assert_eq!(recording.commands[2].captured, [123, 0]);
