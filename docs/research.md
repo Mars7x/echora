@@ -1153,6 +1153,39 @@ host calls held it for another 1.098 ms per frame. Their mean holds
 were 0.92 and 198 µs respectively. The latter timer includes waiting
 for the NVN state while holding the machine lock.
 
+### Changing the machine mutex and worker condition variables
+
+After [testing short waits before sleep](#checking-for-work-before-sleeping)
+we restored the condition variables and changed only the machine mutex
+and its per-worker condition variables from `std::sync` to `parking_lot`.
+Both versions tried the lock 32 times with eight pause hints per miss
+before calling the blocking lock method. Worker selection, notification
+masks and deadlines stayed the same.
+
+The table compares `05f05b2a` → trial with 100 items per submission.
+Both runners used feedback from both routes. The guest library and
+six translated libraries matched by hash. The first trial-first
+forest pair compiled a shader in 93 ms on the trial (37.225 → 36.204
+FPS). We repeated that pair in the same order. The table uses only
+warm runs. Held and combined wait times cover the machine lock at
+guest boundaries in ms/frame. Individual workers can wait concurrently.
+
+| Route | Trial ran | Held | Combined wait | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 5.788 → 5.762 | 6.985 → 7.090 | 35.742 → 36.046 | 44.758 → 42.373 |
+| Forest | First | 5.683 → 5.654 | 6.906 → 6.868 | 36.915 → 36.296 | 36.242 → 40.190 |
+| Room | First | 5.739 → 5.666 | 7.775 → 7.614 | 39.276 → 38.265 | 30.420 → 30.967 |
+| Room | Second | 5.758 → 5.698 | 7.755 → 7.568 | 38.641 → 38.401 | 30.760 → 30.964 |
+
+Time holding the lock fell by 0.026–0.073 ms/frame in all four
+pairs. Both room runs lost FPS and increased p95 despite lower
+combined waits. Forest results changed direction with run order.
+We retained the standard library mutex and condition variables.
+All 11,200 release intervals missed the 60 Hz budget. Both checkpoint
+hashes matched. The two training and ten release runs reported zero
+skipped GPU operations, stale submissions, sync timeouts and double
+dispatches.
+
 ### Indexing scheduler timing counters by thread ID
 
 Each machine boundary looks up one thread's timing counters before

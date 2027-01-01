@@ -1871,7 +1871,11 @@ in nanoseconds. The report converts each total to whole microseconds,
 so the per-thread and per-kind sums can differ from the combined totals
 by rounding. Earlier builds truncated each boundary and stopped the hold
 timer before worker selection. Compare frame times across that change.
-See the [spin measurements](research.md#measuring-machine-lock-contention).
+Check frame times alongside combined waits. Both [polling before
+sleep](research.md#checking-for-work-before-sleeping) and [changing
+the machine mutex](research.md#changing-the-machine-mutex-and-worker-condition-variables)
+changed wait times without a consistent FPS gain. See also the
+[spin measurements](research.md#measuring-machine-lock-contention).
 
 Draw timing now sums durations before converting the total to whole
 microseconds. Earlier builds discarded up to a microsecond per draw.
