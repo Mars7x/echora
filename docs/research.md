@@ -5587,6 +5587,91 @@ We dropped all four changes. The [lookup benchmark](development.md#timing-comman
 isolates one step of replay. These results do not measure command
 execution, contention with publishers or the cost of archive eviction.
 
+### Separating live command list lookups from archive restores
+
+We sampled the replay worker of `5f623333` from presents 3,800–4,600
+in the forest and 4,000–5,600 in the room. Queue execution accounted
+for 685 of 5,413 and 829 of 5,720 host samples. Both routes had 77
+samples at the instruction reading the command name length and 48
+and 47 respectively at the branch after taking a list reference.
+Nearby instructions may account for some stalls. The reports counted
+25 archive restores in the forest and zero in the room.
+
+We added a [nested replay benchmark](development.md#timing-command-list-lookups)
+to measure lookup together with queuing and running a short list.
+It uses 32,768 distinct handles and one scissor per list. One caller
+names either one or eight handles at a time. Calls still execute every
+child in the requested order. The lookup-only test visits empty lists.
+The short recording test publishes one draw at a reused control address.
+
+We compared three trials against the same control on CPU 4. The first
+stored the reference count and commands together in a shared slice.
+The second kept the vector and used a direct mutable lookup for a live
+handle. A miss enters a separate cold function to check the archive.
+The third also borrowed the registry for nested calls and cached the
+list logging switch alongside the other replay switches. Replay still
+holds the caller across deque growth and takes a reference to each
+child while holding the publication lock.
+
+Each column shows control → trial median ns for 16 alternating pairs
+after two warmup pairs. Parentheses count faster pairs. Nested timings
+are per child and include the caller's work.
+
+| Workload | Shared slice | Separate restore | With borrowed registry |
+| --- | ---: | ---: | ---: |
+| Lookup, 4,096 lists | 18.41 → 18.88 (7) | 18.21 → 10.76 (16) | 18.33 → 11.06 (16) |
+| Lookup, 65,536 lists | 42.67 → 42.05 (13) | 42.88 → 20.38 (16) | 42.83 → 20.37 (16) |
+| Lookup, 262,144 lists | 48.16 → 47.64 (12) | 48.23 → 24.07 (16) | 48.13 → 24.09 (16) |
+| Nested, one handle | 81.98 → 80.21 (16) | 81.70 → 80.70 (14) | 81.67 → 75.25 (16) |
+| Nested, eight handles | 50.90 → 49.13 (15) | 50.67 → 46.50 (16) | 50.79 → 40.74 (16) |
+| Short recording | 443.5 → 475.5 (0) | 446 → 452 (2) | 444.5 → 443.5 (7) |
+
+We discarded the shared slice because every recording pair slowed down.
+We tested the borrowed registry build against `5f623333` at 100 items per
+submission. The six translated libraries and shared guest library matched
+by hash. The same saved host profile produced 153 control flow mismatches
+in the control and 182 in the trial, including the queue and lookup
+functions in the trial. The table gives control → trial in run order.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest, cold control | First | 35.893 → 36.339 | 37.186 → 37.045 | 21.245 → 20.843 |
+| Room | Second | 38.420 → 38.230 | 30.621 → 30.778 | 13.946 → 14.557 |
+| Forest | Second | 36.612 → 33.679 | 35.996 → 57.284 | 20.820 → 22.281 |
+| Room | First | 38.287 → 38.256 | 30.571 → 30.699 | 13.618 → 13.973 |
+| Forest, warm repeat | First | 36.506 → 35.611 | 39.037 → 37.947 | 20.713 → 21.376 |
+
+The first forest control built three programs from SPIR-V in 297 ms.
+We repeated the pair after warming the cache. The slowest trial spent
+the first 100 forest intervals at 18.256 FPS and the last 700 at
+38.301 FPS. Its control ran at 26.090 and 38.850 FPS respectively.
+All four warm comparisons favored the control for FPS and replay.
+
+We then collected compiler feedback on both complete routes. The
+two training runs recorded roughly nine million list lookups and 26
+visits to the restore function. The resulting build had no profile
+warnings or instrumentation sections. We repeated both orders against
+the same warm control. Values show control → retrained trial.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame | Draws |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 36.353 → 37.002 | 36.590 → 37.597 | 20.886 → 20.394 | 1,099,108 → 1,123,864 |
+| Forest | First | 36.540 → 37.108 | 39.786 → 37.061 | 20.798 → 20.223 | 1,121,256 → 1,117,536 |
+| Room | First | 38.482 → 38.720 | 30.477 → 30.641 | 13.760 → 13.743 | 1,373,430 → 1,381,387 |
+| Room | Second | 38.215 → 38.458 | 30.445 → 30.486 | 13.584 → 13.443 | 1,372,897 → 1,376,528 |
+
+The retrained trial improved average FPS and replay time in every pair.
+Room p95 increased slightly in both orders. The control retained its
+earlier compiler profile, so these comparisons measure the combined
+build. They cannot isolate a gameplay benefit from the source changes
+or predict results on another title. We kept the shorter live path and
+borrowed registry for the repeatable nested replay savings.
+
+Across the 18 comparison runs all 20,800 intervals exceeded 16.667 ms.
+The checkpoints matched their hashes. We observed no skipped GPU
+operations, stale submissions, sync timeouts or double dispatches.
+The profiling and training runs are excluded from the FPS comparisons.
+
 ### Direct returns on foreground guest threads
 
 The [host profile](codegen-speed.md#select-regions-from-a-local-run)

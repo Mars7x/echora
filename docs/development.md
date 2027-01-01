@@ -737,6 +737,17 @@ logical CPU across builds and alternate their order. See the
 To check eviction and reuse separately, run the regular tests with
 filters `command_order_matches_clock_scan` and `command_budget_archives`.
 
+For [nested calls](research.md#separating-live-command-list-lookups-from-archive-restores),
+use the same command with the filter `nested_list_replay_cost`. Run
+without command logging, capture, profiling or timelines. A permutation
+visits 32,768 single-scissor lists. Each caller command references one
+or eight lists. Replay pauses every 96 commands including caller
+commands. The test checks the final scissor, use clock and queue drain
+after each pass. Take the median of the ten reported times per group
+and divide by 32,768 for ns per called list. The three warmups are
+excluded. Also check [short recording](#timing-short-command-buffer-recordings)
+to measure the cost of publishing new lists.
+
 ## Timing register command recording
 
 Use the [buffer benchmark](#timing-concurrent-buffer-calls) command
@@ -1484,7 +1495,7 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 35 examples
+The common runtime and translator contain the following 36 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
@@ -1495,7 +1506,7 @@ memory layout. Only one title supplied the gameplay measurements.
 | Guest memory | [Group written pages](research.md#tracking-host-writes-in-groups-of-64-pages), [use native aligned additions and swaps](research.md#native-aligned-atomic-additions-and-swaps), [streamline atomic checks](research.md#streamlining-guest-atomic-checks) | Bulk mappings or shared counters and locks |
 | SIMD | [Compare four 32-bit lanes together](research.md#comparing-four-32-bit-lanes-together), [process unary operations and widening adds](research.md#integer-vector-operations-on-words), [replicate loaded elements](research.md#replicating-loaded-elements-across-vector-lanes), [transfer consecutive registers and interleaved elements](research.md#transferring-multiple-vector-registers) | Integer comparisons, bit operations, ADDW, LD1R–LD4R, LD1–LD4 or ST1–ST4 through shared vector helpers |
 | Translation | [Recognize byte comparisons with separate sign branches](research.md#byte-comparisons-with-separate-sign-branches) | The guest compiler emits the matching instruction sequence |
-| NVN recording and replay | [Read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place), [replay packed raster state](research.md#replaying-packed-raster-state-directly), [update state entries in place](research.md#updating-recorded-state-entries-in-place) | Short recordings, repeated list handles or frequent vertex and raster state changes |
+| NVN recording and replay | [Read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place), [replay packed raster state](research.md#replaying-packed-raster-state-directly), [update state entries in place](research.md#updating-recorded-state-entries-in-place), [separate live lookups from archive restores](research.md#separating-live-command-list-lookups-from-archive-restores) | Short recordings, nested calls, repeated list handles or frequent vertex and raster state changes |
 | Draw setup | [Share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [index texture descriptors in blocks](research.md#indexing-texture-descriptors-in-blocks), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Repeated vertex input layouts or texture sampling |
 | GPU submissions | [Adjust the batch limit](research.md#adaptive-vulkan-batching) (opt-in) | Long sequences of draws or dispatches that frequently fill batches |
 | GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait), [reuse unchanged guest uniforms](research.md#reusing-short-guest-uniforms), [inline visibility report lookups](research.md#inlining-the-visibility-history-lookup), [recheck the last resident pool](research.md#rechecking-the-last-resident-memory-pool), [check packed imports earlier](research.md#checking-packed-imports-before-a-long-reverse-scan) | Repeated pool accesses, packed imports, live DMA-BUF pages, overlapping submissions, short GPU uniforms, repeated nonempty guest uniforms in a CPU-cached ring or visibility report reads |

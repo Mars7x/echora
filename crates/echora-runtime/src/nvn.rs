@@ -627,6 +627,7 @@ struct CommandSwitches {
     command_log: bool,
     work_log: bool,
     unpooled_log: bool,
+    list_log: bool,
 }
 
 fn command_switches() -> CommandSwitches {
@@ -648,6 +649,7 @@ fn command_switches() -> CommandSwitches {
             command_log: debug_var_os("ECHORA_COMMAND_LOG").is_some(),
             work_log: debug_var_os("ECHORA_WORK_LOG").is_some(),
             unpooled_log: debug_var_os("ECHORA_UNPOOLED_LOG").is_some(),
+            list_log: debug_var_os("ECHORA_LIST_LOG").is_some(),
         };
         switches.set(Some((generation, value)));
         value
@@ -2214,37 +2216,37 @@ impl CommandLists {
         handle: u64,
         present: u64,
     ) -> Option<std::sync::Arc<Vec<Command>>> {
-        let (list, restored) = match self.command_lists.entry(handle) {
-            std::collections::hash_map::Entry::Occupied(entry) => (entry.into_mut(), false),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let commands = self.archived_lists.remove(&handle)?.unpack();
-                self.command_list_commands += commands.len();
-                self.restored_command_lists += 1;
-                self.command_list_clock += 1;
-                (
-                    entry.insert(self.command_list_use.record(
-                        handle,
-                        commands,
-                        self.command_list_clock,
-                    )),
-                    true,
-                )
-            }
+        let Some(list) = self.command_lists.get_mut(&handle) else {
+            return self.restore_command_list(handle, present);
         };
         list.submissions = list.submissions.saturating_add(1);
-        if !restored {
-            self.command_list_clock += 1;
-            self.command_list_use.touch(list, self.command_list_clock);
-        }
+        self.command_list_clock += 1;
+        self.command_list_use.touch(list, self.command_list_clock);
+        Some(list.commands.clone())
+    }
+
+    #[cold]
+    fn restore_command_list(
+        &mut self,
+        handle: u64,
+        present: u64,
+    ) -> Option<std::sync::Arc<Vec<Command>>> {
+        let commands = self.archived_lists.remove(&handle)?.unpack();
+        self.command_list_commands += commands.len();
+        self.restored_command_lists += 1;
+        self.command_list_clock += 1;
+        let mut list = self
+            .command_list_use
+            .record(handle, commands, self.command_list_clock);
+        list.submissions = 1;
         let commands = list.commands.clone();
+        self.command_lists.insert(handle, list);
         // Restores alone (a scene that records nothing new) would grow the
         // lists past the cap for good. They are trimmed at twice the cap,
         // so lists used every frame are not archived and restored in turn;
         // the one just used is the newest and stays (the caller holds its
         // commands either way).
-        if restored {
-            self.trim_command_lists(2 * COMMAND_LIST_LIMIT, 2 * command_limit(), present);
-        }
+        self.trim_command_lists(2 * COMMAND_LIST_LIMIT, 2 * command_limit(), present);
         Some(commands)
     }
 
@@ -2309,17 +2311,13 @@ impl Nvn {
 
     /// Count an unavailable command handle. ECHORA_STALE_LOG=<present>
     /// also prints each handle and its call site from that present onward.
-    fn note_stale(&mut self, handle: u64, place: &str) {
-        self.stale_command_submissions += 1;
+    #[cold]
+    fn note_stale(count: &mut u64, present: u64, handle: u64, place: &str) {
+        *count += 1;
         if let Ok(from) = debug_var("ECHORA_STALE_LOG")
-            && from
-                .parse::<u64>()
-                .is_ok_and(|from| self.presented_frames >= from)
+            && from.parse::<u64>().is_ok_and(|from| present >= from)
         {
-            eprintln!(
-                "stale list present {} {place} {handle:#x}",
-                self.presented_frames
-            );
+            eprintln!("stale list present {present} {place} {handle:#x}");
         }
     }
 }
@@ -4665,7 +4663,7 @@ impl Nvn {
                         // Count unavailable NVN handles so the diagnostic
                         // report identifies skipped work.
                         if handle >> 48 == 0x4e56 {
-                            self.note_stale(handle, "submit");
+                            Self::note_stale(&mut self.stale_command_submissions, self.presented_frames, handle, "submit");
                             continue;
                         }
                         return Err(invalid(format!("unknown command handle {handle:#x}")));
@@ -6705,12 +6703,11 @@ impl Nvn {
                         // the borrowed command. Hold the caller across pushes.
                         let caller = commands.clone();
                         let command = &caller[*next - 1];
-                        let shared_lists = self.lists.clone();
-                        let mut lists = shared_lists.lock();
+                        let mut lists = self.lists.lock();
                         for handle in command.captured.iter().rev() {
                             match lists.use_command_list(*handle, self.presented_frames) {
                                 Some(list) => {
-                                    if debug_var_os("ECHORA_LIST_LOG").is_some()
+                                    if observe.list_log
                                         && let Some(bind) = big_vertex_bind(&list)
                                     {
                                         eprintln!(
@@ -6725,7 +6722,12 @@ impl Nvn {
                                         submission,
                                     });
                                 }
-                                None => self.note_stale(*handle, "queued call"),
+                                None => Self::note_stale(
+                                    &mut self.stale_command_submissions,
+                                    self.presented_frames,
+                                    *handle,
+                                    "queued call",
+                                ),
                             }
                         }
                         continue;
@@ -7327,7 +7329,12 @@ impl Nvn {
                 };
                 for (handle, child) in children {
                     let Some(list) = child else {
-                        self.note_stale(handle, "call");
+                        Self::note_stale(
+                            &mut self.stale_command_submissions,
+                            self.presented_frames,
+                            handle,
+                            "call",
+                        );
                         continue;
                     };
                     self.call_depth += 1;
@@ -11325,12 +11332,14 @@ mod tests {
             ("ECHORA_CAPTURE_FRAME".to_string(), Some("".to_string())),
             ("ECHORA_WORK_LOG".to_string(), Some("0-0".to_string())),
             ("ECHORA_UNPOOLED_LOG".to_string(), None),
+            ("ECHORA_LIST_LOG".to_string(), Some("1".to_string())),
         ])));
         let overridden = command_switches();
         assert!(overridden.readback_log);
         assert!(!overridden.profile);
         assert!(overridden.command_log && overridden.capture_frame && overridden.work_log);
         assert!(!overridden.unpooled_log);
+        assert!(overridden.list_log);
         set_debug_overrides(None);
         assert_eq!(command_switches(), before);
     }
@@ -16803,6 +16812,80 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "timing nested command list replay"]
+    fn nested_list_replay_cost() {
+        const LISTS: u64 = 32768;
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut nvn = Nvn::default();
+        let command = |name, x, captured| Command {
+            name,
+            x: [0, x, 2, 3, 4, 0, 0, 0],
+            v: [0; 8],
+            captured,
+            states: Default::default(),
+        };
+        {
+            let mut lists = nvn.lists.lock();
+            for i in 1..=LISTS {
+                lists.seed(
+                    i * 64,
+                    vec![command("nvnCommandBufferSetScissor", i, Vec::new())],
+                );
+            }
+        }
+        // Visit every list once per pass in a fixed, non-sequential order.
+        let handles = (0..LISTS)
+            .map(|i| (1 + (i * 17389) % LISTS) * 64)
+            .collect::<Vec<_>>();
+        for width in [1, 8] {
+            let caller = std::sync::Arc::new(
+                handles
+                    .chunks_exact(width)
+                    .map(|group| {
+                        command("nvnCommandBufferCallCommands", width as u64, group.to_vec())
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            for pass in 0..13 {
+                nvn.pending
+                    .entry(1)
+                    .or_default()
+                    .push_back(QueueItem::List {
+                        commands: caller.clone(),
+                        next: 0,
+                        descriptor_epoch: 7,
+                        submission: 1,
+                    });
+                let before = nvn.lists.lock().command_list_clock;
+                let start = std::time::Instant::now();
+                loop {
+                    nvn.replay_budget = Some(ReplayBudget::new(96, false));
+                    nvn.pump_queues(&mut guest).unwrap();
+                    if !nvn.replay_paused() {
+                        break;
+                    }
+                }
+                let elapsed = start.elapsed();
+                assert!(nvn.pending.is_empty());
+                assert_eq!(nvn.lists.lock().command_list_clock, before + LISTS);
+                assert_eq!(
+                    nvn.render.scissor,
+                    Some([(*handles.last().unwrap() / 64) as i32, 2, 3, 4])
+                );
+                if pass > 2 {
+                    println!("nested {width} ns {}", elapsed.as_nanos());
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "timing command list lookups"]
     fn list_touch_cost() {
         eprintln!(
@@ -16944,7 +17027,19 @@ mod tests {
         assert_eq!(nvn.command_list_commands, 9);
         assert_eq!(nvn.command_lists[&1].submissions, 1);
         assert!(nvn.archived_lists.contains_key(&2));
-        assert_eq!(nvn.use_command_list(2, 0).unwrap()[0].x, fixture.x);
+        let before = nvn.command_list_clock;
+        let restored = nvn.use_command_list(2, 0).unwrap();
+        assert_eq!(restored[0].x, fixture.x);
+        assert!(!nvn.archived_lists.contains_key(&2));
+        assert_eq!(nvn.command_lists[&2].submissions, 1);
+        assert_eq!(nvn.last_used(2), before + 1);
+        assert_eq!(nvn.command_list_commands, 12);
+        let live = nvn.use_command_list(2, 0).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&restored, &live));
+        assert_eq!(nvn.command_lists[&2].submissions, 2);
+        assert_eq!(nvn.last_used(2), before + 2);
+        assert_eq!(nvn.command_list_commands, 12);
+        assert_eq!(nvn.restored_command_lists, 1);
 
         // A handle-count limit considers both queues in recency order.
         record(&mut nvn, 6, SMALL_COMMAND_LIST + 1);
