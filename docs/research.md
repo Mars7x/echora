@@ -5878,6 +5878,72 @@ timed and ordinary pairs had no skipped GPU operations, stale
 submissions, sync timeouts or double dispatches. We kept the compiler
 change and left the installed runner untouched.
 
+### Reusing the right operand of packed cooperative matrices
+
+The [matrix dispatch before GPU waits](#what-keeps-marker-waits-open)
+repeatedly multiplied different A fragments by the same B. The
+translator now retains the two most recently loaded B values within
+one basic block. It checks the inner dimension, the ordered groups
+of eight columns and the write version of every source word. It takes
+this snapshot before writing D because the output can overwrite an
+input. A hit uses the previous matrix value directly and skips staging
+B in workgroup memory. This applies to the packed cooperative path
+for any shader with matching inputs. Other matrix paths are unchanged.
+
+The workgroup simulator compares all 32 lanes against forced reloads
+with half and single precision accumulators. Tests cover alternating
+groups, rewriting each word, swapping the columns, padding a single
+group, switching between K=8 and K=16, and overwriting an input with
+the product. Run the focused test with
+`cargo test --frozen -p echora-shader --features sim --lib chained_packed`.
+
+We validated 75 compute modules for each trial at room present 4,160
+and the 78 from the [earlier capture](#caching-zero-page-table-entries)
+with `spirv-val --target-env vulkan1.3`. Of 69 matching keys in each
+comparison with the earlier capture, only the matrix program changed.
+All three versions kept 125 multiply-adds, 125 matrix stores and
+289 control barriers.
+
+| B values retained | Matrix loads | Ordinary stores | SPIR-V bytes |
+| ---: | ---: | ---: | ---: |
+| 0 | 234 | 2,874 | 427,452 |
+| 1 | 208 | 2,770 | 421,420 |
+| 2 | 199 | 2,734 | 419,332 |
+
+Each comparison used one executable and 100 items per submission.
+Compiler feedback had 150 control-flow mismatches in the first build
+and 170 in the second. Guest libraries and translated bundles matched.
+The table shows exclusive GPU time for one matrix dispatch per frame
+and all compute dispatches in ms/frame. The two-slot comparison also
+captured modules in the room. The first forest control's timing file
+ended at present 4,599 and contained all 800 matrix dispatches.
+
+| Route | Slots | Matrix | All compute |
+| --- | --- | ---: | ---: |
+| Forest | 0 → 1 | 0.655 → 0.597 | 6.053 → 6.002 |
+| Room | 0 → 1 | 0.705 → 0.663 | 6.149 → 6.152 |
+| Forest | 1 → 2 | 0.586 → 0.576 | 6.036 → 5.903 |
+| Room | 1 → 2 | 0.659 → 0.642 | 6.031 → 6.031 |
+
+With GPU timing and capture off, we compared the original translation
+directly with two slots in one executable (150 profile mismatches).
+The rows show original → two slots.
+
+| Route | Two slots ran | Draws | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: |
+| Forest A | First | 1,099,599 → 1,111,420 | 36.819 → 35.019 | 36.586 → 40.090 |
+| Room A | Second | 1,372,474 → 1,374,133 | 36.463 → 37.158 | 32.104 → 31.389 |
+| Forest B | Second | 1,101,633 → 1,119,700 | 35.233 → 35.914 | 37.893 → 38.189 |
+| Room B | First | 1,378,612 → 1,384,368 | 36.602 → 36.983 | 31.796 → 31.449 |
+
+We kept two slots. Each additional slot reduced the measured matrix
+time on both routes. Room FPS rose by 1.0–1.9% and p95 fell in both
+orders. Forest FPS favored the second run and p95 rose with two slots
+in both pairs. Only one title was tested. All 19,200 measured intervals
+exceeded 16.667 ms. No measured window compiled programs from SPIR-V.
+All runs finished without skipped GPU operations, stale submissions,
+sync timeouts or double dispatches. Both save hashes matched.
+
 ### Caching zero page table entries
 
 The [marker trace](#what-keeps-marker-waits-open) highlighted a

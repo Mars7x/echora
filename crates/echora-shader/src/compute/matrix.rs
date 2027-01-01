@@ -526,7 +526,7 @@ impl Emitter {
         } else {
             (words, base, lane)
         };
-        // Reuse A and the two most recent products (as C) within this
+        // Reuse A, B and the two most recent products (as C) within this
         // block while their registers still hold them. The SSA values
         // match what would be stored and loaded through scratch.
         let block = self.function.block();
@@ -545,6 +545,26 @@ impl Emitter {
                 .then_some(*matrix),
             _ => None,
         };
+        // B is column-major, with one or two independent groups of
+        // eight columns. Snapshot both groups before D can overwrite B.
+        let mut b_key = PackedB {
+            k16,
+            registers: [None; 2],
+            versions: [0; 4],
+        };
+        for (n, &(_, b, _)) in halves_in.iter().enumerate() {
+            b_key.registers[n] = Some(b);
+            for (j, version) in self.versions(b, if k16 { 2 } else { 1 }).enumerate() {
+                b_key.versions[2 * n + j] = version;
+            }
+        }
+        let b_reused = self
+            .matrix_reuse
+            .b
+            .iter()
+            .flatten()
+            .find(|(key, _)| *key == b_key)
+            .map(|&(_, matrix)| matrix);
         // RZ supplies positive zero in every component. Only splat when
         // both packed halves (or the sole live half) agree.
         let zero_c = halves_in.iter().all(|&(_, _, c)| c == 255);
@@ -600,23 +620,25 @@ impl Emitter {
         // B (column-major from word 128): register j of HMMA n at column g
         // + 8 n, word t + 4 j; with one HMMA, columns 8-15 (words 64-127)
         // are zero, two words a lane.
-        for (n, &(_, b, _)) in halves_in.iter().enumerate() {
-            for j in 0..2u32 {
-                let value = if k16 || j == 0 {
-                    self.register_or_zero(next(b, j as u8))
-                } else {
-                    zero
-                };
-                let pointer =
-                    self.scratch_element(words, self.u32, lane, 128 + 64 * n as u32 + 4 * j);
-                self.function.emit(op::STORE, &[pointer, value]);
+        if b_reused.is_none() {
+            for (n, &(_, b, _)) in halves_in.iter().enumerate() {
+                for j in 0..2u32 {
+                    let value = if k16 || j == 0 {
+                        self.register_or_zero(next(b, j as u8))
+                    } else {
+                        zero
+                    };
+                    let pointer =
+                        self.scratch_element(words, self.u32, lane, 128 + 64 * n as u32 + 4 * j);
+                    self.function.emit(op::STORE, &[pointer, value]);
+                }
             }
-        }
-        if halves_in.len() == 1 {
-            let pairs = self.matrix_lane(index, MatrixLane::PackedPairs)?;
-            for n in 0..2 {
-                let pointer = self.scratch_element(words, self.u32, pairs, 128 + 64 + n);
-                self.function.emit(op::STORE, &[pointer, zero]);
+            if halves_in.len() == 1 {
+                let pairs = self.matrix_lane(index, MatrixLane::PackedPairs)?;
+                for n in 0..2 {
+                    let pointer = self.scratch_element(words, self.u32, pairs, 128 + 64 + n);
+                    self.function.emit(op::STORE, &[pointer, zero]);
+                }
             }
         }
         // C: a half C's register m of HMMA n at row g + 8 m, word t + 4 n
@@ -683,11 +705,16 @@ impl Emitter {
             let versions = self.versions(a, a_count).collect();
             self.matrix_reuse.a = Some((a, k16, versions, a_matrix));
         }
-        let b_matrix = self.value(
-            op::COOPERATIVE_MATRIX_LOAD,
-            b_type,
-            &[b_pointer, column_major, eight],
-        );
+        let b_matrix = b_reused.unwrap_or_else(|| {
+            let matrix = self.value(
+                op::COOPERATIVE_MATRIX_LOAD,
+                b_type,
+                &[b_pointer, column_major, eight],
+            );
+            self.matrix_reuse.b.rotate_right(1);
+            self.matrix_reuse.b[0] = Some((b_key, matrix));
+            matrix
+        });
         let c_matrix = match c_reused {
             Some(product) => product,
             None if zero_c => {
@@ -1377,14 +1404,22 @@ pub(crate) mod tests {
     }
 }
 
-/// What the last coop32 multiply (`cooperative_multiply_packed`) loaded,
-/// for later multiplies to reuse in the same block. Two result slots let
-/// alternating independent accumulations keep their previous products.
+/// Packed cooperative matrix values available inside the current block.
+/// Keep the last A, the two most recently loaded B operands and the last
+/// two products so alternating groups can reuse either B or C.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Reuse {
     block: Option<(u32, u32)>,
     a: Option<(u8, bool, Vec<u32>, u32)>,
+    b: [Option<(PackedB, u32)>; 2],
     d: [Option<CachedAccumulator>; 2],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PackedB {
+    k16: bool,
+    registers: [Option<u8>; 2],
+    versions: [u32; 4],
 }
 
 #[derive(Clone, Debug)]

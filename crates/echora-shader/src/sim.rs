@@ -6754,15 +6754,14 @@ mod tests {
     }
 
     #[test]
-    fn chained_packed_multiplies_reuse_a_and_the_accumulator_bit_for_bit() {
+    fn chained_packed_multiplies_reuse_inputs_and_the_accumulator_bit_for_bit() {
         use crate::compute::MatrixPath;
         // A chain as the upscaler's: pairs of HMMA.16816 sharing A (R0-R3)
         // with B from R4/R6 and then R24/R26, accumulating in place in
         // R16 and R20 after a first pair from C in R8 and R12. Run as is
-        // (the multiply reusing A and its previous D as C) and with MOV Rx,
-        // Rx after each HMMA (the same values, but the registers written,
-        // so every multiply stores and loads its fragments): the D bits
-        // must agree, and the chain must load fewer matrices.
+        // with reuse of A, B and previous D as C, then with identity
+        // moves after each HMMA to force fresh loads. The D bits must
+        // agree, and the chain must load fewer matrices.
         let halves = |lane: usize, register: u8| {
             let mut state = 0x5eed ^ (lane as u32) << 8 ^ u32::from(register) << 16;
             let mut half = || {
@@ -6791,7 +6790,7 @@ mod tests {
                 chain.push(hmma(16, b.0, 16));
                 chain.push(hmma(20, b.1, 20));
             }
-            // With MOVs: each HMMA's D (and A) registers rewritten.
+            // Rewrite D and the first register of each input.
             let width = if single { 4 } else { 2 };
             let mut defeated = Vec::new();
             for &instruction in &chain {
@@ -6801,6 +6800,7 @@ mod tests {
                     defeated.push(copy(d + n));
                 }
                 defeated.push(copy(0));
+                defeated.push(copy((instruction >> 32) & 0xff));
             }
             let run = |program: &[u128]| {
                 let mut program = program.to_vec();
@@ -6882,6 +6882,17 @@ mod tests {
                 "single {single}: {fewer} loads, {all} without reuse"
             );
 
+            // Alternating B groups hit the second slot after the
+            // first two pairs. A write to either group blocks its reuse.
+            let (alternating, loads) = run(&chain[..8]);
+            for (at, b) in [(4, 4), (6, 24)] {
+                let mut rewritten = chain[..8].to_vec();
+                rewritten.insert(at, copy(b));
+                let (actual, reloads) = run(&rewritten);
+                assert_eq!(actual, alternating);
+                assert_eq!(loads + 1, reloads);
+            }
+
             // Two accumulations use disjoint registers. The intervening
             // multiply preserves the first product and vice versa.
             let interleaved = [
@@ -6910,6 +6921,45 @@ mod tests {
             let (uncached, all) = run(&rematerialized);
             assert_eq!(cached, uncached, "interleaved single {single}");
             assert_eq!(all - count, 2, "interleaved C loads for single {single}");
+
+            // A pair shares B with the next pair. Rewriting any word,
+            // even with its old value, must force the matrix to reload.
+            let (first, second) = interleaved.split_at(2);
+            let (expected, reused_loads) = run(&interleaved[..4]);
+            for b in 4..8 {
+                let (actual, loads) = run(&[first, &[copy(b)], &second[..2]].concat());
+                assert_eq!(actual, expected, "B register {b}, single {single}");
+                assert_eq!(loads, reused_loads + 1);
+            }
+            // The full matrix, swapped columns, and a padded single
+            // group all have different B inputs even with unchanged words.
+            for next in [vec![hmma(28, 6, 8), hmma(32, 4, 12)], vec![hmma(28, 4, 8)]] {
+                let (actual, loads) = run(&[first, &next].concat());
+                let (reference, reloads) = run(&[first, &[copy(4)], &next].concat());
+                assert_eq!(actual, reference);
+                assert_eq!(loads, reloads);
+            }
+            // K=8 uses only the first word per group. K=16 must
+            // reload the second word even when no register changed.
+            let narrow = |insn: u128| insn & !(1 << 75);
+            let left = narrow(hmma(16, 4, 8));
+            let right = narrow(hmma(28, 4, 8));
+            let (actual, loads) = run(&[left, copy(5), right]);
+            let (reference, reloads) = run(&[left, copy(4), right]);
+            assert_eq!(actual, reference);
+            assert_eq!(loads + 1, reloads);
+            let (actual, loads) = run(&[left, hmma(28, 4, 8)]);
+            let (reference, reloads) = run(&[left, copy(4), hmma(28, 4, 8)]);
+            assert_eq!(actual, reference);
+            assert_eq!(loads, reloads);
+
+            // The result overwrites a B source. Keying on versions
+            // after the result write would incorrectly reuse stale B.
+            let overwrite = [hmma(4, 4, 8), hmma(20, 6, 12)];
+            let (actual, loads) = run(&[&overwrite[..], &second[..2]].concat());
+            let (reference, reloads) = run(&[&overwrite[..], &[copy(4)], &second[..2]].concat());
+            assert_eq!(actual, reference);
+            assert_eq!(loads, reloads);
 
             // Overlapping destinations leave the second product's words in
             // the shared registers. The following pair reads those words.
