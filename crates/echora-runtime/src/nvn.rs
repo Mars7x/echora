@@ -1290,16 +1290,18 @@ fn replace_snapshot(
 ) -> bool {
     use std::collections::hash_map::Entry;
     match state.entry(key) {
-        Entry::Occupied(mut entry) if entry.get().states.ptr_eq(&command.states) => {
+        Entry::Occupied(mut entry) => {
             let previous = entry.get_mut();
             previous.name = command.name;
             previous.x = command.x;
             previous.v = command.v;
-            previous.captured.clone_from(&command.captured);
-            return false;
-        }
-        Entry::Occupied(mut entry) => {
-            entry.insert(command.clone());
+            if !previous.captured.is_empty() || !command.captured.is_empty() {
+                previous.captured.clone_from(&command.captured);
+            }
+            if previous.states.ptr_eq(&command.states) {
+                return false;
+            }
+            previous.states = command.states.clone();
         }
         Entry::Vacant(entry) => {
             entry.insert(command.clone());
@@ -16188,6 +16190,61 @@ mod tests {
         assert!(nvn.run_queue(1, &mut guest, true).unwrap());
         assert!(nvn.pending[&1].is_empty());
         assert!(read_shared(&nvn.registry).signaled.contains_key(&sync));
+    }
+
+    #[test]
+    fn replay_applies_state_changes_one_budget_unit_at_a_time() {
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut nvn = Nvn::default();
+        let names = [
+            "nvnCommandBufferBindVertexStreamState",
+            "nvnCommandBufferBindColorState",
+            "nvnCommandBufferBindVertexStreamState",
+            "nvnCommandBufferBindColorState",
+        ];
+        let commands = std::sync::Arc::new(
+            names
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| Command {
+                    name,
+                    x: [i as u64; 8],
+                    v: [10 + i as u64; 8],
+                    captured: if i < 2 { vec![42] } else { Vec::new() },
+                    states: vec![BTreeMap::new()].into(),
+                })
+                .collect::<Vec<_>>(),
+        );
+        nvn.pending
+            .entry(1)
+            .or_default()
+            .push_back(QueueItem::List {
+                commands: commands.clone(),
+                next: 0,
+                descriptor_epoch: 5,
+                submission: 1,
+            });
+        for (i, command) in commands.iter().enumerate() {
+            nvn.replay_budget = Some(ReplayBudget::new(1, false));
+            nvn.pump_queues(&mut guest).unwrap();
+            let key = without_prefix(command.name, "nvnCommandBuffer");
+            let saved = &nvn.render.state[key];
+            assert_eq!(
+                (saved.name, saved.x, saved.v),
+                (command.name, command.x, command.v)
+            );
+            assert_eq!(saved.captured, command.captured);
+            assert!(saved.states.ptr_eq(&command.states));
+            assert_eq!(nvn.render.descriptor_epoch, Some(5));
+            assert_eq!(nvn.replay_paused(), i + 1 != commands.len());
+        }
+        assert!(nvn.pending.is_empty());
     }
 
     #[test]

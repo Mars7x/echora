@@ -2440,6 +2440,90 @@ regression. The measurements exclude drawing and waiting for replay.
 They cannot establish how much time the saved routes spend waiting
 for memory pool finalization after this change.
 
+### Routing state changes during queue replay
+
+We compared three cumulative changes against the original replay loop.
+The first classified single slots, scissor, vertex layout and raster
+state together before the checks for queue waits and nested commands.
+The second updated existing command entries in place, including the
+argument arrays and any captured words. It retained the snapshot when
+the allocation matched. The third handled array bindings and ordinary
+program binds before the general draw and memory checks. Deferred arrays
+still resolve GPU writes before reading any handles. Program binds with
+work logging enabled still go through the logger.
+
+We ran the [queue](development.md#timing-queued-bindings) and
+[state](development.md#timing-recorded-graphics-state) benchmarks on
+CPU 4. Each trial had two warmup and 16 measured process pairs in
+alternating order. We optimized the runtime and GPU crates at level
+3 with debug assertions off. Percentages are median paired reductions
+in time per command against each trial's own control. The last three
+columns give median ns/command and wins for the third comparison.
+
+| Batch | Routing | With in-place update | With early binds | Control ns | Third trial ns | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mixed bindings | 1.04% | 1.38% | 1.87% | 12.94 | 12.66 | 15 |
+| With program changes | 1.21% | 0.99% | 2.71% | 13.49 | 13.18 | 16 |
+| With vertex bindings | 4.36% | 4.21% | 4.36% | 12.73 | 12.15 | 16 |
+| Changing packed raster states | 1.03% | 9.80% | 10.94% | 40.05 | 35.66 | 15 |
+| Fresh snapshot each bind | 2.61% | 12.49% | 12.93% | 41.42 | 36.09 | 16 |
+| Same snapshot twice | 2.33% | 8.96% | 8.91% | 36.37 | 33.14 | 15 |
+| Same snapshot throughout | 3.81% | 4.66% | 4.71% | 29.56 | 28.19 | 16 |
+
+The third trial also reduced median time for deferred texture arrays
+of 1, 4, 8, 16 and 32 handles from 42, 42.5, 46, 54 and 69 ns to
+30, 32, 36, 44 and 58 ns respectively. Each size improved in all 16
+pairs. This test uses guest memory without pending GPU writes.
+
+The combined trial used 100 items per submission and the same six
+translated libraries and shared guest library as the control built
+from `e5cf3fce`. Reusing the same host profile produced 152 control
+flow mismatches in the control and 153 in the trial. The table shows
+control → trial in both run orders.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Second | 36.196 → 35.503 | 37.397 → 37.868 | 21.035 → 21.520 |
+| Forest | First | 36.096 → 35.048 | 37.167 → 38.127 | 20.848 → 21.539 |
+| Room | First | 38.281 → 37.675 | 30.658 → 31.649 | 13.615 → 14.110 |
+| Room | Second | 37.860 → 37.937 | 31.565 → 31.528 | 14.174 → 14.576 |
+
+Despite the faster isolated bindings, replay took 0.402–0.691 ms
+longer per frame in all four comparisons. The trial issued fewer
+draws than its control in each pair. We dropped the routing changes.
+
+### Updating recorded state entries in place
+
+We kept the existing command routing and isolated the update to
+`replace_snapshot`. For an occupied vertex or raster binding, replay
+now writes the latest arguments into the existing command and replaces
+only the snapshot if its allocation changed. A previous nonempty
+capture is still cleared when the new command has no captured words.
+The render state remains local to the queue.
+
+Using the same CPU and benchmark protocol, changing packed states fell
+from 40.03 to 37.27 ns/command (16 faster pairs). Fresh snapshots fell
+from 41.23 to 38.27 ns (15), two uses per snapshot from 36.43 to 34.72 ns
+(15) and constant snapshots from 29.55 to 29.26 ns (13). The three
+mixed workloads changed by less than 0.1 ns in either direction.
+
+We repeated gameplay against the same control with 153 profile control
+flow mismatches in the trial. Values show control → in-place update.
+
+| Route | Update ran | FPS | p95 ms | Replay ms/frame | Draws |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | First | 35.959 → 36.750 | 38.763 → 37.038 | 21.128 → 20.402 | 1,122,918 → 1,101,679 |
+| Forest | Second | 36.434 → 36.099 | 37.097 → 39.382 | 20.695 → 21.097 | 1,095,442 → 1,113,372 |
+| Room | Second | 38.212 → 38.174 | 30.863 → 31.070 | 13.665 → 13.606 | 1,372,286 → 1,373,889 |
+| Room | First | 38.299 → 39.146 | 30.805 → 30.363 | 13.781 → 13.553 | 1,374,837 → 1,355,011 |
+
+The first run of each pair had higher FPS and fewer draws. We kept
+the small update for the repeatable reduction in CPU time on changing
+snapshots. These runs do not establish a gameplay FPS gain. Across
+both experiments all 19,200 intervals exceeded 16.667 ms. Checkpoint
+hashes matched and the reports showed no skipped GPU operations, stale
+submissions, sync timeouts or double dispatches.
+
 ### Reusing decoded raster settings
 
 On the first room control above, 1,523 of 1,604 memory pool
