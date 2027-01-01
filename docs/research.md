@@ -7921,6 +7921,39 @@ intervals exceeded 16.667 ms. Both saves retained their hashes. There
 were no double dispatches, skipped GPU operations, stale submissions
 or sync timeouts.
 
+### Refreshing host feedback after the draw binding changes
+
+At `10190fdd` the compiler reported 207 control-flow mismatches with
+the previous host profile. We collected one new profile per route
+and merged both with the Rust toolchain's LLVM tools. Those training
+runs are excluded below. Applying the new profile produced no
+warnings. The source, six translated bundles, guest library and
+100-item submission limit matched across builds. This compares
+host feedback on its own training routes. The installed runner
+uses different guest libraries and stayed unchanged.
+
+Each row shows previous → fresh feedback. The fresh runner went
+first in forest A and room B. Times are ms/frame for replay and
+milliseconds for the 95th percentile of present intervals.
+
+| Route | Replay | FPS | p95 |
+| --- | ---: | ---: | ---: |
+| Forest A | 21.579 → 20.674 | 35.177 → 36.386 | 38.122 → 37.270 |
+| Room A | 14.173 → 14.119 | 36.759 → 37.190 | 31.842 → 31.800 |
+| Forest B | 21.755 → 21.079 | 34.927 → 35.768 | 38.805 → 37.413 |
+| Room B | 14.499 → 13.993 | 37.373 → 37.143 | 31.270 → 31.637 |
+
+Replay time fell in all four pairs. Forest FPS improved by 2.4–3.4%.
+The room changed by less than 1.2% in either direction. Forest B
+with fresh feedback compiled two programs from SPIR-V in 199 ms
+and had the longest frame at 228.894 ms. All other measured windows
+used cached programs throughout.
+
+All 9,600 comparison intervals exceeded 16.667 ms. Both checkpoint
+hashes matched. The two training runs and eight comparison runs
+reported no skipped GPU operations, stale submissions, sync timeouts
+or double dispatches.
+
 ### Reading command arguments ahead of replay
 
 The x86-64 runner stored each command in 176 bytes. The direct binding

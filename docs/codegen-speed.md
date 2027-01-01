@@ -2665,7 +2665,11 @@ When comparing edits to hot functions, check the build log for LLVM
 control-flow mismatch warnings. In a [texture binding trial](research.md#copying-cached-texture-bindings-into-the-draw)
 the old profile matched the baseline draw function but missed the
 edited one. Collect separate profiles on the same routes for each
-revision and compare the applied builds in both orders.
+revision and compare the applied builds in both orders. A
+[comparison of two profiles on the same source](research.md#refreshing-host-feedback-after-the-draw-binding-changes)
+found repeatable forest gains and mixed room results. Keep the
+translated libraries fixed and record shader compilations inside
+each measured window.
 
 On a Linux x86-64 test, a profile from the saved forest route changed
 throughput over presents 3,800–4,600 from 10.68 to 11.91 FPS. The 95th
