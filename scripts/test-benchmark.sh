@@ -78,6 +78,9 @@ with open("synthetic report.json", "w") as f:
             "stat: draw microseconds": 12_345,
             "stat: draw ns binding textures": 1_600_000_000,
             "stat: renderer ns commands": 800_000_000,
+            "stat: replay uniform checks": 2_000_000,
+            "stat: replay uniform program ns": 1_200_000_000,
+            "stat: replay uniform dependencies ns": 400_000_000,
             "stat: replay deferred mapped uniform reads": 1817,
             "stat: replay thread us": 34_500_000,
             "stat: replay thread pieces": 279_328,
@@ -221,6 +224,8 @@ grep -Fxq 'Texture bindings per frame 1,125.00 hits, 125.00 misses (90.0% hit ra
 test "$(grep -c 'thread 42 execution' output)" = 1
 if grep -q '^Main guest thread' output; then exit 1; fi
 grep -Fxq 'Draw phase binding textures 1.000 ms/frame' output
+grep -Fxq 'Replay uniform program 2,000,000 checks at 600.0 ns/check, 0.750 ms/frame' output
+grep -Fxq 'Replay uniform dependencies 2,000,000 checks at 200.0 ns/check, 0.250 ms/frame' output
 grep -Fxq 'Renderer phase commands 0.500 ms/frame' output
 grep -Fxq 'Submission slot reuse 1.803 s over the measured window' output
 grep -Fxq 'Slot reuse breakdown 0.000 s submitter, 1.690 s fence, 0.113 s other' output

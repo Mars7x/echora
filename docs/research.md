@@ -7618,6 +7618,113 @@ matched. No run recorded skipped GPU operations, stale submissions,
 sync timeouts or duplicate dispatches. Writing each trace produced a
 long frame, so these runs are unsuitable for comparing frame rates.
 
+### Looking up programs after shader validation
+
+A vertex/fragment program can reach the [four-slot cache](#keeping-four-program-variants-per-shader-pair)
+after two translation lookups, three scans of vertex descriptors
+and another classification of fragment outputs. During submission
+replay we tried looking up the stage pair as soon as both shader
+windows had passed the existing code checks.
+
+The new index uses both code keys, the 32 generic input types and
+the eight fragment output types. It covers initial vertex and
+fragment translations only. The vertex translation determines the
+fragment binding base and previous stores. The runtime still compares
+the selected vertex formats and both stage arguments. Mesh draws,
+specialized translations, native pointer stages, shader dumps and
+calls outside submission replay keep their existing paths. A miss
+uses the full lookup. A retry that changes the shader key cannot
+populate the original request. Both tables clear together.
+
+We compared the trained `05f05b2a` control and trial on warm shaders
+at 100 items per submission. Both applied feedback from both routes
+without warnings. The six translated libraries and guest library
+matched by hash. Values show control → trial.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame | µs/draw |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 36.883 → 37.254 | 37.901 → 35.077 | 20.539 → 20.225 | 8.323 → 8.341 |
+| Forest | First | 36.660 → 36.575 | 36.443 → 39.928 | 20.562 → 20.304 | 8.484 → 8.331 |
+| Room | First | 38.516 → 38.000 | 30.718 → 31.156 | 13.613 → 13.098 | 8.360 → 8.169 |
+| Room | Second | 38.241 → 38.095 | 30.861 → 30.962 | 13.423 → 13.392 | 8.338 → 8.299 |
+
+Replay took less time in all four pairs. FPS fell in three, including
+both room comparisons. The forest p95 moved in opposite directions.
+With `ECHORA_GPU_TIME=1` in four separate runs the draw program timer
+fell from 0.1730 to 0.1723 ms/frame in the forest and from 0.0919 to
+0.0894 in the room. That timer excludes the earlier program lookup
+that checks for pending GPU writes to uniforms.
+
+We therefore timed the resolution function directly on misses in
+the first program memo. In a private build we chose the path on each
+call using the high bit of a deterministic pseudorandom sequence.
+After timing an early hit we also ran the full translation lookups
+and checked that both paths returned the same shared object. Each
+path included stage selection and guest code validation. Both paths
+shared the caches. The extra checks could warm them for later calls.
+The build reused the trial feedback with one control-flow mismatch.
+The table shows mean ns per successful resolution.
+
+| Route | Caller | Full calls | Early calls | Full ns | Early ns |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Uniform dependency | 213,723 | 214,158 | 1,990 | 1,825 |
+| Forest | Draw | 5,534 | 5,688 | 4,136 | 2,451 |
+| Room | Uniform dependency | 294,581 | 295,579 | 1,990 | 1,788 |
+| Room | Draw | 1,787 | 1,781 | 2,865 | 2,388 |
+
+The early path hit on 219,009 of 219,846 forest requests and 296,115
+of 297,360 room requests. All 515,124 hits matched. Over 97% of
+these resolutions ran during the uniform dependency check on each
+route. The draw timer alone misses most of the work.
+
+We repeated both orders with the same executables, starting with the
+room. One forest control built two shaders from SPIR-V in 67 ms
+(36.501 FPS against 36.682 for the trial). We repeated that pair
+in the same order with warm caches. The table uses the warm repeat.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame | µs/draw |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Room | First | 38.397 → 38.013 | 30.696 → 31.229 | 13.540 → 13.268 | 8.376 → 8.217 |
+| Forest | Second | 36.653 → 36.566 | 36.447 → 39.282 | 20.722 → 20.574 | 8.500 → 8.220 |
+| Room | Second | 38.337 → 38.233 | 30.766 → 31.034 | 13.460 → 13.352 | 8.285 → 8.297 |
+| Forest | First | 36.794 → 37.192 | 36.497 → 36.653 | 20.684 → 19.946 | 8.521 → 8.214 |
+
+Across the eight warm pairs replay time fell every time. The forest
+split two wins and two losses. The room lost 0.104–0.516 FPS in all
+four pairs and its p95 rose in all four. Room waits for GPU markers
+before mapped reads grew by 0.085–0.401 ms/frame. The waits can
+overlap other work. They do not establish why the frames took longer.
+We dropped the early lookup and added timing at the dependency check.
+
+### Timing uniform checks before a draw
+
+With the original lookup restored we measured [both parts of the
+uniform check](development.md#timing-uniform-checks-before-a-draw)
+over the full forest and room windows. The runner reused the
+`05f05b2a` profile with one control-flow mismatch. Times are ms per
+present interval with profiling overhead. The last column comes from
+the existing timer inside draw recording.
+
+| Route | Checks | Program before draw | Uniform dependencies | Program inside draw |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 1,059,679 | 1.547 | 0.987 | 0.184 |
+| Room | 1,346,519 | 1.063 | 0.682 | 0.097 |
+
+These counts include mesh draws, first memo hits and retries.
+Program lookup before the draw took over eight times the time
+inside the draw on both routes. In particular, checking which
+writes affect uniforms remains a separate cost even on a program
+cache hit. The raw nanosecond totals reproduced all four new timings
+and their per-check averages. Neither the counters nor the summary
+lines appeared with timing disabled. The two untimed runs averaged
+36.238 and 38.545 FPS respectively.
+
+Across the 16 warm gameplay runs, two runs in the pair with shader
+compilation, four draw timing runs, two split-path runs and four
+uniform timing checks, all 32,800 intervals exceeded 16.667 ms.
+Both checkpoint hashes matched. No run reported skipped GPU work,
+stale submissions, sync timeouts or concurrent double dispatches.
+
 ### Reusing resolved graphics programs
 
 After a present, shader flush or change of vertex attributes the

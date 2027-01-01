@@ -9943,6 +9943,9 @@ impl Nvn {
             {
                 return Ok(None);
             }
+            // A pending GPU write can move program resolution ahead of
+            // the draw timer. Count retries here, outside the draw phases.
+            let start = draw_phase_timing().then(std::time::Instant::now);
             let program = if command.name.contains("DrawMeshTasks") {
                 self.bound_mesh_program(core)
             } else {
@@ -9952,10 +9955,22 @@ impl Nvn {
             let Ok(program) = program else {
                 return Ok(None);
             };
-            (
-                self.uniform_write_serial(&program.stages)?,
-                "stat: replay deferred mapped uniform reads",
-            )
+            let check = start.map(|start| (start, std::time::Instant::now()));
+            let serial = self.uniform_write_serial(&program.stages)?;
+            if let Some((start, resolved)) = check {
+                let uniforms = resolved.elapsed();
+                let backend = self.gpu.as_mut().unwrap();
+                backend.stat("stat: replay uniform checks", 1);
+                backend.stat(
+                    "stat: replay uniform program ns",
+                    (resolved - start).as_nanos() as u64,
+                );
+                backend.stat(
+                    "stat: replay uniform dependencies ns",
+                    uniforms.as_nanos() as u64,
+                );
+            }
+            (serial, "stat: replay deferred mapped uniform reads")
         };
         let backend = self.gpu.as_mut().unwrap();
         if serial <= backend.renderer.completed_serial() {

@@ -855,6 +855,27 @@ Use the default settings for both reuse switches. The benchmark reports bytes im
 bytes restored across pool releases. These count mapped spans, including repeated
 uses of the same pages. They do not measure data transfer volume.
 
+## Timing uniform checks before a draw
+
+Run either gameplay preset with `ECHORA_GPU_TIME=1`. The benchmark
+prints two [replay timings](research.md#timing-uniform-checks-before-a-draw)
+when a pending GPU write prompted replay to check a draw's uniforms.
+
+- `Replay uniform program` measures program lookup, including vertex
+  layout selection for non-mesh draws.
+- `Replay uniform dependencies` measures the search for the latest
+  GPU write affecting the bound uniform ranges.
+
+Both cover completed checks, including repeated checks when replay
+resumes. They exclude submission and waiting. The report stores
+`stat: replay uniform checks` and the totals in
+`stat: replay uniform program ns` and
+`stat: replay uniform dependencies ns`. The benchmark divides each
+total by the check count for ns/check and by the number of present
+intervals and one million for ms/frame. These times are inside GPU
+replay and outside the draw timer. A timeline also enables them.
+Leave both timing options off for FPS comparisons.
+
 ## Timing graphics program allocations
 
 Use the [queued binding command](#timing-queued-bindings) with

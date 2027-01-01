@@ -211,6 +211,13 @@ if draws and draw_time is not None:
         phases = [(ns, key[len(prefix):]) for key, ns in notes.items() if key.startswith(prefix)]
         for ns, phase in sorted(phases, reverse=True):
             print(f"{label} phase {phase} {ns / intervals / 1e6:.3f} ms/frame")
+checks = notes.get("stat: replay uniform checks", 0)
+if checks:
+    for phase in ("program", "dependencies"):
+        ns = notes.get(f"stat: replay uniform {phase} ns")
+        if ns is not None:
+            print(f"Replay uniform {phase} {checks:,} checks at {ns / checks:.1f} ns/check, "
+                  f"{ns / intervals / 1e6:.3f} ms/frame")
 replay = notes.get("stat: replay thread us")
 if replay is not None:
     print(f"GPU replay {replay / intervals / 1000:.3f} ms/frame (60 Hz budget {1000 / 60:.3f} ms)")
