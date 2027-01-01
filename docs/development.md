@@ -1211,14 +1211,18 @@ Each row gives the memory mode, texture size in bytes and median ns
 per check over nine batches. The `true` rows keep the 64 MiB
 rotation with 2,048 checks per batch. The `wide` rows visit 4,096
 different starting pages in a 256 MiB mapping, cycling through all
-64 offsets within a cache line. Both modes include 256 KiB and
-512 KiB textures, both AVX2 paths and the fallback one byte above
-16 MiB. The `false` rows use checked memory with the second half
+64 offsets within a cache line. Both modes include 48 KiB and
+72 KiB to bracket the [AVX2 prefetch threshold](research.md#skipping-prefetch-on-short-texture-strides),
+256 KiB and 512 KiB textures, and the fallback one byte above
+16 MiB. On x86-64 with AVX2 the contiguous gather prefetches
+16 reads ahead only for storage larger than 64 KiB through 1 MiB.
+The `false` rows use checked memory with the second half
 missing. The benchmark allocates the mapping once per run.
 
 The reference test compares unaligned reads through the last byte
 of the mapping on both sides of the 16 MiB boundary. It checks all
-64 offsets for six sizes from 16,385 bytes through 16 MiB. Guest
+64 offsets for eight sizes from 16,385 bytes through 16 MiB,
+including 65,535, 65,536 and 65,537 bytes. Guest
 addresses can be unaligned even with an [aligned scratch buffer](research.md#aligning-the-texture-sample-buffer).
 Compare both rotations and check gameplay before adopting a change.
 [Hashing during the read](research.md#hashing-live-texture-samples-during-the-read)
@@ -1651,7 +1655,7 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 46 examples
+The common runtime and translator contain the following 47 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
@@ -1663,7 +1667,7 @@ memory layout. Only one title supplied the gameplay measurements.
 | SIMD | [Compare four 32-bit lanes together](research.md#comparing-four-32-bit-lanes-together), [process unary operations and widening adds](research.md#integer-vector-operations-on-words), [replicate loaded elements](research.md#replicating-loaded-elements-across-vector-lanes), [transfer consecutive registers and interleaved elements](research.md#transferring-multiple-vector-registers) | Integer comparisons, bit operations, ADDW, LD1R–LD4R, LD1–LD4 or ST1–ST4 through shared vector helpers |
 | Translation | [Recognize byte comparisons with separate sign branches](research.md#byte-comparisons-with-separate-sign-branches) | The guest compiler emits the matching instruction sequence |
 | NVN recording and replay | [Streamline nested calls](research.md#replaying-single-handles-and-prefetching-sibling-commands), [separate command recording from object calls](research.md#separating-command-recording-from-object-calls), [read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place), [replay packed raster state](research.md#replaying-packed-raster-state-directly), [update state entries in place](research.md#updating-recorded-state-entries-in-place), [reuse captured blend colors](research.md#reusing-blend-color-storage), [separate live lookups from archive restores](research.md#separating-live-command-list-lookups-from-archive-restores) | Large command batches, short recordings, nested calls, repeated list handles or frequent vertex and raster state changes |
-| Draw setup | [Reuse index bindings across offsets](research.md#reusing-index-bindings-across-offsets), [share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [reuse resolved graphics programs](research.md#reusing-resolved-graphics-programs), [index texture descriptors in blocks](research.md#indexing-texture-descriptors-in-blocks), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [read flags from live texture pools](research.md#looking-up-texture-pool-flags), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Multiple slices of one index buffer, repeated vertex layouts, translated stage pairs or texture sampling |
+| Draw setup | [Skip short-stride prefetch on AVX2](research.md#skipping-prefetch-on-short-texture-strides), [reuse index bindings across offsets](research.md#reusing-index-bindings-across-offsets), [share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [reuse resolved graphics programs](research.md#reusing-resolved-graphics-programs), [index texture descriptors in blocks](research.md#indexing-texture-descriptors-in-blocks), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [read flags from live texture pools](research.md#looking-up-texture-pool-flags), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Multiple slices of one index buffer, repeated vertex layouts, translated stage pairs or texture sampling |
 | GPU submissions | [Adjust the batch limit](research.md#adaptive-vulkan-batching) and [submit uniform writes earlier](research.md#submitting-bounded-uniform-writes-earlier) (both opt-in) | Long sequences of draws that fill batches or compute writes followed by CPU reads |
 | GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait), [reuse unchanged guest uniforms](research.md#reusing-short-guest-uniforms), [inline visibility report lookups](research.md#inlining-the-visibility-history-lookup), [recheck the last resident pool](research.md#rechecking-the-last-resident-memory-pool), [check packed imports earlier](research.md#checking-packed-imports-before-a-long-reverse-scan) | Repeated pool accesses, packed imports, live DMA-BUF pages, overlapping submissions, short GPU uniforms, repeated nonempty guest uniforms in a CPU-cached ring or visibility report reads |
 | Vulkan synchronization | [Reuse dispatch barriers](research.md#sharing-full-barriers-across-compute-dispatches) | Consecutive compute work or a full barrier next to a dispatch |

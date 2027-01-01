@@ -10975,6 +10975,51 @@ starting pages in 256 MiB. At 2 MiB it rose from 1,590 to 3,734 ns.
 Both the working set and the address sequence change between modes.
 Use the same mode and CPU when comparing implementations.
 
+### Skipping prefetch on short texture strides
+
+On x86-64 with AVX2, the shared contiguous texture sampler now issues
+software prefetch hints only above 64 KiB through 1 MiB of raw storage.
+It still reads the same 256 evenly spaced 64-byte chunks and uses the
+same readability mask and XXH3 hash. The cutoff depends on storage
+size alone. We measured one host and one game.
+
+We first randomized the prefetch distance per check across both routes.
+With hints disabled, checks above 16 KiB through 64 KiB took 2,292 ns
+in the forest and 2,189 ns in the room, compared with 2,452 and 2,449 ns
+at the original lead of 16 reads. Above 256 KiB through 1 MiB the
+16-read lead saved 334 and 287 ns respectively. A second probe used a
+new seed and split checks evenly in expectation between those two paths.
+Ordinary reads won in all six 8 KiB bins through 64 KiB on both routes.
+Prefetch won in the next three through 88 KiB. These mixed runs shared
+cache state and included selection overhead. Reusing the old profile
+produced 299 and 246 profile mismatch warnings in the two probe builds.
+
+A standalone comparison on CPU 4 matched hashes for ten sizes at all
+64 alignments. At 48 KiB, omitting hints won all 16 alternating pairs
+in each rotation. Median gather and hash time fell from 804 to 782 ns
+in 64 MiB and from 1,435 to 1,316 ns in 256 MiB. At 72 KiB it rose
+from 789 to 793 ns and from 1,473 to 1,496 ns respectively.
+
+We trained the release build on both routes with no profile warnings.
+Each pair below compares b0d064d0 with the new build using adaptive
+submission. The second pair per route reverses execution order.
+Check times cover storage above 16 KiB through 64 KiB.
+
+| Route and pair | µs/check | ms/frame in bucket | FPS | p95 frame ms |
+| --- | ---: | ---: | ---: | ---: |
+| Forest 1 | 2.457 → 2.273 | 0.2331 → 0.2105 | 36.662 → 37.014 | 37.275 → 37.209 |
+| Forest 2 | 2.412 → 2.235 | 0.2294 → 0.2171 | 36.732 → 36.765 | 37.374 → 36.694 |
+| Room 1 | 2.376 → 2.201 | 0.1782 → 0.1673 | 39.176 → 39.295 | 29.806 → 29.733 |
+| Room 2 | 2.398 → 2.200 | 0.1799 → 0.1654 | 38.560 → 39.247 | 30.338 → 30.220 |
+
+We kept the change for the repeatable reduction in check time. The
+11–23 µs saved per frame explain little of the larger FPS swings.
+Replay time rose in three pairs and all 9,600 intervals exceeded
+16.67 ms. The eight runs recorded no skipped GPU operations, stale
+submissions, sync timeouts, double dispatches or SPIR-V builds. Both
+save hashes and all seven guest and translated library hashes matched.
+The installed runner stayed unchanged.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

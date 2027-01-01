@@ -16136,7 +16136,9 @@ pub(super) fn texture_sample(
                 // scratch, and the host supports AVX2.
                 #[allow(unsafe_code)]
                 unsafe {
-                    if length <= 1 << 20 {
+                    // Short strides were faster without software prefetch
+                    // on both measured routes. Only the hints change.
+                    if length > 64 << 10 && length <= 1 << 20 {
                         gather_texture_sample::<true>(ptr, length, data);
                     } else {
                         gather_texture_sample::<false>(ptr, length, data);
@@ -16197,8 +16199,8 @@ fn partial_texture_sample(
     (seed ^ hash_bytes(&data[..length])).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
-/// Gather the same 256 chunks as sample_into. For strides up to about
-/// one page, prefetch both ends of each unaligned chunk 16 reads ahead.
+/// Gather the same 256 chunks as sample_into. For strides between
+/// roughly 256 bytes and one page, prefetch both ends 16 reads ahead.
 ///
 /// # Safety
 /// The caller supplies a readable span of 16 KiB to 16 MiB disjoint from
@@ -24684,7 +24686,9 @@ mod pool_tests {
                 &[
                     4096,
                     16384,
+                    49152,
                     65536,
+                    73728,
                     131072,
                     256 << 10,
                     512 << 10,
@@ -24867,7 +24871,17 @@ mod pool_tests {
         ]
         .into_iter()
         .chain((0..64).flat_map(|offset| {
-            [16385, 65536, 131075, 256 << 10, 1048577, 16 << 20].map(|size| (base + offset, size))
+            [
+                16385,
+                65535,
+                65536,
+                65537,
+                131075,
+                256 << 10,
+                1048577,
+                16 << 20,
+            ]
+            .map(|size| (base + offset, size))
         })) {
             let expected = super::sample_chunks(seed, start, length, |address, bytes| {
                 core.memory.read(address, bytes).is_ok()
