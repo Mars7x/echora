@@ -6007,6 +6007,71 @@ all 15,200 intervals exceeded 16.667 ms. Neither checkpoint changed.
 No run skipped GPU work, submitted stale lists, timed out on a sync
 or recorded a double dispatch.
 
+### Direct page lookups for floating-point atomic additions
+
+Two compute programs in the [page cache experiment](#caching-zero-page-table-entries)
+perform four and one global FP32 atomic additions respectively. We tried
+bypassing the last-page cache in straight-line code. In the warmed
+comparison, exclusive compute time fell from 5.982 to 5.139 ms/frame in
+the forest and from 6.079 to 5.125 in the room. Those two programs
+accounted for nearly all the savings. A matrix dispatch got slower by
+0.039 and 0.021 ms/frame respectively. The initial trials compiled
+62 forest and ten room programs. Even the forest repeat compiled three.
+
+The narrower change uses a direct page table lookup just for global
+FP32 atomic adds, including operations that discard the old value.
+It leaves the last page available to surrounding loads. This removes
+a dependency on the preceding lookup. We have not established why the
+driver executes these particular additions faster. No game, shader
+identifier or GPU model selects this path.
+
+We timed both paths in one private executable on RADV with a limit
+of 100 items per submission. Both used the same translated libraries
+and host profile. Each program below ran once per frame. No program
+compiled from SPIR-V in these four measured windows. Values are
+exclusive GPU ms/frame, control → direct lookup.
+
+| Route | Four adds | One add | All compute | All items |
+| --- | ---: | ---: | ---: | ---: |
+| Forest 3800–4600 | 0.774 → 0.057 | 0.199 → 0.018 | 6.005 → 5.230 | 17.318 → 16.955 |
+| Room 4000–5600 | 0.868 → 0.064 | 0.224 → 0.020 | 6.089 → 5.073 | 15.328 → 14.351 |
+
+All 77 modules captured in a room frame passed Vulkan 1.3 validation.
+Of 75 with keys matching the earlier capture, five changed, saving
+4,376 bytes. The broad experiment changed 48. The five retained all
+22 atomic additions, their scope and memory semantics, and the same
+sequence of physical pointer types and aligned accesses. The simulator
+checks 32 lanes' returned values, sums, neighboring bytes, misalignment,
+unmapped and out-of-range pages, and cache reuse across the additions.
+
+Two private Radeon tests used 96 workgroups per dispatch, alternating
+between two pages on a resident buffer and on a shared file. Both
+matched the expected sums and every surrounding byte.
+
+With GPU timestamps off, we reversed each pair for the second pass.
+The first forest run used direct lookup and the first room run used
+the control. All eight runs used cached programs throughout the window.
+
+| Route | Control FPS | Direct FPS | Control p95 ms | Direct p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Forest A | 35.575 | 35.945 | 37.602 | 41.098 |
+| Forest B | 36.259 | 35.318 | 36.764 | 43.900 |
+| Room A | 36.868 | 38.266 | 31.487 | 31.469 |
+| Room B | 36.666 | 38.312 | 31.885 | 30.670 |
+
+In the room, combined waits for mapped read markers and submissions
+fell from 5.509 to 3.992 and from 5.551 to 4.137 ms/frame. These
+waits can overlap other work. Both room pairs gained FPS. The forest
+had mixed averages and worse p95 in both pairs. Its replay worker
+still took 21.110 and 21.479 ms/frame with direct lookup. We kept the
+shared shader change for the lower compute cost on both routes and
+the repeatable room gain. The installed runner stayed unchanged.
+
+Across six broad trials, four narrow timing runs and eight ordinary
+runs, all 21,600 intervals exceeded 16.667 ms. Both checkpoint hashes
+passed. No runs recorded skipped GPU operations, stale submissions,
+sync timeouts or double dispatches.
+
 ### Direct forward jumps in split windows
 
 [Forward dispatch](codegen-speed.md#forward-dispatch-opt-in) on the 36

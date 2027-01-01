@@ -7510,6 +7510,94 @@ mod tests {
     }
 
     #[test]
+    fn float_adds_check_the_table_directly_between_cached_loads() {
+        use echora_shader_abi::PUSH_PAGE_TABLE_OFFSET;
+        let load = |d| {
+            word(&[
+                (0, 12, 0x381),
+                (16, 8, d),
+                (24, 8, 4),
+                (72, 1, 1),
+                (73, 3, 4),
+            ])
+        };
+        let add = |d, offset| {
+            word(&[
+                (0, 12, if d == 255 { 0x98e } else { 0x3a8 }),
+                (16, 8, d),
+                (24, 8, 4),
+                (32, 8, 6),
+                (40, 24, offset),
+                (72, 1, 1),
+                (73, 3, 3),
+            ])
+        };
+        let code = [
+            mov(4, 0x10000),
+            mov(5, 0),
+            mov(6, 1.5f32.to_bits()),
+            load(10),
+            add(2, 4),
+            add(255, 8),
+            add(3, 4094),
+            add(7, 4096),
+            add(9, 8192),
+            load(11),
+            EXIT,
+        ]
+        .map(decode);
+        let (shader, regs, _) =
+            translate_with_registers(&code, &Layout::workgroup([32, 1, 1])).unwrap();
+        assert_eq!(crate::spirv::tests::validate(&shader.spirv), None);
+        let (table, page) = (0x2000_0000u64, 0x3000_0000u64);
+        let mut push = vec![0; 128];
+        let at = PUSH_PAGE_TABLE_OFFSET as usize;
+        push[at..at + 8].copy_from_slice(&table.to_le_bytes());
+        push[at + 8..at + 12].copy_from_slice(&16u32.to_le_bytes());
+        push[at + 12..at + 16].copy_from_slice(&2u32.to_le_bytes());
+        let mut data = vec![0; 4100];
+        data[..4].copy_from_slice(&123u32.to_le_bytes());
+        data[4092..].fill(0x5a);
+        let mut inputs = Inputs {
+            workgroup_count: [1, 1, 1],
+            push,
+            memory: BTreeMap::from([
+                (table, [page, 0].map(u64::to_le_bytes).concat()),
+                (page, data.clone()),
+            ]),
+            ..Inputs::default()
+        };
+        let machine = Machine::new(&shader.spirv);
+        let report = machine.simulate(&inputs);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        for offset in [4, 8] {
+            data[offset..offset + 4].copy_from_slice(&48f32.to_le_bytes());
+        }
+        assert_eq!(report.memory[&page], data);
+        let mut old = Vec::new();
+        for lane in &report.invocations {
+            let reg = |r| lane[&regs[&r]][0] as u32;
+            assert_eq!((reg(10), reg(11)), (123, 123));
+            assert_eq!((reg(3), reg(7), reg(9)), (0, 0, 0));
+            old.push(reg(2));
+        }
+        old.sort_unstable();
+        assert_eq!(
+            old,
+            (0..32)
+                .map(|i| (i as f32 * 1.5).to_bits())
+                .collect::<Vec<_>>()
+        );
+        // A zero entry makes the table reads observable. The two loads
+        // share a lookup. Each aligned in-range addition reads its own.
+        inputs.memory.insert(table, vec![0; 16]);
+        let report = machine.simulate(&inputs);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.physical_reads, 32 * 4);
+        assert_eq!(report.memory, inputs.memory);
+    }
+
+    #[test]
     fn global_atomics_return_each_invocation_its_own_old_value() {
         use echora_shader_abi::{PAGE_SHIFT, PUSH_PAGE_TABLE_OFFSET};
         // R4:R5 = guest 0x10_0001_0000 (past 32 bits).

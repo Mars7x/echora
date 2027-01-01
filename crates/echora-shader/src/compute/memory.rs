@@ -68,6 +68,15 @@ pub(super) fn cached_accesses(
             .skip(block.start)
         {
             let address = match instruction.op {
+                // On RADV, global float additions were much faster without
+                // a dependency on the invocation's last page. Direct lookup
+                // retains the same bounds, mapping and alignment checks.
+                Op::Atomic {
+                    space: Space::Global,
+                    kind: 3,
+                    operation: 0,
+                    ..
+                } => continue,
                 Op::Load {
                     space: Space::Global,
                     address,
