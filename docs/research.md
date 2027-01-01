@@ -10031,6 +10031,46 @@ All 9,600 intervals exceeded 16.667 ms. Both checkpoints matched their
 hashes and no run reported double dispatches, skipped GPU operations,
 stale submissions or sync timeouts.
 
+### Hashing live texture samples during the read
+
+On x86-64 with AVX2 we tested folding each 64-byte stripe directly
+into XXH3-64 for contiguous live textures over 16 KiB through 16 MiB.
+The 256 stripes form 16 full blocks. The remaining 32 bytes are the
+all-readable mask. The final overlapping stripe uses the last 32
+bytes already loaded from the guest and the mask. This avoids writing
+and rereading 16,416 bytes of scratch per check. The sampled offsets,
+shape contribution and hash stay the same. Partial mappings, segmented
+textures, other sizes and other hosts keep their existing checks.
+
+We compared the fused and two-pass implementations over 64 offsets
+and ten sizes, then 4,096 pseudorandom sizes and offsets. All hashes
+matched. A standalone harness on CPU 4 rotated three variants through
+a 256 MiB buffer for 15 passes of 4,096 checks each. After three
+warmups the median 256 KiB check took 1,490 ns with scratch and
+1,168 ns with fusion and prefetch. Without prefetch the fused check
+took 1,934 ns. The 2 MiB check took 1,476, 1,142 and 2,242 ns
+respectively. The first gameplay trial therefore issued prefetches
+through 16 MiB.
+
+The first control, `05f05b2a`, predates the uniform and locked renderer
+timers. Across four warm pairs per route, mean µs/check fell from
+2.671 to 2.485 in the forest and 2.664 to 2.417 in the room. Mean
+FPS went from 36.537 to 36.544 and 38.848 to 38.690 respectively.
+We then trained a new control at `642c7180` with both timers. Rows
+show this control → trial. Replay and p95 are in ms/frame.
+
+| Route | Trial ran | µs/check | Replay | FPS | p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 2.834 → 2.473 | 20.920 → 20.436 | 36.344 → 37.118 | 40.563 → 35.968 |
+| Forest | First | 2.701 → 2.445 | 20.797 → 20.621 | 36.613 → 36.807 | 36.272 → 38.270 |
+| Room | First | 2.609 → 2.391 | 13.831 → 13.503 | 38.874 → 38.747 | 30.266 → 30.841 |
+| Room | Second | 2.633 → 2.494 | 14.051 → 14.109 | 38.663 → 38.113 | 30.617 → 30.629 |
+
+Both forest pairs improved FPS. In the room both lost FPS and p95
+rose. The last room trial recorded 1,505,547 draws against 1,382,405
+in its control. Draw time per call fell from 8.604 to 7.795 µs but
+the difference in work limits what the per-frame times can tell us.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear
