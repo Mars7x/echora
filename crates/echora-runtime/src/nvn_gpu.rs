@@ -24564,13 +24564,21 @@ mod pool_tests {
         let mut cpu = echora_guest::cpu::Cpu::default();
         let mut memory = Memory::new(1 << 39);
         let base = 0x10000;
-        let length = 1 << 26;
+        let length = 256 << 20;
         memory
             .map(base, length, READ | WRITE, STATE_NORMAL, "texture")
             .unwrap();
-        memory.write(base, &vec![0x55; length as usize]).unwrap();
+        let block = vec![0x55; 1 << 20];
+        for at in (base..base + length).step_by(block.len()) {
+            memory.write(at, &block).unwrap();
+        }
         let mut view = memory.view();
-        for live in [true, false] {
+        // Keep the original 64 MiB rotation and checked gap for comparison.
+        for (mode, live, iterations) in [
+            ("true", true, 2048u64),
+            ("wide", true, 4096),
+            ("false", false, 128),
+        ] {
             let core = Guest {
                 cpu: &mut cpu,
                 memory: if live {
@@ -24586,6 +24594,8 @@ mod pool_tests {
                     16384,
                     65536,
                     131072,
+                    256 << 10,
+                    512 << 10,
                     1 << 20,
                     2 << 20,
                     4 << 20,
@@ -24597,12 +24607,16 @@ mod pool_tests {
                 &[64, 4096, 16384][..]
             } {
                 let mut samples = [0; 9];
-                let iterations = if live { 2048 } else { 128 };
+                // Vary the starting page and visit all 64 cache-line offsets.
+                // Reserve the last partial page for the unaligned tail.
+                let pages = (length - size) / 4096;
                 for time in &mut samples {
                     let start = std::time::Instant::now();
                     for i in 0..iterations {
-                        let at = if live {
-                            base + 3 + i * 262144 % (length - size - 3)
+                        let at = if mode == "wide" {
+                            base + (i * 2_654_435_761 % pages) * 4096 + i % 64
+                        } else if live {
+                            base + 3 + i * 262144 % ((64 << 20) - size - 3)
                         } else {
                             base + length - size / 2
                         };
@@ -24618,7 +24632,7 @@ mod pool_tests {
                 }
                 samples.sort_unstable();
                 eprintln!(
-                    "sample-cost {live} {size} {}",
+                    "sample-cost {mode} {size} {}",
                     samples[4] / u128::from(iterations)
                 );
             }
@@ -24760,8 +24774,9 @@ mod pool_tests {
             (base + 4095, (16 << 20) + 1),
         ]
         .into_iter()
-        .chain((0..64).map(|offset| (base + offset, 256 << 10)))
-        {
+        .chain((0..64).flat_map(|offset| {
+            [16385, 65536, 131075, 256 << 10, 1048577, 16 << 20].map(|size| (base + offset, size))
+        })) {
             let expected = super::sample_chunks(seed, start, length, |address, bytes| {
                 core.memory.read(address, bytes).is_ok()
             });

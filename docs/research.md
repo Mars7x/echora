@@ -10071,6 +10071,34 @@ rose. The last room trial recorded 1,505,547 draws against 1,382,405
 in its control. Draw time per call fell from 8.604 to 7.795 µs but
 the difference in work limits what the per-frame times can tell us.
 
+We repeated the comparison with the original 1 MiB prefetch cutoff,
+still hashing directly for all eligible sizes. Both versions used
+the same `642c7180` control and the same 100-item submission limit.
+
+| Route | Trial ran | µs/check | Replay | FPS | p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Room | First | 2.664 → 2.624 | 13.601 → 13.930 | 38.517 → 38.124 | 30.531 → 31.177 |
+| Forest | Second | 2.644 → 2.544 | 21.002 → 20.847 | 36.214 → 36.378 | 40.057 → 41.560 |
+| Room | Second | 2.638 → 2.551 | 13.637 → 13.535 | 38.591 → 38.250 | 30.702 → 30.967 |
+| Forest | First | 2.616 → 2.526 | 20.624 → 20.649 | 36.673 → 36.455 | 37.398 → 38.344 |
+
+Both versions cut time per check in every pair. Across the eight
+room pairs, seven lost FPS and all eight increased p95. We kept the
+two-pass sampler and expanded the [reference test and benchmark](development.md#testing-texture-cache-checks).
+All releases applied compiler feedback without warnings and matched
+the seven guest and translated library hashes. No release compiled a
+shader from SPIR-V. All 38,400 release intervals exceeded 16.67 ms.
+All 32 comparison and six training runs passed the checks for skipped
+GPU operations, stale submissions, sync timeouts and double dispatches.
+Both save hashes matched.
+
+With the retained sampler we ran the expanded benchmark three times
+on CPU 4. The median of the three batch medians at 256 KiB rose
+from 1,355 ns in the 64 MiB rotation to 2,105 ns across 4,096
+starting pages in 256 MiB. At 2 MiB it rose from 1,590 to 3,734 ns.
+Both the working set and the address sequence change between modes.
+Use the same mode and CPU when comparing implementations.
+
 ### Moving eight-byte clears onto the Radeon
 
 We tested a Vulkan fill when a pending GPU read overlapped a clear

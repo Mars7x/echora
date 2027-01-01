@@ -1154,15 +1154,21 @@ cargo test --offline --locked \
 ```
 
 Each row gives the memory mode, texture size in bytes and median ns
-per check. The `true` rows rotate through fully mapped live memory.
-The live cases include both AVX2 paths and the fallback one byte above
-16 MiB. The reference test compares unaligned reads through the last
-byte of the mapping on both sides of this boundary. It also checks
-a 256 KiB texture starting at every byte offset in a 64-byte line.
-The [aligned scratch buffer](research.md#aligning-the-texture-sample-buffer)
-changes only the destination of the reads. Guest addresses can still
-be unaligned.
-The `false` rows use checked memory with the second half missing.
+per check over nine batches. The `true` rows keep the 64 MiB
+rotation with 2,048 checks per batch. The `wide` rows visit 4,096
+different starting pages in a 256 MiB mapping, cycling through all
+64 offsets within a cache line. Both modes include 256 KiB and
+512 KiB textures, both AVX2 paths and the fallback one byte above
+16 MiB. The `false` rows use checked memory with the second half
+missing. The benchmark allocates the mapping once per run.
+
+The reference test compares unaligned reads through the last byte
+of the mapping on both sides of the 16 MiB boundary. It checks all
+64 offsets for six sizes from 16,385 bytes through 16 MiB. Guest
+addresses can be unaligned even with an [aligned scratch buffer](research.md#aligning-the-texture-sample-buffer).
+Compare both rotations and check gameplay before adopting a change.
+[Hashing during the read](research.md#hashing-live-texture-samples-during-the-read)
+saved time per check but reduced room FPS in most comparisons.
 
 For a GPU replay, look under `nvn.gpu_notes` in the trial's
 `report.json`. The `stat: texture checks` and `stat: texture check
