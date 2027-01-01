@@ -6701,14 +6701,37 @@ impl Nvn {
                     if matches!(rest, "CallCommands" | "CopyCommands") {
                         // The called lists run next, in order, ahead of
                         // the rest of this one (their waits block too).
-                        // Only nested calls can grow the deque, invalidating
-                        // the borrowed command. Hold the caller across pushes.
-                        let caller = commands.clone();
-                        let command = &caller[*next - 1];
+                        // Pushing children can relocate the caller in the deque.
+                        // Keep a single handle on the stack, or pin the caller
+                        // while iterating a longer slice.
+                        let (single, caller);
+                        let handles = if let [handle] = command.captured.as_slice() {
+                            single = *handle;
+                            std::slice::from_ref(&single)
+                        } else {
+                            caller = commands.clone();
+                            &caller[*next - 1].captured
+                        };
                         let mut lists = self.lists.lock();
-                        for handle in command.captured.iter().rev() {
+                        for handle in handles.iter().rev() {
                             match lists.use_command_list(*handle, self.presented_frames) {
                                 Some(list) => {
+                                    // Later siblings can start bringing their first
+                                    // command into cache while earlier ones run.
+                                    #[cfg(target_arch = "x86_64")]
+                                    if handles.len() > 1
+                                        && let Some(first) = list.first()
+                                    {
+                                        // SAFETY: the list owns the live command.
+                                        #[allow(unsafe_code)]
+                                        unsafe {
+                                            std::arch::x86_64::_mm_prefetch::<
+                                                { std::arch::x86_64::_MM_HINT_T0 },
+                                            >(
+                                                std::ptr::from_ref(&first.name).cast()
+                                            );
+                                        }
+                                    }
                                     if observe.list_log
                                         && let Some(bind) = big_vertex_bind(&list)
                                     {

@@ -7734,6 +7734,46 @@ The six translated bundles matched in code and read-only data. All
 no run skipped GPU operations, used stale submissions or timed out
 on synchronization.
 
+### Replaying single handles and prefetching sibling commands
+
+We revisited the [single-handle trial](#resolving-single-nested-calls-without-retaining-the-caller)
+after changing the [registry lookup](#separating-live-command-list-lookups-from-archive-restores).
+A single handle fits on the stack across deque growth. Longer calls
+retain the caller and still resolve each child under the publication
+lock. On x86-64 only, we also request the cache line containing the
+first command name of each nonempty child in a group. Neither change
+requires a title profile. Calls and copies share the same path.
+
+We alternated optimized runtime test binaries on CPU 4, with two
+warmup pairs and 16 measured pairs. The `nested_list_replay_cost`
+test visits 32,768 scissor lists in a fixed permutation and checks
+the visit count and final scissor. Times are median ns per child,
+including the caller.
+
+| Handles per call | `7a9165ab` | Trial | Faster pairs |
+| ---: | ---: | ---: | ---: |
+| 1 | 82.49 | 73.08 | 16/16 |
+| 8 | 44.19 | 41.09 | 16/16 |
+
+We trained the host on both routes and compared warm runs with
+adaptive submissions. All seven translated libraries matched by hash.
+Values show control → trial. Replay measures CPU time per frame.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Second | 36.886 → 36.589 | 36.818 → 37.075 | 20.673 → 20.564 |
+| Forest | First | 36.617 → 37.291 | 38.724 → 36.123 | 20.701 → 20.002 |
+| Room | First | 39.027 → 39.142 | 29.865 → 30.207 | 14.007 → 13.736 |
+| Room | Second | 38.820 → 38.852 | 30.236 → 30.306 | 13.806 → 14.180 |
+
+We kept the change for the repeatable nested replay improvement.
+Forest FPS depended on run order and room p95 rose in both pairs.
+These runs do not establish a consistent gameplay improvement. The
+installed runner stayed unchanged. All 9,600 intervals exceeded
+16.667 ms. Both checkpoint hashes matched. No run compiled programs
+from SPIR-V, skipped GPU operations, submitted stale work, timed out
+on sync or dispatched a guest thread twice concurrently.
+
 ### Scratch page order and machine lock waits
 
 On `a7487d43` we recorded 40 presents starting at 4,160 in the
