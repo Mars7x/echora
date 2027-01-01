@@ -6333,6 +6333,47 @@ add overhead and the two diagnostic builds had 166 and 208 control-flow
 mismatches with the host profile. Use these figures for prioritization
 only.
 
+### Preemption during mapped read waits
+
+After the [guest and replay measurements](#execution-counters-in-late-intervals),
+we checked whether guest workers waiting for GPU results could give
+their core to a higher-priority guest thread sooner. A private probe
+timed each pre-wait from the first unsuccessful poll with a preemption
+request to completion of that wait. We summed those remaining times
+across workers. They can overlap. The probe reused host feedback with
+51 control flow mismatches.
+
+| Route | Mapped marker waits with requests | Remaining ms/frame | Submission waits with requests | Remaining ms/frame |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 43 | 0.067 | 31 | 0.026 |
+| Room | 284 | 0.321 | 29 | 0.016 |
+
+No sync wait saw a request. All 284 room marker waits still had a
+request at a failed poll after at least one sleep. We tried yielding
+after two sleeps when the marker was still pending. The guest PC
+stayed at the invalidate thunk so the worker rechecked the writer
+on resumption. Submission and sync waits kept their existing paths.
+
+The trial used fresh host feedback from both routes with no warnings.
+All seven translated libraries matched the control by hash. Both used
+adaptive submissions. Values show `1acc1f97` → trial. The marker
+column sums mapped read pre-waits across threads, including interrupted
+portions. One call can yield multiple times.
+
+| Route | Trial ran | Yields | Marker ms/frame | Replay ms/frame | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | Second | 36 | 0.842 → 0.894 | 20.009 → 20.511 | 37.108 → 37.346 | 37.539 → 35.951 |
+| Forest | First | 31 | 0.812 → 0.887 | 20.015 → 20.371 | 37.031 → 36.983 | 38.188 → 38.279 |
+| Room | First | 290 | 3.042 → 2.921 | 13.584 → 13.800 | 39.109 → 39.072 | 30.129 → 30.070 |
+| Room | Second | 303 | 2.899 → 2.978 | 13.775 → 13.820 | 39.335 → 39.118 | 29.681 → 29.974 |
+
+Both room comparisons lost FPS, and replay took longer in all four
+pairs. We dropped the change. Every interval in the two probe runs
+and eight comparison runs exceeded 16.667 ms. Both checkpoint hashes
+matched. No measured window compiled programs from SPIR-V, skipped
+GPU operations, submitted stale work, timed out on sync or double
+dispatched.
+
 ### Zero accumulators in packed cooperative matrices
 
 Of 125 cooperative matrix products in the captured compute shader, 92
@@ -6546,6 +6587,55 @@ do not establish a repeatable overall FPS gain. Only one title was
 tested. All 28,800 measured intervals exceeded 16.667 ms. No run
 reported skipped GPU operations, stale submissions, sync timeouts
 or double dispatches. Both checkpoint hashes matched.
+
+### Pairing matrix operations across one instruction
+
+The [packed matrix path](#reusing-eight-columns-of-a-packed-matrix)
+normally pairs adjacent HMMA instructions with the same A. A private
+trial also paired across one independent move or arithmetic instruction
+in the same basic block. Both HMMAs had to be unconditional, use the
+same dimensions and accumulator type and pass the existing dependency
+checks. The middle instruction could neither write any input of the
+second HMMA nor read or write its destination.
+
+The simulator checked the result on all 32 lanes with half and single
+precision accumulators. A copy of an unrelated register allowed pairing.
+Rewriting each word of the second operation's inputs or destination in
+turn prevented it, as did reading the destination. We used two copies
+in a separate K=8 test to keep its multiplies unpaired while checking
+B reuse. All 212 active shader tests passed.
+
+All 75 compute modules captured at room present 4,160 passed Vulkan
+1.3 validation. Only the matrix shader differed among the 75 matching
+keys from the previous capture. It shrank from 417,244 to 416,020 bytes.
+Matrix multiply-adds and matrix stores each fell from 125 to 122,
+matrix loads from 190 to 187, ordinary stores from 2,698 to 2,686 and
+barriers from 289 to 283.
+
+We timed both translations in one executable with adaptive submissions
+and GPU item timestamps. The host profile applied without warnings and
+the seven translated libraries matched by hash. The matrix program ran
+once per interval. Each column shows exclusive GPU ms/frame for adjacent
+pairing → pairing across one instruction.
+
+| Route | Trial ran | Matrix | All dispatches | All items |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Second | 0.6013 → 0.6136 | 5.0234 → 5.0767 | 16.2607 → 16.6124 |
+| Forest | First | 0.6307 → 0.6190 | 5.0935 → 5.1284 | 16.5145 → 16.5449 |
+| Room | First | 0.6416 → 0.6320 | 4.9807 → 5.0003 | 14.1904 → 14.2968 |
+| Room | Second | 0.6380 → 0.6406 | 4.9455 → 4.9494 | 14.1242 → 14.1499 |
+
+The matrix time moved in both directions. Total compute time increased
+in all four pairs, so we dropped the change before ordinary FPS tests.
+For comparison, the two [shuffle-heavy programs](#selecting-the-result-of-a-predicated-floating-point-add)
+together used 0.575–0.577 ms/frame in the forest controls and
+0.668–0.673 in the room controls. Exclusive timings include delays
+from earlier work. They do not measure the savings possible from a
+particular instruction.
+
+All 9,600 timed intervals exceeded 16.667 ms. No window compiled
+programs from SPIR-V, skipped GPU operations, submitted stale commands,
+timed out on sync or double dispatched. Both checkpoint hashes matched.
 
 ### Caching zero page table entries
 
