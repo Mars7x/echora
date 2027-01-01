@@ -2557,6 +2557,55 @@ both experiments all 19,200 intervals exceeded 16.667 ms. Checkpoint
 hashes matched and the reports showed no skipped GPU operations, stale
 submissions, sync timeouts or double dispatches.
 
+### Reusing blend color storage
+
+A temporary probe sampled one in roughly 1,024 Rust allocations and
+reallocations during replay of the two saved routes on `31901d60`.
+Of 5,102 forest samples, 325 came from `SetBlendColor`. The room had
+595 of 7,221 there. All requested 32 bytes. Replay cloned the four
+captured words into a fresh vector each time it replaced the queue's
+constant color.
+
+Replay now updates that entry with [the existing state helper](#updating-recorded-state-entries-in-place).
+Recording still copies all four channels from the guest. The test
+alternates two recorded colors with unmapped guest pointers and checks
+that the stored allocation stays in place while the register arguments
+and exact channel bits change.
+
+We pinned optimized [queue benchmarks](development.md#timing-queued-bindings)
+to CPU 4. We discarded two warmup pairs and alternated the binary
+order across 16 pairs. Each value is the median of per-run medians.
+
+| Workload | Control ns/command | Reuse ns/command | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Blend colors | 53.74 | 31.92 | 15/16 |
+| Mixed bindings | 24.50 | 24.62 | 4/16 |
+| Single slots and scissors | 13.34 | 13.33 | 9/16 |
+
+At the sampled frequency the isolated saving amounts to about
+0.01 ms per frame. The mixed workload slowed slightly.
+
+The gameplay trial used fresh host feedback from both routes. The
+seven translated libraries matched the control and both builds used
+adaptive submissions. The first forest control compiled a program
+from SPIR-V in 111 ms. We repeated that pair and report only warm
+comparisons below, control → reuse.
+
+| Route | Reuse ran | FPS | p95 ms | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | First | 36.511 → 36.864 | 38.035 → 38.574 | 20.592 → 20.216 |
+| Forest | Second | 36.828 → 37.355 | 37.815 → 36.240 | 20.586 → 20.107 |
+| Room | First | 39.258 → 38.781 | 29.840 → 30.329 | 13.872 → 14.012 |
+| Room | Second | 39.117 → 38.753 | 30.441 → 30.299 | 13.498 → 13.509 |
+
+Forest FPS rose in both orders and room FPS fell in both. The
+differences exceed the isolated saving and include compiler feedback
+and code layout effects. We kept the cheaper color update in source
+and left the installed runner unchanged. All 9,600 warm intervals
+exceeded 16.667 ms. Both checkpoint hashes matched. No run skipped
+GPU work, submitted stale commands, timed out on sync or dispatched
+a thread twice concurrently.
+
 ### Reusing decoded raster settings
 
 On the first room control above, 1,523 of 1,604 memory pool

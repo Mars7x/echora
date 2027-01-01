@@ -7147,6 +7147,10 @@ impl Nvn {
                     command.x[4] as i32,
                 ]);
             }
+            "SetBlendColor" => {
+                // Reuse the queue's four captured words across color changes.
+                replace_snapshot(&mut self.render.state, rest, command);
+            }
             "BindVertexAttribState" | "BindVertexStreamState" => {
                 if replace_snapshot(&mut self.render.state, rest, command) {
                     self.render.vertex_layout = None;
@@ -14303,6 +14307,37 @@ mod tests {
     }
 
     #[test]
+    fn replayed_blend_colors_reuse_storage_and_preserve_recorded_bits() {
+        let mut memory = Memory::new(1 << 39);
+        let mut cpu = Cpu::default();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut nvn = Nvn::default();
+        let color = |address, values: [u64; 4]| Command {
+            name: "nvnCommandBufferSetBlendColor",
+            x: [1, address, 0, 0, 0, 0, 0, 0],
+            v: [address; 8],
+            captured: values.to_vec(),
+            states: StateSnapshots::default(),
+        };
+        let first = color(0x1000, [0, 0x80000000, 0x3f800000, 0x7fc00001]);
+        let second = color(0x2000, [0x3f000000, 0, 0x80000000, 0x3f800000]);
+        nvn.execute_command(&first, &mut core).unwrap();
+        let storage = nvn.render.state["SetBlendColor"].captured.as_ptr();
+        for command in [&second, &first] {
+            nvn.execute_command(command, &mut core).unwrap();
+            let saved = &nvn.render.state["SetBlendColor"];
+            assert_eq!(saved.captured.as_ptr(), storage);
+            assert_eq!(saved.captured, command.captured);
+            assert_eq!(saved.x, command.x);
+            assert_eq!(saved.v, command.v);
+        }
+    }
+
+    #[test]
     fn recorded_viewport_arrays_preserve_fractional_coordinates() {
         let mut memory = Memory::new(1 << 39);
         memory
@@ -16064,6 +16099,34 @@ mod tests {
         large.remaining = 0xc000_0000;
         assert!(large.take(&waiting));
         assert!(!large.take(&waiting));
+    }
+
+    #[test]
+    #[ignore = "manual queue replay benchmark with captured colors"]
+    fn replay_blend_color_cost() {
+        let lists = (0..512)
+            .map(|list| {
+                std::sync::Arc::new(
+                    (0..128)
+                        .map(|i| {
+                            let n = list * 128 + i;
+                            Command {
+                                name: "nvnCommandBufferSetBlendColor",
+                                x: [0, n * 16, 0, 0, 0, 0, 0, 0],
+                                v: [0; 8],
+                                captured: vec![n, n + 1, n + 2, n + 3],
+                                states: StateSnapshots::default(),
+                            }
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        measure_lists(lists, |nvn| {
+            let color = &nvn.render.state["SetBlendColor"];
+            assert_eq!(color.x[1], 65535 * 16);
+            assert_eq!(color.captured, [65535, 65536, 65537, 65538]);
+        });
     }
 
     #[test]
