@@ -598,6 +598,7 @@ pub struct Backend {
     pub renderer: Renderer,
     /// Translations by stage key and the parameters that shape them.
     translations: HashMap<TranslationKey, Result<Arc<Translated>, String>>,
+    program_pairs: ProgramPairs,
     jump_tables: HashMap<u64, Option<StageJumps>>,
     fragment_jump_stages: super::FastSet<usize>,
     fragment_jump_variants: HashMap<FragmentVariantKey, FragmentJumpVariant>,
@@ -1159,6 +1160,7 @@ impl Backend {
             max_extent: renderer.max_image_extent(),
             renderer,
             translations: HashMap::default(),
+            program_pairs: ProgramPairs::default(),
             jump_tables: HashMap::default(),
             fragment_jump_stages: super::FastSet::default(),
             fragment_jump_variants: HashMap::default(),
@@ -1897,7 +1899,7 @@ struct GraphicsProgramKey {
     traced: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct GraphicsStageLayout {
     base: [u32; 3],
     previous_stores: Option<[u64; 8]>,
@@ -1914,6 +1916,46 @@ pub(super) struct BoundProgram {
     entries: Box<[(super::Args, GraphicsStageLayout)]>,
     uniforms: usize,
     textures: usize,
+}
+
+/// Share immutable vertex/fragment programs across memo resets. Both
+/// translations have already been looked up with the current guest code,
+/// render targets and layout. The retained stages keep their addresses
+/// unique for as long as their pair is in this table.
+#[derive(Debug, Default)]
+struct ProgramPairs {
+    pairs: HashMap<(usize, usize), Arc<BoundProgram>>,
+}
+
+impl ProgramPairs {
+    fn intern(
+        &mut self,
+        keys: (u64, u64),
+        stages: [Arc<Translated>; 2],
+        entries: [(super::Args, GraphicsStageLayout); 2],
+        formats: [u16; 32],
+    ) -> Arc<BoundProgram> {
+        let pair = (
+            Arc::as_ptr(&stages[0]) as usize,
+            Arc::as_ptr(&stages[1]) as usize,
+        );
+        if let Some(found) = self.pairs.get(&pair)
+            && found.pipeline.vertex_formats == formats
+            && found.keys == keys
+            && found.entries.as_ref() == entries
+        {
+            return found.clone();
+        }
+        // Cap retained programs even when a title cycles through shaders.
+        if self.pairs.len() >= 2048 {
+            self.pairs.clear();
+        }
+        let mut program = BoundProgram::new(keys, Box::new(stages), Box::new(entries));
+        program.pipeline.vertex_formats = formats;
+        let program = Arc::new(program);
+        self.pairs.insert(pair, program.clone());
+        program
+    }
 }
 
 impl BoundProgram {
@@ -4513,7 +4555,7 @@ impl Nvn {
         {
             return Ok(bound.clone());
         }
-        let bound = Arc::new(self.resolve_bound_program(core, parsed)?);
+        let bound = self.resolve_bound_program(core, parsed)?;
         if let Some(key) = key {
             self.program_memo
                 .1
@@ -4526,7 +4568,7 @@ impl Nvn {
         &mut self,
         core: &Guest,
         parsed: &ParsedVertexState,
-    ) -> Result<BoundProgram, String> {
+    ) -> Result<Arc<BoundProgram>, String> {
         let entry = |bit| {
             let program = self
                 .render
@@ -4586,13 +4628,12 @@ impl Nvn {
                     .unwrap_or(0);
             }
         }
-        let mut program = BoundProgram::new(
+        Ok(self.gpu.as_mut().unwrap().program_pairs.intern(
             (vertex_key, fragment_key),
-            Box::new([vertex, fragment]),
-            Box::new([(entries[0], vertex_layout), (entries[1], fragment_layout)]),
-        );
-        program.pipeline.vertex_formats = formats;
-        Ok(program)
+            [vertex, fragment],
+            [(entries[0], vertex_layout), (entries[1], fragment_layout)],
+            formats,
+        ))
     }
 
     /// The task (if any), mesh and fragment stages of the programs bound for
@@ -16321,6 +16362,107 @@ mod program_tests {
             push_fields: 0,
             texture_pool_bindings: 0,
         })
+    }
+
+    #[test]
+    fn program_pairs_require_identical_translations_and_inputs() {
+        let mut cache = super::ProgramPairs::default();
+        let mut stages = [translation(Stage::Vertex), translation(Stage::Fragment)];
+        let mut entries = [(crate::nvn::Args::default(), GraphicsStageLayout::default()); 2];
+        let mut formats = [0; 32];
+        let mut keys = (4, 8);
+        let mut saved = cache.intern(keys, stages.clone(), entries, formats);
+        for change in 0..8 {
+            let hit = cache.intern(keys, stages.clone(), entries, formats);
+            assert!(Arc::ptr_eq(&hit, &saved));
+            match change {
+                0 => entries[0].0.x[1] += 1,
+                1 => entries[1].0.v[1] += 1,
+                2 => entries[0].1.generic_inputs[31] = 1,
+                3 => entries[1].1.previous_stores = Some([1; 8]),
+                4 => formats[31] = 7,
+                5 => keys.1 += 1,
+                6 => stages[0] = translation(Stage::Vertex),
+                _ => stages[1] = translation(Stage::Fragment),
+            }
+            saved = cache.intern(keys, stages.clone(), entries, formats);
+            assert!(!Arc::ptr_eq(&hit, &saved));
+            assert_eq!(saved.keys, keys);
+            assert_eq!(saved.pipeline.vertex_formats, formats);
+            assert_eq!(saved.entries.as_ref(), entries);
+            assert!(Arc::ptr_eq(&saved.stages[0], &stages[0]));
+            assert!(Arc::ptr_eq(&saved.stages[1], &stages[1]));
+        }
+        assert_eq!(cache.pairs.len(), 3);
+    }
+
+    #[test]
+    fn program_pair_eviction_preserves_live_draws() {
+        let mut cache = super::ProgramPairs::default();
+        let entries = [(crate::nvn::Args::default(), GraphicsStageLayout::default()); 2];
+        let vertex = translation(Stage::Vertex);
+        let mut add = |i| {
+            cache.intern(
+                (4, i),
+                [vertex.clone(), translation(Stage::Fragment)],
+                entries,
+                [0; 32],
+            )
+        };
+        let first = add(0);
+        for i in 1..=2048 {
+            add(i);
+        }
+        assert_eq!(cache.pairs.len(), 1);
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert!(Arc::ptr_eq(&first.stages[0], &vertex));
+        assert_eq!(first.keys, (4, 0));
+    }
+
+    #[test]
+    #[ignore = "manual graphics program reuse benchmark"]
+    fn program_pair_cost() {
+        use std::hint::black_box;
+        let pairs: Vec<_> = (0..512)
+            .map(|_| [translation(Stage::Vertex), translation(Stage::Fragment)])
+            .collect();
+        let entries = [(crate::nvn::Args::default(), GraphicsStageLayout::default()); 2];
+        let mut programs = Vec::with_capacity(pairs.len());
+        let mut cache = super::ProgramPairs::default();
+        for period in [0, 5, 1] {
+            for pass in 0..18 {
+                for reuse in [pass % 2 == 0, pass % 2 != 0] {
+                    let start = std::time::Instant::now();
+                    for round in 0..64 {
+                        for (i, stages) in pairs.iter().enumerate() {
+                            let keys = (i as u64, 8);
+                            let mut formats = [0; 32];
+                            if period != 0 && i % period == 0 {
+                                formats[0] = round % 2;
+                            }
+                            let program = if reuse {
+                                cache.intern(keys, stages.clone(), entries, formats)
+                            } else {
+                                let mut program = BoundProgram::new(
+                                    keys,
+                                    Box::new(stages.clone()),
+                                    Box::new(entries),
+                                );
+                                program.pipeline.vertex_formats = formats;
+                                Arc::new(program)
+                            };
+                            programs.push(program);
+                        }
+                        black_box(&programs);
+                        programs.clear();
+                    }
+                    let elapsed = start.elapsed();
+                    if pass >= 2 {
+                        println!("pair {period} {reuse} {}", elapsed.as_nanos());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

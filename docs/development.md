@@ -867,6 +867,17 @@ warmups. Compare medians and keep the allocator settings identical
 within a pair. On glibc, repeat with `MALLOC_TRIM_THRESHOLD_=16777216`
 set only for the test process to check sensitivity to heap trimming.
 
+Use the same flags with `program_pair_cost` to compare construction
+and reuse within one process. Pin the test to one CPU and add
+`--test-threads=1` after `--`. Each line gives the format change
+period, whether reuse was enabled and ns per 32,768 programs. Period
+zero keeps all formats stable. Period five changes every fifth pair
+on each round. Period one changes all pairs. The test alternates
+order and prints 16 pairs per period after two warmups. Divide batch
+times by 32,768 before taking the median. For coverage of the cache
+key and retained draws run
+`cargo test --frozen -p echora-runtime --lib program_pair`.
+
 ## Timing queued bindings
 
 Run this with command logging, frame capture, timelines and NVN
@@ -1536,7 +1547,7 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 36 examples
+The common runtime and translator contain the following 37 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
@@ -1548,7 +1559,7 @@ memory layout. Only one title supplied the gameplay measurements.
 | SIMD | [Compare four 32-bit lanes together](research.md#comparing-four-32-bit-lanes-together), [process unary operations and widening adds](research.md#integer-vector-operations-on-words), [replicate loaded elements](research.md#replicating-loaded-elements-across-vector-lanes), [transfer consecutive registers and interleaved elements](research.md#transferring-multiple-vector-registers) | Integer comparisons, bit operations, ADDW, LD1R–LD4R, LD1–LD4 or ST1–ST4 through shared vector helpers |
 | Translation | [Recognize byte comparisons with separate sign branches](research.md#byte-comparisons-with-separate-sign-branches) | The guest compiler emits the matching instruction sequence |
 | NVN recording and replay | [Read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place), [replay packed raster state](research.md#replaying-packed-raster-state-directly), [update state entries in place](research.md#updating-recorded-state-entries-in-place), [separate live lookups from archive restores](research.md#separating-live-command-list-lookups-from-archive-restores) | Short recordings, nested calls, repeated list handles or frequent vertex and raster state changes |
-| Draw setup | [Share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [index texture descriptors in blocks](research.md#indexing-texture-descriptors-in-blocks), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Repeated vertex input layouts or texture sampling |
+| Draw setup | [Share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [reuse resolved graphics programs](research.md#reusing-resolved-graphics-programs), [index texture descriptors in blocks](research.md#indexing-texture-descriptors-in-blocks), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Repeated vertex input layouts, translated stage pairs or texture sampling |
 | GPU submissions | [Adjust the batch limit](research.md#adaptive-vulkan-batching) (opt-in) | Long sequences of draws or dispatches that frequently fill batches |
 | GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait), [reuse unchanged guest uniforms](research.md#reusing-short-guest-uniforms), [inline visibility report lookups](research.md#inlining-the-visibility-history-lookup), [recheck the last resident pool](research.md#rechecking-the-last-resident-memory-pool), [check packed imports earlier](research.md#checking-packed-imports-before-a-long-reverse-scan) | Repeated pool accesses, packed imports, live DMA-BUF pages, overlapping submissions, short GPU uniforms, repeated nonempty guest uniforms in a CPU-cached ring or visibility report reads |
 | Shader translation | [Use constant zero accumulators](research.md#zero-accumulators-in-packed-cooperative-matrices), [reuse right matrix operands](research.md#reusing-the-right-operand-of-packed-cooperative-matrices), [cache zero page entries](research.md#caching-zero-page-table-entries), [look up floating-point atomic addresses directly](research.md#direct-page-lookups-for-floating-point-atomic-additions) | Packed cooperative matrices, repeated unmapped pages or global FP32 atomic additions |

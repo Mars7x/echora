@@ -7618,6 +7618,75 @@ matched. No run recorded skipped GPU operations, stale submissions,
 sync timeouts or duplicate dispatches. Writing each trace produced a
 long frame, so these runs are unsuitable for comparing frame rates.
 
+### Reusing resolved graphics programs
+
+After a present, shader flush or change of vertex attributes the
+runtime still resolves the vertex and fragment programs and looks
+up both translations. It can now reuse the resulting immutable pair
+instead of allocating both arrays, recounting descriptors and creating
+another shared object. The earlier memo still requires the same
+attribute snapshot. Mesh draws keep their own path.
+
+Each backend holds one program per pair of translated stage addresses.
+It retains both stages so their addresses stay valid. A hit also
+requires matching shader keys, vertex formats, stage arguments and
+layouts. A mismatch replaces the entry. After 2,048 distinct pairs
+the next miss clears the table. Draws keep their own references.
+
+We ran the [program pair benchmark](development.md#timing-graphics-program-allocations)
+on CPU 4 with the host's glibc 2.44. Each batch cycles through 512
+distinct vertex/fragment pairs 64 times. These synthetic stages
+have no descriptors. The table gives median ns per program from 16
+alternating pairs after two warmups. The last two columns use a
+16 MiB trim threshold to check [allocator sensitivity](#storing-translated-stages-inside-graphics-programs).
+
+| Formats changing | Fresh | Reuse | Fresh, 16 MiB | Reuse, 16 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| None | 274.34 | 40.52 | 82.66 | 40.08 |
+| Every fifth pair | 275.02 | 49.85 | 83.85 | 49.18 |
+| Every pair | 273.67 | 76.52 | 82.60 | 76.10 |
+
+Reuse won all 16 pairs in each case. The last row replaces all
+programs. The cache spreads the release of those objects across the
+following round. These times exclude shader lookups and rendering.
+
+For gameplay we used default allocator settings, 100 items per
+submission and warm shaders. The trained `5dd6565d` control and trial
+used the same six translated libraries and guest library. Both
+applied feedback from both routes without warnings. Values show
+control → trial.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame | µs/draw |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 36.610 → 36.955 | 35.915 → 37.335 | 20.432 → 20.397 | 8.364 → 8.310 |
+| Forest | First | 37.219 → 36.602 | 35.950 → 40.045 | 20.101 → 20.658 | 8.286 → 8.188 |
+| Room | First | 38.388 → 38.265 | 30.643 → 31.180 | 13.891 → 13.406 | 8.514 → 8.249 |
+| Room | Second | 38.218 → 38.582 | 30.900 → 30.309 | 13.515 → 13.328 | 8.340 → 8.209 |
+
+Time per draw fell in all four comparisons. FPS changed direction
+with run order. Both forest p95 times increased. In the slower
+forest trial draw count rose from 1,099,898 to 1,141,739. We kept
+the change for lower setup cost. These results do not establish an
+increase in gameplay FPS.
+
+A separate diagnostic build reconstructed each hit and compared
+shader keys, the pipeline key, both stage identities, both entries
+and layouts, and uniform and texture counts. It reused the trial
+profile with 85 warnings. We excluded these runs from timing.
+The table counts calls after the first program memo missed in the
+measured windows. Format misses can also differ in other fields.
+
+| Route | Verified hits | Absent pair | Format miss | Other miss | Hit rate |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 360,198 | 74 | 81,478 | 976 | 81.36% |
+| Room | 502,089 | 15 | 93,940 | 6 | 84.24% |
+
+All reconstructed hits matched. Across the eight timed and two
+diagnostic runs all 12,000 intervals exceeded 16.667 ms. No GPU
+operations were skipped, no submissions were stale, no sync timed
+out and no thread was dispatched twice concurrently. Both checkpoint
+hashes matched.
+
 ### Shader comparison overlap and prefetch distance
 
 A private trace recorded the guest range and alignment for each
