@@ -10903,7 +10903,10 @@ fn record_command(
                     *slot = format.x[0];
                 }
                 if let (Some(format), Some(notes)) = (bag.get("Format"), notes.as_mut()) {
-                    let texture = command.captured.get(index).copied().unwrap_or(0);
+                    let texture = command.captured[..count]
+                        .get(index)
+                        .copied()
+                        .unwrap_or(command.x[4]);
                     notes.push(format!(
                         "flow target view format {} on {texture:x}",
                         format.x[0]
@@ -12495,6 +12498,116 @@ mod tests {
         assert_eq!(nvn.texture_storage(4), Some(0x20010));
         nvn.object_changed(2, "MemoryPool");
         assert!(nvn.storage_memo.borrow().direct.is_empty());
+    }
+
+    #[test]
+    fn render_target_capture_keeps_views_and_replay_clears_old_slots() {
+        let mut cpu = Cpu::default();
+        let mut memory = Memory::new(1 << 39);
+        let targets = 0x10000;
+        let views = targets + 4096 - 16;
+        memory
+            .map(targets, 4096, READ | WRITE, STATE_NORMAL, "targets")
+            .unwrap();
+        let mut core = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut nvn = Nvn::default();
+        let (color, depth) = (0x2000, 0x2400);
+        for texture in [color, depth] {
+            nvn.initialize(texture, "Texture", BTreeMap::new()).unwrap();
+        }
+        let (cv, dv) = (0x3000, 0x3400);
+        for (view, level, layer, format) in [(cv, 2, 7, 39), (dv, 1, 3, 52)] {
+            call(&mut nvn, &mut core, "nvnTextureViewSetDefaults", &[view]);
+            call(
+                &mut nvn,
+                &mut core,
+                "nvnTextureViewSetLevels",
+                &[view, level, 1],
+            );
+            call(
+                &mut nvn,
+                &mut core,
+                "nvnTextureViewSetLayers",
+                &[view, layer, 1],
+            );
+            call(
+                &mut nvn,
+                &mut core,
+                "nvnTextureViewSetFormat",
+                &[view, format],
+            );
+        }
+        core.memory.write_u64(targets + 8, color).unwrap();
+        core.memory.write_u64(views + 8, cv).unwrap();
+        let mut recording = Recording::default();
+        let mut notes = Vec::new();
+        let record = |core: &mut Guest, recording: &mut Recording, notes: &mut Vec<String>| {
+            record_command(
+                "nvnCommandBufferSetRenderTargets",
+                "SetRenderTargets",
+                core,
+                &nvn.bags,
+                recording,
+                Some(notes),
+            )
+        };
+        core.cpu.regs[..6].copy_from_slice(&[1, 2, targets, views, depth, dv]);
+        record(&mut core, &mut recording, &mut notes).unwrap();
+        assert_eq!(
+            notes,
+            [
+                "flow target view format 39 on 2000",
+                "flow target view format 52 on 2400"
+            ]
+        );
+        core.cpu.regs[1] = 3;
+        assert!(record(&mut core, &mut recording, &mut notes).is_err());
+        core.cpu.regs[1] = 9;
+        assert!(record(&mut core, &mut recording, &mut notes).is_err());
+        assert_eq!(recording.commands.len(), 1);
+        for count in [1, 0] {
+            core.cpu.regs[..6].copy_from_slice(&[1, count, 0, 0, 0, 0]);
+            record(&mut core, &mut recording, &mut notes).unwrap();
+        }
+        core.memory.write_u64(views + 8, 0).unwrap();
+        core.memory.write_u64(targets + 8, 0).unwrap();
+        call(&mut nvn, &mut core, "nvnTextureViewSetFormat", &[cv, 37]);
+        let first = &recording.commands[0];
+        assert_eq!(
+            first.captured,
+            [0, color, 0, 7 << 32 | 2, 3 << 32 | 1, 0, 39]
+        );
+        nvn.execute_command(first, &mut core).unwrap();
+        assert_eq!(nvn.render.colors, [0, color]);
+        assert_eq!(nvn.render.color_levels, [0, 7 << 32 | 2]);
+        assert_eq!(nvn.render.color_formats, [0, 39]);
+        assert_eq!(
+            (
+                nvn.render.depth,
+                nvn.render.depth_level,
+                nvn.render.depth_layer
+            ),
+            (depth, 1, 3)
+        );
+        for command in &recording.commands[1..] {
+            nvn.execute_command(command, &mut core).unwrap();
+            let count = command.x[1] as usize;
+            assert_eq!(nvn.render.colors, vec![0; count]);
+            assert_eq!(nvn.render.color_levels, vec![0; count]);
+            assert_eq!(nvn.render.color_formats, vec![0; count]);
+            assert_eq!(
+                (
+                    nvn.render.depth,
+                    nvn.render.depth_level,
+                    nvn.render.depth_layer
+                ),
+                (0, 0, 0)
+            );
+        }
     }
 
     #[test]

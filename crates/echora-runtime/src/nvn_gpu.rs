@@ -16526,6 +16526,89 @@ fn label_sources<'a>(sources: impl Iterator<Item = &'a TextureSource>) -> String
 }
 
 #[cfg(test)]
+mod render_target_tests {
+    #[test]
+    #[ignore = "timing render target recording and replay"]
+    fn render_target_cost() {
+        use crate::nvn::{Guest, GuestMemory, Nvn, Recording, record_command};
+        use echora_guest::cpu::Cpu;
+        use echora_guest::memory::{Memory, READ, STATE_NORMAL, WRITE};
+        use std::collections::BTreeMap;
+        use std::hint::black_box;
+        let mut nvn = Nvn::default();
+        let mut memory = Memory::new(1 << 39);
+        let base = 0x10000;
+        memory
+            .map(base, 0x1000, READ | WRITE, STATE_NORMAL, "targets")
+            .unwrap();
+        for i in 0..8 {
+            let texture = 0x2000 + i * 256;
+            nvn.initialize(texture, "Texture", BTreeMap::new()).unwrap();
+            memory.write_u64(base + i * 8, texture).unwrap();
+        }
+        let mut cpu = Cpu::default();
+        let mut guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        let mut recording = Recording::default();
+        let name = "nvnCommandBufferSetRenderTargets";
+        for count in [1, 4, 8] {
+            guest.cpu.regs[..6].copy_from_slice(&[1, count, base, 0, 0, 0]);
+            for pass in 0..12 {
+                let start = std::time::Instant::now();
+                for _ in 0..16384 {
+                    record_command(
+                        name,
+                        "SetRenderTargets",
+                        &mut guest,
+                        &nvn.bags,
+                        &mut recording,
+                        None,
+                    )
+                    .unwrap();
+                }
+                let recorded = start.elapsed();
+                let start = std::time::Instant::now();
+                for command in &recording.commands {
+                    nvn.execute_command(command, &mut guest).unwrap();
+                    black_box(&nvn.render);
+                }
+                let replayed = start.elapsed();
+                assert_eq!(nvn.render.colors.len(), count as usize);
+                assert_eq!(
+                    nvn.render.colors.last().copied(),
+                    Some(0x2000 + (count - 1) * 256)
+                );
+                nvn.render
+                    .color_formats
+                    .copy_from_slice(&[37, 39, 40, 41, 56, 37, 39, 40][..count as usize]);
+                let start = std::time::Instant::now();
+                for _ in 0..16384 {
+                    black_box(black_box(&nvn).fragment_output_types());
+                }
+                let formats = start.elapsed();
+                assert_eq!(
+                    &nvn.fragment_output_types()[..count as usize],
+                    &[0, 2, 1, 0, 0, 0, 2, 1][..count as usize]
+                );
+                if pass >= 3 {
+                    println!(
+                        "targets {count} {} {} {}",
+                        recorded.as_nanos(),
+                        replayed.as_nanos(),
+                        formats.as_nanos()
+                    );
+                }
+                recording.commands.clear();
+                recording.command_memory = 0;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod vertex_format_tests {
     use super::vertex_format;
     use echora_shader_abi::{VertexLayout as L, VertexNumeric as N};

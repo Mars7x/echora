@@ -777,6 +777,25 @@ arguments and command memory use against the full path. Run
 widths at a page boundary, changes to the source after binding,
 null pointers and faults without a partial command.
 
+## Timing render target changes
+
+Use the [buffer benchmark](#timing-concurrent-buffer-calls) command
+with the filter `render_target_cost`. Disable tracing and command
+logging. The test records and replays 16,384 target changes for each
+of one, four and eight color targets. It then classifies a mix of
+floating, signed and unsigned fragment outputs the same number of
+times. No GPU or game data is required.
+
+Each line after the target count reports batch nanoseconds for
+recording, replay and output classification in that order. Take the
+median of each column over the nine printed passes and divide by
+16,384. The first three passes are excluded. See the
+[paired results](research.md#recording-and-replaying-render-targets).
+
+Run `cargo test --frozen -p echora-runtime --lib render_target_capture`
+to check sparse color slots, depth tracing, view snapshots, invalid
+counts, page faults and clearing old slots when the target count falls.
+
 ## Timing recorded graphics state
 
 Run with GPU execution, profiling, command logging, frame capture and

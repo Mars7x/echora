@@ -7618,6 +7618,79 @@ matched. No run recorded skipped GPU operations, stale submissions,
 sync timeouts or duplicate dispatches. Writing each trace produced a
 long frame, so these runs are unsuitable for comparing frame rates.
 
+### Recording and replaying render targets
+
+The recorder allocated separate arrays for texture handles, view
+pointers, resolved levels and layers, and formats. The trial allocated
+the final record once, resolved the pointers in place and reused the
+queue's three color arrays across target changes. A separate lookup
+table decoded the first 256 NVN format codes once. Higher codes still
+use the name decoder. ASTC selection remains separate.
+
+We ran the [render target benchmark](development.md#timing-render-target-changes)
+on CPU 4. Both builds used optimization level 3 for the runtime and
+GPU crates with debug assertions off. After two warmup pairs we used
+16 measured pairs in alternating order. The table gives median ns per
+operation. A format check classifies all fragment outputs for one draw.
+
+| Targets | Phase | Control ns | Trial ns | Faster pairs |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Record | 172.17 | 49.33 | 16 |
+| 1 | Replay | 47.52 | 22.84 | 16 |
+| 1 | Formats | 8.14 | 4.45 | 16 |
+| 4 | Record | 222.88 | 50.41 | 16 |
+| 4 | Replay | 57.34 | 31.57 | 15 |
+| 4 | Formats | 28.61 | 10.99 | 16 |
+| 8 | Record | 302.33 | 85.03 | 16 |
+| 8 | Replay | 76.02 | 48.12 | 16 |
+| 8 | Formats | 56.34 | 21.56 | 16 |
+
+The recording benchmark uses null view pointers. Nonzero views also
+require property lookups. The format test uses explicit view formats.
+A draw inheriting the texture format still needs the target shape.
+
+For gameplay we trained the host profile for each build on the same
+two routes. Both the `5dd6565d` control and trial applied their profiles
+without warnings. The trial training runs counted roughly 6.37 million
+Vulkan format lookups in the forest and 4.83 million in the room,
+including loading. All six translated libraries and the guest library
+matched by hash. Both builds used 100 items per submission. Values
+show control → trial.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | First | 36.954 → 36.648 | 35.742 → 36.341 | 20.361 → 20.682 |
+| Forest | Second | 36.645 → 36.169 | 39.769 → 44.161 | 20.566 → 20.591 |
+| Room | Second | 38.581 → 38.536 | 30.450 → 30.723 | 13.299 → 13.498 |
+| Room | First | 37.799 → 38.876 | 31.071 → 30.271 | 13.195 → 13.592 |
+
+Both forest pairs lost FPS. Replay took longer in all four comparisons.
+We dropped the format table and tested allocation changes alone.
+
+We trained a fresh host profile for the allocation-only build. The first
+forest control compiled three programs from SPIR-V in 301 ms and had
+a 334 ms frame (36.158 FPS against 36.801 for the trial). We repeated
+that pair in the same order. All pairs below used warm caches.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | First | 37.248 → 36.864 | 35.982 → 36.404 | 20.182 → 20.658 |
+| Forest | Second | 36.681 → 36.643 | 40.363 → 38.366 | 20.581 → 20.736 |
+| Room | Second | 38.544 → 38.303 | 30.396 → 30.682 | 13.366 → 13.336 |
+| Room | First | 38.916 → 38.652 | 30.233 → 30.577 | 13.692 → 13.839 |
+
+The allocation-only trial lost 0.038–0.384 FPS in all four warm
+pairs. The differences are small and draw counts vary. Neither
+trial showed a repeatable gameplay gain, so we kept the existing
+allocation and format paths. Across both tables all 19,200 intervals
+exceeded 16.667 ms. There were no skipped GPU operations, stale
+submissions, sync timeouts or double dispatches.
+
+The regression test exposed a separate logging issue. When tracing
+a depth view the recorder now prints the depth texture handle.
+Previously it read the first color view pointer or printed zero.
+This diagnostic change is outside the timed trials.
+
 ### Recording packed raster state directly
 
 We sampled every 31st attempt per host thread in the recorder, timing
