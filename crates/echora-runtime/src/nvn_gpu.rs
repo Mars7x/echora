@@ -21086,6 +21086,48 @@ mod pool_tests {
     }
 
     #[test]
+    fn program_stage_selects_the_first_matching_header_in_combined_programs() {
+        use crate::nvn::{GPU_ADDRESS_BASE, tests::shader_pool_fixture};
+        let base = 0x10000;
+        let mut memory = echora_guest::memory::Memory::new(1 << 39);
+        let mut nvn = shader_pool_fixture(&mut memory, base);
+        let [pixel, other, vertex] = [(0, 5u32), (0x400, 5), (0x800, 1)].map(|(offset, kind)| {
+            memory
+                .write(base + offset, &(kind << 10).to_le_bytes())
+                .unwrap();
+            Args {
+                x: [GPU_ADDRESS_BASE + offset, offset, 0, 0],
+                ..Args::default()
+            }
+        });
+        for (handle, stages) in [
+            (2, &[pixel, other, vertex][..]),
+            (3, &[other][..]),
+            (4, &[vertex, vertex][..]),
+        ] {
+            nvn.initialize(handle, "Program", BTreeMap::new()).unwrap();
+            let state = &mut nvn.objects.get_mut(&handle).unwrap().state;
+            for (index, stage) in stages.iter().enumerate() {
+                state.insert(format!("Stage{index}"), *stage);
+            }
+        }
+        let mut cpu = echora_guest::cpu::Cpu::default();
+        let guest = Guest {
+            cpu: &mut cpu,
+            memory: GuestMemory::Checked(&mut memory),
+            counter: None,
+        };
+        assert_eq!(nvn.program_stage(&guest, 2, 0).unwrap(), vertex);
+        assert_eq!(nvn.program_stage(&guest, 2, 1).unwrap(), pixel);
+        assert_eq!(nvn.program_stage(&guest, 3, 1).unwrap(), other);
+        assert_eq!(nvn.program_stage(&guest, 4, 0).unwrap(), vertex);
+        assert_eq!(
+            nvn.program_stage(&guest, 4, 1).unwrap_err(),
+            "bound program has no stage of type 5"
+        );
+    }
+
+    #[test]
     fn mesh_fragment_rebind_wins_over_combined_and_compute_programs() {
         use crate::nvn::{GPU_ADDRESS_BASE, tests::shader_pool_fixture};
         let base = 0x10000;

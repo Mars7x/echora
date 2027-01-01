@@ -7667,6 +7667,48 @@ matched. No run recorded skipped GPU operations, stale submissions,
 sync timeouts or duplicate dispatches. Writing each trace produced a
 long frame, so these runs are unsuitable for comparing frame rates.
 
+### Scanning combined shader headers once
+
+On both routes every successful graphics program resolution after a
+memo miss used the same handle for vertex and fragment stages. A
+private probe on `57dcd881` counted the following over 800 forest
+and 1,600 room intervals with adaptive batching.
+
+| Route | Misses | Same key, changed attributes | Earlier snapshot found | Stage selection ms/frame | Shader byte comparisons ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 408,391 | 210,668 | 77,251 | 0.674 | 0.516 |
+| Room | 575,639 | 254,284 | 96,544 | 0.488 | 0.389 |
+
+The probe tracked the eight most recent distinct attribute snapshots
+per handle pair and output types on misses. It required exact snapshot
+identity within the same frame, flush epoch and nonzero submission.
+Only 19% and 17% of misses respectively found a previous snapshot.
+The byte timer includes other shader lookups and overlaps stage
+selection. Do not add these times. The probe reused control profiles
+with control flow warnings, so the timings only indicate scale.
+
+We tried walking the headers of a combined program once, stopping at
+the first match for each stage. Separate handles still selected their
+own stages. The trial kept shader byte validation and the existing
+snapshot cache. Both release builds used feedback from both routes
+without warnings and identical guest and translation libraries.
+Each pair used adaptive batching and warm shaders. Values show
+`57dcd881` → trial.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Second | 36.590 → 36.668 | 36.816 → 38.767 | 20.574 → 20.464 |
+| Forest | First | 36.131 → 37.013 | 40.233 → 36.119 | 21.031 → 20.381 |
+| Room | First | 38.697 → 38.519 | 30.411 → 30.645 | 13.724 → 14.044 |
+| Room | Second | 39.810 → 39.136 | 29.891 → 30.079 | 13.543 → 13.691 |
+
+Both room runs lost FPS and increased replay time and p95. We kept
+the existing lookup and added a regression test for stage order,
+duplicate headers, single-stage programs and missing fragment stages.
+All 9,600 measured intervals exceeded 16.667 ms. No run skipped GPU
+operations, reported stale submissions, timed out on sync, double
+dispatched or compiled a program from SPIR-V.
+
 ### Looking up programs after shader validation
 
 A vertex/fragment program can reach the [four-slot cache](#keeping-four-program-variants-per-shader-pair)
