@@ -89,6 +89,33 @@ impl InitializedThread {
     }
 }
 
+/// Keep the scheduling scan contiguous and in ID order. Inserts and
+/// removals shift at most MAX_OWNED_THREADS - 1 small records.
+#[derive(Default)]
+struct RunnableThreads(Vec<(u64, Scheduling)>);
+
+impl RunnableThreads {
+    fn position(&self, id: u64) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&id, |&(thread, _)| thread)
+    }
+
+    fn insert(&mut self, id: u64, scheduling: Scheduling) {
+        let index = self.position(id).expect_err("thread already runnable");
+        self.0.insert(index, (id, scheduling));
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Ok(index) = self.position(id) {
+            self.0.remove(index);
+        }
+    }
+
+    fn get_mut(&mut self, id: u64) -> Option<&mut Scheduling> {
+        let index = self.position(id).ok()?;
+        Some(&mut self.0[index].1)
+    }
+}
+
 pub(crate) struct ThreadCollection {
     main_thread_id: u64,
     next_id: Option<u64>,
@@ -96,7 +123,7 @@ pub(crate) struct ThreadCollection {
     threads: BTreeMap<u64, InitializedThread>,
     /// Runnable threads' scheduling fields, in ID order. The scheduler
     /// reads these together without looking up each full thread record.
-    runnable: BTreeMap<u64, Scheduling>,
+    runnable: RunnableThreads,
     /// Started children retain their running reference across waits and
     /// handle closure. Only a successful start or termination changes it.
     started: usize,
@@ -187,7 +214,7 @@ impl ThreadCollection {
     }
 
     pub(crate) fn runnable_count(&self) -> usize {
-        self.runnable.len()
+        self.runnable.0.len()
     }
 
     pub(crate) fn waiting_count(&self) -> usize {
@@ -208,18 +235,16 @@ impl ThreadCollection {
     }
 
     pub(crate) fn runnable_ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.runnable.keys().copied()
+        self.runnable.0.iter().map(|&(id, _)| id)
     }
 
     pub(crate) fn runnable_threads(&self) -> impl Iterator<Item = (u64, Scheduling)> + '_ {
-        debug_assert!(self.runnable.iter().all(|(id, scheduling)| {
+        debug_assert!(self.runnable.0.iter().all(|(id, scheduling)| {
             self.threads.get(id).is_some_and(|thread| {
                 thread.state == ThreadState::Runnable && thread.scheduling() == *scheduling
             })
         }));
-        self.runnable
-            .iter()
-            .map(|(&id, &scheduling)| (id, scheduling))
+        self.runnable.0.iter().copied()
     }
 
     pub(crate) fn processor_id(&self, id: u64) -> Option<u8> {
@@ -270,7 +295,7 @@ impl ThreadCollection {
             ));
         }
         thread.effective_priority = priority;
-        if let Some(runnable) = self.runnable.get_mut(&id) {
+        if let Some(runnable) = self.runnable.get_mut(id) {
             runnable.priority = priority;
         }
         Ok(())
@@ -317,7 +342,7 @@ impl ThreadCollection {
         }
         thread.ideal_core = ideal_core;
         thread.affinity_mask = affinity_mask;
-        if let Some(runnable) = self.runnable.get_mut(&id) {
+        if let Some(runnable) = self.runnable.get_mut(id) {
             runnable.affinity_mask = affinity_mask;
         }
         Ok(())
@@ -380,7 +405,7 @@ impl ThreadCollection {
             .ok_or_else(|| invalid("blocking requires a runnable child"))?;
         thread.cpu = post_svc_cpu.clone();
         thread.state = ThreadState::Waiting;
-        self.runnable.remove(&id);
+        self.runnable.remove(id);
         Ok(())
     }
 
@@ -615,7 +640,7 @@ impl ThreadCollection {
             // Failure leaves both the record and its count intact for diagnosis.
             Self::unmap_owned_tls(memory, thread.tls_address)?;
             self.threads.remove(&id);
-            self.runnable.remove(&id);
+            self.runnable.remove(id);
         } else {
             thread.mutex_owner_references -= 1;
         }
@@ -640,7 +665,7 @@ impl ThreadCollection {
         }
         Self::unmap_owned_tls(memory, thread.tls_address)?;
         self.threads.remove(&id);
-        self.runnable.remove(&id);
+        self.runnable.remove(id);
         Ok(())
     }
 
@@ -694,7 +719,7 @@ impl ThreadCollection {
             self.threads.remove(&id);
         }
         self.started -= 1;
-        self.runnable.remove(&id);
+        self.runnable.remove(id);
         Ok(())
     }
 
@@ -2007,6 +2032,43 @@ mod tests {
         assert_eq!(threads.next_id().unwrap(), 3);
         assert_eq!(read_page(&memory, TLS_ANCHOR), vec![0xa5; 0x1000]);
         assert_eq!(read_page(&memory, STACK_ALIAS), vec![0x6d; 0x1000]);
+    }
+
+    #[test]
+    fn runnable_index_matches_full_thread_records_at_capacity() {
+        let (mut memory, mut threads, _) = fixture();
+        let ids = 2..MAX_OWNED_THREADS as u64 + 2;
+        let check = |threads: &ThreadCollection| {
+            let expected = threads
+                .threads
+                .iter()
+                .filter(|(_, thread)| thread.state == ThreadState::Runnable)
+                .map(|(&id, thread)| (id, thread.scheduling()));
+            assert!(threads.runnable_threads().eq(expected));
+        };
+        for id in ids.clone() {
+            threads
+                .create(&mut memory, TLS_ANCHOR, request(id, 0x200 + id as u32))
+                .unwrap();
+        }
+        for id in ids.clone().rev() {
+            threads.start(id).unwrap();
+            check(&threads);
+        }
+        for id in ids.clone().step_by(2) {
+            let cpu = threads.saved_cpu(id).unwrap();
+            threads.block_wait(id, &cpu).unwrap();
+            check(&threads);
+        }
+        for id in ids.clone() {
+            threads.set_affinity(id, -1, 1 << (id % 64)).unwrap();
+            threads.set_effective_priority(id, (id % 16) as u8).unwrap();
+            check(&threads);
+        }
+        for id in ids.rev().skip(1).step_by(2) {
+            threads.complete_wait(id, 0).unwrap();
+            check(&threads);
+        }
     }
 
     #[test]

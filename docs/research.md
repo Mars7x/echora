@@ -1084,7 +1084,7 @@ that have never started or that exited with a handle still open.
 
 Each started child is either runnable or waiting. The scheduler now
 tracks successful starts and terminations and subtracts the length
-of the existing runnable map. Closing a running thread's handle does
+of the runnable index. Closing a running thread's handle does
 not affect this count. A failed termination leaves the count intact.
 The main thread still contributes separately.
 
@@ -1497,6 +1497,56 @@ data. All six translated bundles and the guest library matched the
 control. Both checkpoint hashes passed. All 4,800 intervals exceeded
 16.67 ms. We saw zero double dispatches, skipped GPU operations,
 stale submissions or sync timeouts. The installed runner is unchanged.
+
+### Scanning runnable children in ID order
+
+The scheduler now keeps the runnable children's IDs, affinity masks
+and effective priorities in a sorted vector. Scans read consecutive
+entries under the machine lock. A start, wake or block can shift up to
+127 entries at the current child limit. The full thread records stay
+in their original tree. For a worker serving one guest core without
+holds, we rank the main thread separately before scanning the slice.
+Both use the same eligibility and ranking rules as before.
+
+Changing just the container slowed six-worker selection by about 1 ns.
+Separating the main thread from the loop made the larger difference.
+We ran the [worker benchmarks](development.md#testing-worker-scheduling)
+on CPU 4 in 16 alternating pairs after two warmup pairs. Times are
+median ns per decision or yield. Selection masks 1, 2 and 63 allow
+the waiting child on core zero, core one or all application cores.
+
+| Operation | Original | Revised | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Select, six workers, mask 1 | 61.30 | 25.96 | 16/16 |
+| Select, six workers, mask 2 | 54.60 | 21.37 | 16/16 |
+| Select, six workers, mask 63 | 61.16 | 25.95 | 16/16 |
+| Preemption, mask 63, clear flags each pass | 56 | 49 | 16/16 |
+| Schedule with three parked workers | 41 | 35 | 16/16 |
+| Yield and resume the same thread | 378.5 | 384 | 1/16 |
+| Yield to another thread | 399 | 362 | 16/16 |
+
+The capacity test checks the index against all 128 child records
+through reverse starts, alternating blocks, affinity and priority
+updates and reverse wakes. The direct and grouped selection comparison
+also passed. We trained the host on both routes without profile
+warnings and compared against ab6b9158 with adaptive submissions.
+The second pair on each route reverses the order. Lock times are
+ms/frame across the machine and for guest thread 85 respectively.
+
+| Route and pair | Machine lock held | Thread 85 wait | FPS | p95 frame ms |
+| --- | ---: | ---: | ---: | ---: |
+| Forest 1 | 5.801 → 5.579 | 2.399 → 2.287 | 36.625 → 37.718 | 37.312 → 35.877 |
+| Forest 2 | 5.696 → 5.572 | 2.342 → 2.298 | 36.994 → 36.903 | 38.297 → 38.245 |
+| Room 1 | 5.696 → 5.472 | 2.199 → 2.072 | 38.957 → 39.060 | 30.306 → 30.365 |
+| Room 2 | 5.172 → 5.401 | 1.790 → 2.050 | 39.250 → 39.255 | 29.775 → 29.886 |
+
+We kept the faster selection and worker scans. Lock ownership fell in
+three pairs but rose in the last room pair, and the first forest FPS
+gain did not repeat. Both room p95 times rose slightly. All 9,600
+intervals exceeded 16.67 ms. The eight runs had no double dispatches,
+skipped GPU operations, stale submissions, sync timeouts or SPIR-V
+builds. Both checkpoint hashes and all seven guest and translated
+library hashes matched. The installed runner stayed unchanged.
 
 ### Selecting workers for preemption
 

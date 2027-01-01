@@ -552,6 +552,11 @@ thread wins. With default placement, run
 `cargo test -p echora-runtime --lib single_core_selection_matches_grouped_order`
 to compare direct and grouped selection on all six cores across priority,
 affinity, exclusion, spin backoff and round-robin positions.
+Use the filter `runnable_index_matches_full_thread_records_at_capacity`
+to compare the [contiguous index](research.md#scanning-runnable-children-in-id-order)
+with the full records as children start, block, change affinity and
+priority, and wake. Run the selection, worker scheduling and yield
+benchmarks together to include the cost of changing the runnable set.
 
 ## Timing repeated streaming packets
 
@@ -1655,14 +1660,14 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 47 examples
+The common runtime and translator contain the following 48 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
 
 | Area | Shared behavior | When it helps |
 | --- | --- | --- |
-| Scheduling | [Reuse wake scans](research.md#scanning-waits-after-a-yield), [count waiting children](research.md#counting-waiting-children-under-the-machine-lock), [select eligible workers](research.md#selecting-workers-for-preemption), [avoid repeat notifications](research.md#one-targeted-notification-per-worker-wait), [interrupt pool waits](research.md#preempting-guest-threads-during-memory-pool-waits) | Frequent yields, priority changes or a worker waiting for replay |
+| Scheduling | [Scan runnable children in ID order](research.md#scanning-runnable-children-in-id-order), [reuse wake scans](research.md#scanning-waits-after-a-yield), [count waiting children](research.md#counting-waiting-children-under-the-machine-lock), [select eligible workers](research.md#selecting-workers-for-preemption), [avoid repeat notifications](research.md#one-targeted-notification-per-worker-wait), [interrupt pool waits](research.md#preempting-guest-threads-during-memory-pool-waits) | Frequent yields, priority changes or a worker waiting for replay |
 | Guest memory | [Group written pages](research.md#tracking-host-writes-in-groups-of-64-pages), [use native aligned additions and swaps](research.md#native-aligned-atomic-additions-and-swaps), [streamline atomic checks](research.md#streamlining-guest-atomic-checks) | Bulk mappings or shared counters and locks |
 | SIMD | [Compare four 32-bit lanes together](research.md#comparing-four-32-bit-lanes-together), [process unary operations and widening adds](research.md#integer-vector-operations-on-words), [replicate loaded elements](research.md#replicating-loaded-elements-across-vector-lanes), [transfer consecutive registers and interleaved elements](research.md#transferring-multiple-vector-registers) | Integer comparisons, bit operations, ADDW, LD1R–LD4R, LD1–LD4 or ST1–ST4 through shared vector helpers |
 | Translation | [Recognize byte comparisons with separate sign branches](research.md#byte-comparisons-with-separate-sign-branches) | The guest compiler emits the matching instruction sequence |

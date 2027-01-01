@@ -2021,19 +2021,28 @@ impl Machine {
         // affinity and the running set decide eligibility directly.
         // Diagnostics which override affinity have a zero core mask.
         if cores.is_power_of_two() && self.core_hold.iter().all(Option::is_none) {
-            return self
-                .runnable_threads()
-                .filter(|(id, scheduling)| {
-                    let mask = scheduling.affinity_mask & APPLICATION_CORES;
-                    (mask == 0 || mask & cores != 0)
-                        && exclude != Some(*id)
-                        && !self.running.contains(&Some(*id))
-                })
-                .map(|(id, scheduling)| {
-                    self.run_order(id, scheduling.priority, after, use_priority)
-                })
-                .min()
-                .map(|(_, _, _, id)| id);
+            let mut best = None;
+            let mut consider = |id, mask: u64, priority| {
+                let mask = mask & APPLICATION_CORES;
+                if (mask == 0 || mask & cores != 0)
+                    && exclude != Some(id)
+                    && !self.running.contains(&Some(id))
+                {
+                    let candidate = self.run_order(id, priority, after, use_priority);
+                    best = Some(best.map_or(candidate, |old| candidate.min(old)));
+                }
+            };
+            if self.main_thread_state == ThreadState::Runnable {
+                consider(
+                    self.layout.main_thread_id,
+                    self.main_thread_affinity.1,
+                    self.main_thread_effective_priority,
+                );
+            }
+            for (id, scheduling) in self.threads.runnable_threads() {
+                consider(id, scheduling.affinity_mask, scheduling.priority);
+            }
+            return best.map(|(_, _, _, id)| id);
         }
         self.next_grouped_thread(after, exclude, cores, use_priority)
     }
