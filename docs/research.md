@@ -1153,6 +1153,49 @@ host calls held it for another 1.098 ms per frame. Their mean holds
 were 0.92 and 198 µs respectively. The latter timer includes waiting
 for the NVN state while holding the machine lock.
 
+### Indexing scheduler timing counters by thread ID
+
+Each machine boundary looks up one thread's timing counters before
+and after scheduling. A trial indexed the first 128 IDs directly,
+keeping a tree for larger IDs and parked workers. A private CPU test
+replayed thread IDs in the order of the machine lock wait records
+from the [60-present traces](#guest-work-between-presents). This
+includes decoder reacquisitions. The test updated guest and wait time,
+passed the table through a compiler barrier and updated hold time.
+It compared the final totals for every thread after each pair.
+
+On CPU 4, after two warmups, direct indexing won all 20 alternating
+pairs per route. Median time per pair of lookups fell from 18.52 to
+1.69 ns for the 220,523 forest records and from 17.38 to 1.64 ns for
+the 216,164 room records. At 3,500 boundaries per frame that difference
+amounts to about 0.06 ms in isolation.
+
+A single Radeon executable used either 0 or 128 direct slots with
+100 items per submission. The compiler reported 77 mismatches with
+the reused host profile. The six translated bundles and guest library
+matched. Each row shows tree → indexed. Lock times are ms/frame and
+combined waits can overlap across workers.
+
+| Route | Indexed ran | Lock held | Combined waits | Thread 85 wait | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Forest A | First | 5.921 → 6.094 | 6.879 → 7.171 | 2.296 → 2.440 | 36.243 → 35.404 | 36.848 → 39.819 |
+| Room A | Second | 6.075 → 6.022 | 7.429 → 7.429 | 2.258 → 2.274 | 36.711 → 36.804 | 31.902 → 32.467 |
+| Forest B | Second | 5.970 → 6.037 | 6.978 → 7.181 | 2.324 → 2.388 | 35.981 → 35.769 | 38.862 → 39.051 |
+| Room B | First | 6.017 → 6.105 | 7.424 → 7.524 | 2.251 → 2.320 | 36.784 → 36.297 | 32.104 → 32.573 |
+
+Thread 85 waited longer and p95 increased in all four pairs. We kept
+the tree. No measured window compiled programs from SPIR-V. All 9,600
+intervals exceeded 16.667 ms. There were no double dispatches, skipped
+GPU operations, stale submissions or sync timeouts. Both saves retained
+their original hashes.
+
+In the same 60-present traces, thread 85's machine lock waits overlapped
+checked decoder memory access by 1.027 ms/frame in the forest and
+0.666 in the room. Physical unmaps accounted for another 0.716 and
+0.540 ms/frame respectively. These intersections use microsecond spans
+and include tracing overhead. They point to longer lock holders worth
+investigating, without predicting how much time a change would save.
+
 ### Machine lock time by host call
 
 We grouped machine-bound host calls by entry point in a temporary
