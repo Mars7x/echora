@@ -16185,6 +16185,76 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "manual mixed binding and state replay benchmark"]
+    fn replay_mixed_binding_cost() {
+        let names = [
+            "nvnCommandBufferBindProgram",
+            "nvnCommandBufferBindVertexAttribState",
+            "nvnCommandBufferBindVertexStreamState",
+            "nvnCommandBufferBindVertexBuffer",
+            "nvnCommandBufferBindUniformBuffer",
+            "nvnCommandBufferBindStorageBuffer",
+            "nvnCommandBufferBindTexture",
+            "nvnCommandBufferBindColorState",
+            "nvnCommandBufferBindChannelMaskState",
+            "nvnCommandBufferBindDepthStencilState",
+            "nvnCommandBufferBindBlendState",
+            "nvnCommandBufferBindPolygonState",
+            "nvnCommandBufferBindUniformBuffer",
+            "nvnCommandBufferBindTexture",
+            "nvnCommandBufferBindTexture",
+            "nvnCommandBufferSetScissor",
+        ];
+        let lists: Vec<std::sync::Arc<Vec<Command>>> = (0..512)
+            .map(|list| {
+                std::sync::Arc::new(
+                    (0..128)
+                        .map(|i| {
+                            let name = names[i % names.len()];
+                            let n = (list * 128 + i) as u64;
+                            Command {
+                                name,
+                                x: if i % names.len() == 0 {
+                                    [0, n + 1, 3, 0, 0, 0, 0, 0]
+                                } else {
+                                    [0, 1, (i / 16) as u64, n, 16, 0, 0, 0]
+                                },
+                                v: [0; 8],
+                                captured: Vec::new(),
+                                states: if name.ends_with("State") {
+                                    vec![BTreeMap::new()].into()
+                                } else {
+                                    StateSnapshots::default()
+                                },
+                            }
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        let last = lists.last().unwrap().clone();
+        measure_lists(lists, |nvn| {
+            assert_eq!(nvn.render.program(0), Some(65521));
+            assert_eq!(nvn.render.program(1), Some(65521));
+            assert_eq!(nvn.render.bound_storage.get(1, 7).unwrap().x[3], 65525);
+            assert_eq!(nvn.render.bound_uniforms.get(1, 7).unwrap().x[3], 65532);
+            assert_eq!(nvn.render.bound_textures.get(1, 7), Some(&[65534, 16, 0]));
+            assert_eq!(nvn.render.scissor, Some([1, 7, 65535, 16]));
+            for command in &last[112..] {
+                if command.name.ends_with("State") {
+                    let key = without_prefix(command.name, "nvnCommandBuffer");
+                    let key = if key == "BindBlendState" {
+                        "BindBlendState/0"
+                    } else {
+                        key
+                    };
+                    assert!(nvn.render.state[key].states.ptr_eq(&command.states));
+                }
+            }
+        });
+    }
+
     fn measure_binding_replay(vertices: bool, programs: bool) {
         let lists: Vec<std::sync::Arc<Vec<Command>>> = (0..512)
             .map(|list| {

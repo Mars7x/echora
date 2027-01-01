@@ -870,6 +870,16 @@ The benchmark discards three warmups and prints ten timings in ns for
 a complete batch. It checks the last texture, buffer and scissor values.
 For a paired comparison, pin both binaries to the same CPU, alternate
 the order of builds and compare the medians of the ten timings.
+
+Use `replay_mixed_binding_cost` to test the same queue with more
+state changes. Each group of 16 commands has seven single-slot
+bindings, seven fresh state snapshots, one program bind and one
+scissor. The snapshots have empty property maps. The test checks
+programs, buffer and texture slots, snapshot identities and scissors
+after each batch. It measures dispatch and state replacement without
+draws or GPU waits. Compare it with the binding-heavy case before
+[testing a decoder change in gameplay](research.md#matching-single-slot-command-names-during-replay).
+
 For [program binding replay](research.md#program-bindings-by-stage),
 replace `replay_binding_cost` with `replay_program_binding_cost`. This
 changes one texture bind per 32 commands to a program bind and checks

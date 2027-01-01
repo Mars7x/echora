@@ -7618,6 +7618,61 @@ matched. No run recorded skipped GPU operations, stale submissions,
 sync timeouts or duplicate dispatches. Writing each trace produced a
 long frame, so these runs are unsuitable for comparing frame rates.
 
+### Matching single-slot command names during replay
+
+The [single-slot path](#single-slot-binding-replay) first removed the
+command buffer prefix and then checked for a texture, uniform, storage
+or vertex buffer binding. We tried matching the complete name first
+and only stripping the prefix for other commands. The trial also
+accepted short names and kept the same per-command budget, descriptor
+epoch and logging paths.
+
+We ran the [queue benchmarks](development.md#timing-queued-bindings)
+on CPU 4 in alternating order. Each batch replayed 65,536 commands
+(64,000 for packed state). We took the median of the last ten of
+13 batches for each workload in each process, discarded two
+warmup pairs and used 16 measured pairs. Times below are medians in
+ms per batch. The final column uses the median of the paired savings.
+
+| Commands | Control ms | Trial ms | Faster pairs | Saving |
+| --- | ---: | ---: | ---: | ---: |
+| Single-slot mix and scissors | 0.830 | 0.763 | 16 | 8.72% |
+| With program changes | 0.878 | 0.828 | 16 | 5.78% |
+| With vertex buffers | 0.822 | 0.744 | 16 | 9.69% |
+| Packed raster state | 2.359 | 2.405 | 2 | −1.69% |
+| Fresh snapshots | 2.454 | 2.529 | 0 | −3.14% |
+| Snapshots used twice | 2.265 | 2.295 | 0 | −1.34% |
+| Same snapshots throughout | 1.937 | 1.924 | 16 | 0.63% |
+
+We compared the trial to the trained `5dd6565d` control with 100 items
+per submission. The trial included the depth tracing correction from
+`6ab46521` with logging off. Both used fresh host feedback from both
+routes, identical translated and guest libraries and warm shaders.
+Values show control → trial.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame | µs/draw |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 36.674 → 37.340 | 39.817 → 35.886 | 20.555 → 20.334 | 8.273 → 8.338 |
+| Forest | First | 36.550 → 35.670 | 40.373 → 39.984 | 20.475 → 21.294 | 8.256 → 8.808 |
+| Room | First | 38.100 → 38.602 | 31.107 → 30.582 | 13.376 → 13.652 | 8.213 → 8.441 |
+| Room | Second | 38.783 → 38.311 | 30.295 → 31.032 | 13.450 → 13.793 | 8.307 → 8.499 |
+
+The FPS difference reversed on both routes. The first forest trial
+issued 1,102,539 draws against 1,127,003 for the control. Time per
+draw increased in all four pairs and replay took longer in three.
+All 9,600 intervals exceeded 16.667 ms. Both checkpoint hashes matched.
+No GPU operations were skipped, no submissions were stale and no sync
+timed out. No thread was dispatched twice concurrently. We kept the
+original decoder.
+
+We then ran the same paired CPU procedure with seven single-slot
+commands in every 16. This approximates the binding share in the
+earlier profiles. We chose the remaining commands to exercise state
+changes. The trial lost all 16 pairs, with a median paired slowdown
+of 3.83% (1.613 → 1.677 ms per batch). This mixed case can expose
+regressions hidden by the binding-heavy benchmark. It cannot predict
+the cost of draws, GPU waits or guest execution.
+
 ### Recording and replaying render targets
 
 The recorder allocated separate arrays for texture handles, view
