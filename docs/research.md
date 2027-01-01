@@ -7031,6 +7031,62 @@ interspersed across bitmap boundaries. All 4,800 intervals exceeded
 16.67 ms. Both checkpoint hashes matched and no run reported skipped
 GPU operations, stale submissions or sync timeouts.
 
+### Clearing retained pages after releasing the scheduler lock
+
+On Linux a private trial unmapped scratch pages, invalidated the TLB
+and removed residency under the machine lock. The same worker cleared
+retained backing after unlocking and before resuming guest execution.
+A one-time completion guard let a competing mapping, release or teardown
+finish the clear first. The test raced a partial remap with clearing and
+checked that a late completion left new writes intact. The decoder kept
+its checked writes under the lock, including reservation and alias checks.
+
+We compared both timings within one executable using the same completion
+guard, guest library and six translated bundles. The private runner linked
+the existing translation dispatch directly. The compiler reported 39
+profile mismatches. Each row shows inside → outside the lock, at 100
+items per submission. Times are ms/frame except p95 in ms. Unmap covers
+lock ownership during SVC 0x2d, so it excludes the deferred clear.
+
+| Route | Outside ran | Unmap | Thread 85 lock wait | Thread 85 billion instructions per window | Replay | FPS | p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest A | First | 0.654 → 0.119 | 2.370 → 1.811 | 32.49 → 34.56 | 20.841 → 21.498 | 35.901 → 35.185 | 39.260 → 40.865 |
+| Room A | Second | 0.703 → 0.114 | 2.299 → 1.842 | 64.02 → 66.08 | 13.560 → 13.825 | 36.322 → 36.845 | 32.230 → 31.904 |
+| Forest B | Second | 0.686 → 0.117 | 2.336 → 1.711 | 32.74 → 35.16 | 21.048 → 21.412 | 35.693 → 36.029 | 41.923 → 37.074 |
+| Room B | First | 0.707 → 0.115 | 2.129 → 1.510 | 62.63 → 70.96 | 13.981 → 14.074 | 37.101 → 36.534 | 31.472 → 32.473 |
+
+The second run had better FPS and p95 in every pair. Even though thread
+85 waited less, it ran more instructions and replay took longer in all
+four comparisons. We dropped the deferred clear. All 9,600 intervals
+exceeded 16.667 ms. No measured window compiled programs from SPIR-V.
+Both saves retained their checksums. No run reported double dispatches,
+skipped GPU operations, stale submissions or sync timeouts.
+
+### GPU waits between replay pieces
+
+In the [60-present traces](#guest-work-between-presents) we merged the
+dedicated worker's replay and replay lock wait spans. We measured the
+gaps between them, excluding gaps touching either trace boundary for
+the 1 ms cutoff. A gap can include scheduling and tracing overhead.
+It does not establish that the GPU was idle.
+
+For threads 1 and 62–72 we associated each GPU pre-wait with its
+enclosing NVN call on the same thread. We took the union across threads
+before intersecting with gaps of at least 1 ms. Times are ms/frame,
+including tracing overhead. The last two columns are subsets of all
+foreground pre-waits within long gaps.
+
+| Route | All gaps | Interior gaps ≥1 ms | Foreground pre-waits | Sync waits | Mapped invalidations |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 4.729 | 4.157 | 2.223 | 2.222 | 0.001 |
+| Room | 11.020 | 10.402 | 2.825 | 0.038 | 2.787 |
+
+The main thread accounted for 2.222 ms/frame of forest pre-waits.
+Room pre-waits spanned several workers, including 1.096 ms/frame on
+thread 62. These intervals help prioritize the GPU work preceding
+[marker waits](#what-keeps-marker-waits-open). They include polling and
+lock reacquisition and cannot predict the saving from any one shader.
+
 ### Comparing four 32-bit lanes together
 
 In a local build we sampled every 4,093rd call per host thread to
