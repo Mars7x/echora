@@ -1042,6 +1042,10 @@ zero padding through the end of the descriptor range. Compare `stat: ring upload
 `stat: uniform upload bytes reused` per draw across matching routes.
 The first counts all ring uploads. The second measures avoided uniform
 copies including padding. Hits still read guest memory for comparison.
+When [testing cache capacity](research.md#measuring-uniform-cache-conflicts),
+check the cost of repeated hits as well as upload traffic. Compare
+presents 3,900–4,600 separately from the first 100 forest intervals
+to see whether a change also helps after the approach.
 
 ### Timing uniform cache hits
 

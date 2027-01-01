@@ -10322,6 +10322,74 @@ The [Radeon tests](development.md#testing-guest-uniform-reuse) passed
 with dynamic uniforms on and off. They cover last-byte changes, padding,
 slot recycling and pixel readback after changing a binding in place.
 
+### Measuring uniform cache conflicts
+
+We kept the existing single candidate per bucket after testing two
+ways to double the [uniform cache](#reusing-short-guest-uniforms).
+Both alternatives cost another 4,608 bytes per recording slot on x86-64.
+Each required an exact guest address, length and full byte comparison
+on a CPU-cached ring. Recycling the slot cleared all candidates.
+
+A private probe tracked the last successful upload for every distinct
+address and length in each bucket until the recording slot reset.
+On a miss it compared the new copy with the previous one for that
+range. The table gives matching bytes including padding, grouped by
+how recently that range was used. The current entry already serves
+exact hits. The second entry alone covered 98% of the remaining
+matching bytes in the forest and 99% in the room, rounded to the
+nearest percent. The probe reused host feedback with 52 control flow
+mismatches. We excluded its frame times.
+
+| Route | Second entry | Third and fourth | Older |
+| --- | ---: | ---: | ---: |
+| Forest | 183,836,480 | 3,023,296 | 281,104 |
+| Room | 176,174,544 | 1,879,680 | 62,288 |
+
+The two-way trial retained the two most recently used distinct ranges
+per bucket. The wide trial doubled the bucket counts to 256 for large
+uniforms and 128 for short ones, still checking one candidate. We ran
+the [uniform hit benchmark](development.md#timing-uniform-cache-hits)
+on the Radeon with release builds pinned to CPU 4. Each trial had
+its own control runs. Values are median ns/hit over 24 alternating
+pairs after two warmup pairs. Every hit in this test uses the most
+recent entry.
+
+| Bytes | Control → two-way | Control → wide |
+| ---: | ---: | ---: |
+| 12 | 8.581 → 8.824 | 8.577 → 8.528 |
+| 128 | 8.542 → 9.462 | 8.538 → 8.588 |
+| 512 | 10.891 → 11.699 | 10.897 → 10.909 |
+| 4,096 | 38.171 → 45.856 | 37.628 → 44.752 |
+
+Both releases trained separately on both routes with no profile
+warnings. We compared each with fc6ee43a using adaptive submissions,
+reversing the order for pair 2. Bytes include all ring uploads per
+draw. Replay and p95 frame times are in ms.
+
+| Trial | Route and pair | Bytes/draw | Replay | FPS | p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Two-way | Forest 1 | 2673 → 2439 | 21.332 → 21.000 | 33.925 → 36.272 | 58.482 → 41.893 |
+| Two-way | Forest 2 | 2584 → 2421 | 20.579 → 20.476 | 36.889 → 36.607 | 43.254 → 36.925 |
+| Two-way | Room 1 | 2509 → 2487 | 14.004 → 13.790 | 38.499 → 38.403 | 31.244 → 30.820 |
+| Two-way | Room 2 | 2687 → 2521 | 14.197 → 13.835 | 38.833 → 38.535 | 30.448 → 31.852 |
+| Wide | Forest 1 | 2619 → 2502 | 20.385 → 20.111 | 37.506 → 37.455 | 36.294 → 35.104 |
+| Wide | Forest 2 | 2569 → 2554 | 20.158 → 20.397 | 36.842 → 36.602 | 37.788 → 42.103 |
+| Wide | Room 1 | 2491 → 2487 | 13.506 → 13.750 | 39.228 → 39.267 | 29.484 → 29.947 |
+| Wide | Room 2 | 2488 → 2523 | 13.446 → 13.642 | 39.274 → 39.097 | 29.862 → 30.028 |
+
+Two-way reduced replay time in all four pairs. Its only FPS win came
+from the forest approach, where the control averaged 17.643 FPS over
+the first 100 intervals against 24.202 for the trial. Over the last
+700 the pairs went from 39.076 to 39.055 and 40.126 to 38.751 FPS.
+Wide increased replay time in three pairs. We dropped both changes.
+
+All 19,200 release intervals exceeded 16.667 ms. The seven guest and
+translated library hashes and both checkpoint hashes matched. No
+release run compiled a program from SPIR-V, skipped GPU work, submitted
+stale commands, timed out on sync or dispatched a thread twice at once.
+Both builds passed the Radeon uniform and triangle tests with dynamic
+uniforms enabled and disabled. The installed runner stayed unchanged.
+
 ### Counting reused uniform bytes
 
 Each hit on a [guest uniform](#reusing-short-guest-uniforms) used to
