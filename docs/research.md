@@ -8558,6 +8558,36 @@ difference. All 14,400 measured intervals exceeded 16.667 ms. No run
 reported duplicate guest dispatches, skipped GPU work, stale submissions
 or sync timeouts. Both checkpoint hashes matched.
 
+### Checking for work before sleeping
+
+A trial armed a per-worker flag under the machine lock, released
+the lock and checked for notification for up to six microseconds
+or the remaining timeout, whichever was shorter. A signal before
+the worker committed to parking let it skip the sleep. A later
+signal used the worker's thread handle to unpark it. The worker
+reacquired the machine lock and checked the runnable set after
+either path, including timeouts and spurious wakes.
+
+We compared `05f05b2a` → trial at 100 items per submission with warm
+shaders and host feedback from both routes. Early wakes count waits
+that saw a notification before parking per frame, including broadcasts.
+Combined wait sums the time workers spent acquiring the machine lock
+at guest boundaries. Workers can wait concurrently.
+
+| Route | Trial ran | Early wakes/frame | Combined wait ms/frame | FPS | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 108.7 | 6.833 → 7.427 | 36.497 → 35.589 | 37.127 → 42.373 |
+| Forest | First | 110.1 | 6.943 → 7.307 | 36.603 → 36.345 | 37.952 → 36.982 |
+| Room | First | 111.0 | 7.565 → 7.819 | 38.536 → 38.605 | 30.456 → 30.642 |
+| Room | Second | 113.5 | 7.617 → 7.804 | 38.570 → 38.557 | 30.722 → 30.564 |
+
+The trial skipped many sleeps but raised combined lock waits in
+all four pairs. Both forest runs lost FPS. Room FPS changed by
+less than 0.1 in either direction. We dropped the extra polling.
+All 9,600 intervals exceeded 16.67 ms. Both checkpoints and all
+seven library hashes matched. Neither training nor comparison runs
+reported skips, stale submissions, sync timeouts or double dispatches.
+
 ### Holding the machine lock until a worker parks
 
 A trial kept the machine lock from a blocking boundary through the
