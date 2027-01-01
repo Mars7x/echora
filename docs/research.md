@@ -8031,6 +8031,40 @@ and left the installed runner unchanged. All 9,600 intervals exceeded
 work, submitted stale commands, timed out on sync or dispatched a
 thread twice concurrently.
 
+### Reusing graphics program tables after a flush
+
+A private build cleared the graphics and mesh program maps on changes
+to the present or flush epoch, retaining allocations with capacity up
+to 2,048 entries. It still dropped all entries and required the same
+attribute snapshot. A test verified that each generation change released
+old references and that oversized tables released their storage.
+
+On CPU 4 we alternated fresh and retained tables in one optimized test
+binary. Each batch inserted 65,536 graphics bindings with aligned
+handles and a shared program, resetting after 32, 256 or 512 entries.
+After two warmup pairs, median time per insertion fell from 24.89 to
+9.88 ns, 20.77 to 7.79 ns and 21.83 to 9.50 ns respectively. Retaining
+storage won all 16 pairs at each size. These timings exclude shader
+lookup and translation.
+
+With adaptive submissions and warm shader caches we compared
+`1acc1f97` → trial. Both builds used feedback from both routes. The
+trial applied without warnings and all seven translated libraries
+matched by hash.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame | Draws |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Second | 37.101 → 36.321 | 36.661 → 41.743 | 20.186 → 20.425 | 1,101,570 → 1,131,854 |
+| Forest | First | 36.959 → 37.251 | 38.588 → 37.310 | 20.260 → 20.157 | 1,117,646 → 1,109,788 |
+| Room | First | 38.960 → 38.968 | 30.046 → 30.157 | 13.635 → 13.684 | 1,370,184 → 1,379,008 |
+| Room | Second | 38.761 → 38.476 | 30.231 → 30.895 | 13.336 → 13.810 | 1,374,647 → 1,372,918 |
+
+The forest result changed direction with the draw count. Both room
+pairs increased replay time and p95. We dropped the change. All
+9,600 intervals exceeded 16.667 ms. Both checkpoint hashes matched.
+No run compiled programs from SPIR-V, skipped GPU operations, submitted
+stale commands, timed out on sync or double dispatched.
+
 ### Scanning combined shader headers once
 
 On both routes every successful graphics program resolution after a
@@ -9716,6 +9750,37 @@ These are elapsed spans, including any host work inside guest dispatch.
 Observer spans do not identify the waiting API. Tracing adds overhead,
 including a file write at the last present. These overlaps help explain
 why guest throughput alone is an unreliable predictor of frame rate.
+
+### Execution counters in late intervals
+
+We logged [per-present counters](#guest-work-between-presents) for
+thread 85 on `1acc1f97` with adaptive submissions. The forest ran at
+37.186 FPS and the room at 39.057 FPS with logging enabled. All 2,400
+intervals exceeded 16.667 ms. The [budget report](development.md#classifying-missed-60-hz-intervals)
+groups them by which execution counters also exceeded 16.667 ms.
+The two forest sections partition the full forest run.
+
+| Presents | Both | Replay only | Guest only | Neither | Mean wall ms | Mean replay ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest 3800–4600 | 222 | 509 | 0 | 69 | 26.89 | 20.11 |
+| Approach 3800–3900 | 98 | 2 | 0 | 0 | 37.39 | 29.14 |
+| Deck 3900–4600 | 124 | 507 | 0 | 69 | 25.39 | 18.83 |
+| Room 4000–5600 | 19 | 10 | 205 | 1,366 | 25.60 | 13.88 |
+
+Replay exceeded the budget in 731 forest intervals, including all 100
+on the approach. In the room the 1,366 intervals in the last group
+averaged 25.31 ms despite guest execution averaging 14.66 ms and
+replay 13.72 ms. These times overlap. A counter can include work
+that started in the preceding interval. The results suggest measuring
+the [gaps between replay pieces](#gpu-waits-between-replay-pieces)
+alongside guest scheduling in the room. They do not identify a single
+cause for each missed frame.
+
+Timestamps and guest instruction deltas matched the run reports.
+Replay continued briefly after the last snapshot, adding less than
+0.2 ms total on each route. Both checkpoint hashes matched. Neither
+run compiled programs from SPIR-V, skipped GPU operations, submitted
+stale commands, timed out on sync or double dispatched.
 
 ### CPU time inside replay pieces
 

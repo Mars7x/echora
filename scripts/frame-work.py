@@ -38,11 +38,28 @@ def summarize(label, rows):
           f"{pool/1000:7.2f} {preempt:8.2f} {draws:8.2f}")
 
 
+def budget_groups(rows):
+    """Classify late intervals by counters credited between their presents."""
+    budget_us = 16_667  # Match frame_times at microsecond resolution.
+    late = {"Both": [], "Replay only": [], "Guest only": [], "Neither": []}
+    for row in rows:
+        wall, _, guest, _, replay, *_ = row
+        if wall > budget_us:
+            if guest > budget_us:
+                label = "Both" if replay > budget_us else "Guest only"
+            else:
+                label = "Replay only" if replay > budget_us else "Neither"
+            late[label].append(row)
+    return late
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=argparse.FileType("r", errors="replace"))
     parser.add_argument("start", type=int)
     parser.add_argument("stop", type=int)
+    parser.add_argument("--budget", action="store_true",
+                        help="group missed 60 Hz intervals by guest and replay time")
     args = parser.parse_args()
     if args.stop <= args.start:
         parser.error("stop must be greater than start")
@@ -53,6 +70,15 @@ def main():
     print("Mean per interval, times in ms")
     print("Group             N    Wall  M steps   Guest    Lock  Replay   RLock    Pool  Preempt    Draws")
     summarize("All", rows)
+    if args.budget:
+        groups = budget_groups(rows)
+        missed = sum(map(len, groups.values()))
+        print(f"Over 16.667 ms wall: {missed}/{len(rows)}. Counters over 16.667 ms:")
+        for label, group in groups.items():
+            if group:
+                summarize(label, group)
+            else:
+                print(f"{label:12} {0:6}")
     size = len(rows) // 4
     if size:
         rows.sort(key=lambda row: row[6])

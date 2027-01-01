@@ -692,6 +692,26 @@ startup and shutdown, by the total number of iterations across workers.
 Each worker rotates through 256 addresses. All share one pool and the
 test verifies its final buffer count. No GPU is required.
 
+## Classifying missed 60 Hz intervals
+
+Set `ECHORA_FRAME_THREAD` to a guest thread ID from a previous run.
+After running the benchmark, use the trial directory printed at startup.
+For example, the forest window uses
+
+```sh
+python3 scripts/frame-work.py TRIAL/run.log 3800 4600 --budget
+```
+
+For the room use 4000 and 5600. The optional section counts intervals
+longer than 16,667 µs, then groups those intervals by which execution
+counters also exceeded that threshold. Guest covers the selected thread.
+Replay measures elapsed time inside replay pieces. Lock waits appear
+separately. Neither means both execution counters fit individually.
+They can overlap and work crossing a present can be credited later.
+Use the [route measurements](research.md#execution-counters-in-late-intervals)
+to choose what to trace. Run `python3 scripts/test-frame-work.py` to
+check the cutoff and counter handling.
+
 ## Measuring replay gaps
 
 Collect a short `ECHORA_TIMELINE` during a repeatable run. Set
