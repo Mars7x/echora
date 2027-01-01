@@ -8483,6 +8483,17 @@ impl Renderer {
         self.memory_barrier()
     }
 
+    /// A full dependency also orders all previous attachment writes.
+    pub(crate) fn note_full_barrier(&mut self) {
+        self.full_barrier_recorded = true;
+        self.written.clear();
+    }
+
+    /// Check before requesting commands, which consumes this guarantee.
+    pub(crate) fn full_barrier_is_last(&self) -> bool {
+        self.recording && self.full_barrier_recorded
+    }
+
     /// Order writes to indirect counts before expanding or copying them.
     /// A full barrier already covers both paths. Check before asking for
     /// the command buffer, which invalidates that state for the next use.
@@ -8492,7 +8503,7 @@ impl Renderer {
         &mut self,
         reader: CountReader,
     ) -> Result<vk::CommandBuffer, String> {
-        let ordered = self.recording && self.full_barrier_recorded;
+        let ordered = self.full_barrier_is_last();
         let commands = self.commands()?;
         let (stage, access) = match reader {
             CountReader::Compute => {
@@ -8533,15 +8544,17 @@ impl Renderer {
     /// A full memory barrier; everything written before is visible after.
     #[track_caller]
     pub(crate) fn memory_barrier(&mut self) -> Result<(), String> {
-        if self.recording && self.full_barrier_recorded {
+        if self.full_barrier_is_last() {
             // The previous barrier already orders all earlier work before
             // later work.
             self.stat("stat: redundant full barriers", 1);
             return Ok(());
         }
         let commands = self.commands()?;
+        // Also cover host uploads so a following dispatch can reuse
+        // this dependency for its uniforms and storage buffers.
         let barrier = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_WRITE)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
         self.time_span("memory_barrier", true);
         // SAFETY: recording outside rendering.
@@ -8552,7 +8565,7 @@ impl Renderer {
                 .or_default() += 1;
             self.gpu.device.cmd_pipeline_barrier(
                 commands,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::DependencyFlags::empty(),
                 &[barrier],
@@ -8561,8 +8574,7 @@ impl Renderer {
             )
         };
         self.time_span("memory_barrier", false);
-        self.full_barrier_recorded = true;
-        self.written.clear();
+        self.note_full_barrier();
         self.hazard_barriers += 1;
         Ok(())
     }

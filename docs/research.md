@@ -5394,8 +5394,10 @@ it into the driver uniform on devices without buffer addresses. Both
 paths issued a barrier for the indirect read immediately before the
 dispatch barrier. The latter already covers shader and transfer writes
 and both consumers of the grid. Echora now relies on that barrier.
-The [grid test](development.md#testing-indirect-counts) counts one
-barrier in argument preparation after the producer, down from two.
+At that point the [grid test](development.md#testing-indirect-counts)
+counted one barrier in argument preparation after the producer, down
+from two. [Sharing dispatch barriers](#sharing-full-barriers-across-compute-dispatches)
+also removes that dependency when the producer already covers it.
 Lavapipe returned (2, 3, 1) and (1, 2, 4) through both the uniform and
 the shader's workgroup count on each path. Mesh draws keep their own
 barrier before rendering.
@@ -5408,6 +5410,91 @@ limits for the first stage, task or mesh. Synthetic tests include a
 product that would wrap to zero in 32 bits. These checks do not show
 that an invalid count caused either Radeon fault. Gameplay timing and
 hardware mesh execution remain unverified.
+
+### Sharing full barriers across compute dispatches
+
+A dispatch needs earlier writes visible to its shaders and indirect
+argument reader. It also needs to make its own writes visible to later
+work and host reads. Previously, even a full barrier immediately before
+a dispatch left the renderer recording another dependency.
+
+First we included host writes in full barriers and checked for one
+after preparing textures, descriptors and indirect arguments. That
+saved about 35 pre-dispatch barriers per frame. In a single executable
+with GPU item timestamps, dispatch time changed from 5.140 to 5.110
+ms/frame in the forest and 4.972 to 4.988 in the room.
+
+We then extended the existing post-dispatch dependency to cover all
+earlier commands and host uploads. It still covers host reads. A
+following dispatch, indirect count reader or guest barrier can reuse
+it until another command requests the buffer or the submission ends.
+This also orders earlier attachment writes. Preparing an indirect grid
+consumes the dependency, so the dispatch still orders the resulting
+grid writes before both the indirect read and the uniform read.
+
+The [grid and uniform tests](development.md#testing-indirect-counts)
+passed on Radeon and with synchronization validation on Lavapipe.
+They check direct reuse and a transfer changing the grid, with buffer
+device addresses enabled and disabled, and verify the returned bytes.
+
+We compared the combined change with `cda42a57` on Radeon with adaptive
+submissions. All seven translated libraries matched. The reused host
+profile had one control flow mismatch in dispatch recording. Each row
+shows a single instrumented pair, control → shared dependencies. The
+standalone column counts explicit full barriers outside dispatches.
+GPU times are exclusive ms/frame and include timestamp overhead.
+
+| Route | Dispatches reusing a barrier/frame | Standalone barriers/frame | Standalone GPU ms | Dispatch GPU ms | All items GPU ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest | 82.69 | 262.73 → 215.48 | 0.797 → 0.723 | 5.255 → 5.097 | 17.016 → 16.659 |
+| Room | 82.53 | 227.03 → 184.58 | 0.698 → 0.638 | 4.986 → 4.975 | 14.204 → 14.111 |
+
+The room trial executed 2,033 more dispatches across 1,600 intervals.
+One program accounted for 2,010 of those, taking 19.618 ms in total
+against 1.378 ms. Earlier trials also saw both low and high counts
+for this program. The forest control had about 1.15 extra dispatches
+per frame. These comparisons include different workloads.
+
+Without timestamps the separate executables gave the following FPS,
+again control → shared dependencies. Both orders lost FPS in the
+forest, despite the lower instrumented GPU total.
+
+| Route | Trial first | Trial second |
+| --- | ---: | ---: |
+| Forest | 37.133 → 36.726 | 37.204 → 36.979 |
+| Room | 39.421 → 39.048 | 39.124 → 39.138 |
+
+To check for differences from code placement, a second private build
+selected the original or combined dependencies in one executable.
+The reused host profile had two control flow mismatches. The first
+pass favored sharing on both routes. Reversing the order reversed
+both results. One room control interval met the 60 Hz budget.
+
+| Route | Trial first | Trial second | Reused pre-dispatch barriers/frame | Fewer standalone barriers/frame |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 36.063 → 36.922 | 36.857 → 36.466 | 82.47–82.58 | 42.80–42.94 |
+| Room | 39.103 → 38.789 | 38.557 → 38.954 | 81.24–81.73 | 42.17–42.22 |
+
+Finally we trained the combined build on both routes. The profile
+applied without warnings. The translated libraries again matched.
+These pairs used normal timing and the same adaptive submission mode.
+
+| Route | Trial ran | FPS | p95 ms | Replay ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Second | 36.536 → 37.103 | 38.227 → 36.476 | 20.528 → 20.257 |
+| Forest | First | 37.497 → 37.149 | 35.538 → 37.111 | 20.080 → 20.260 |
+| Room | First | 39.323 → 38.912 | 29.712 → 30.228 | 14.041 → 13.760 |
+| Room | Second | 39.213 → 39.127 | 30.012 → 30.133 | 13.763 → 13.714 |
+
+The trained build saved about 125 barrier calls per frame across the
+two categories above. It showed no consistent FPS gain. Room FPS fell
+in both pairs despite lower replay time, with 1.2–1.3 more dispatches
+per frame. We retained the reduction in recorded dependencies in
+source and kept the installed runner unchanged. All 4,800 trial
+intervals and 4,799 of 4,800 control intervals exceeded 16.667 ms.
+Both checkpoint hashes matched. No measured run skipped GPU work,
+submitted stale commands, timed out on sync or dispatched a thread
+twice concurrently.
 
 ### Indirect counts in overlapping buffers
 

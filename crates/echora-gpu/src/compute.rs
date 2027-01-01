@@ -379,7 +379,13 @@ impl Renderer {
             }
             None => None,
         };
+        // Check after preparing indirect counts. Any grid shader,
+        // transfer or intervening submission requires a fresh barrier.
+        let ordered = self.full_barrier_is_last();
         let commands = self.commands()?;
+        if ordered {
+            self.stat("stat: dispatches after full barrier", 1);
+        }
         // Compute can overwrite images and buffers that earlier work wrote.
         // This also orders the preceding grid shader or transfer before
         // both the indirect argument read and the driver uniform read.
@@ -391,8 +397,10 @@ impl Renderer {
                     | vk::AccessFlags::UNIFORM_READ
                     | vk::AccessFlags::INDIRECT_COMMAND_READ,
             );
+        // Include earlier work in the dependency needed for host
+        // readback. This also covers a following guest barrier or dispatch.
         let after = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_WRITE)
             .dst_access_mask(
                 vk::AccessFlags::HOST_READ
                     | vk::AccessFlags::MEMORY_READ
@@ -417,15 +425,17 @@ impl Renderer {
         // SAFETY: recording outside rendering; the program and set are live.
         unsafe {
             let device = &self.gpu.device;
-            device.cmd_pipeline_barrier(
-                commands,
-                vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::DRAW_INDIRECT,
-                vk::DependencyFlags::empty(),
-                &[before],
-                &[],
-                &[],
-            );
+            if !ordered {
+                device.cmd_pipeline_barrier(
+                    commands,
+                    vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::DRAW_INDIRECT,
+                    vk::DependencyFlags::empty(),
+                    &[before],
+                    &[],
+                    &[],
+                );
+            }
             objects.cmd_bind_shaders(commands, &[vk::ShaderStageFlags::COMPUTE], &program.shaders);
             if let Some(constants) = &rescaling {
                 device.cmd_push_constants(
@@ -489,7 +499,7 @@ impl Renderer {
             );
             device.cmd_pipeline_barrier(
                 commands,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
                 vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::DependencyFlags::empty(),
                 &[after],
@@ -497,6 +507,7 @@ impl Renderer {
                 &[],
             );
         }
+        self.note_full_barrier();
         self.time_item(false);
         // Only written storage buffers come back to the guest, after the
         // next flush (the ring keeps them until it is reused).
@@ -603,7 +614,7 @@ mod tests {
                     .contains("invalid indirect count")
             );
             let mut pending = Vec::new();
-            for grid in [[2u32, 3, 1], [1, 2, 4]] {
+            for (grid, overwrite) in [([2u32, 3, 1], None), ([1, 2, 1], Some(4))] {
                 let [x, y, z] = grid;
                 dispatch.indirect = None;
                 dispatch.storage_in_place.insert(1, (args, 0, 32));
@@ -615,6 +626,10 @@ mod tests {
                         .to_vec(),
                 );
                 renderer.dispatch_deferred(&dispatch).unwrap();
+                if let Some(value) = overwrite {
+                    renderer.fill_resident(1, 12, 4, value).unwrap();
+                }
+                let z = overwrite.unwrap_or(z);
 
                 dispatch.indirect = Some((args, 4));
                 dispatch.storage_in_place.clear();
@@ -627,13 +642,21 @@ mod tests {
                         .to_vec(),
                 );
                 let key = "stat: barriers in draw";
+                let reuse = "stat: dispatches after full barrier";
+                let reused = renderer.stats.get(reuse).copied();
                 let before = renderer.stats.get(key).copied().unwrap_or(0);
                 let result = renderer
                     .dispatch_deferred_with_grid_uniform(&dispatch, Some(0))
                     .unwrap();
-                // One dependency before the grid reader. The dispatch's
-                // own barrier covers both consumers of the result.
-                assert_eq!(renderer.stats[key] - before, 1);
+                // The previous dispatch orders the grid reader unless
+                // a transfer changed the counts. Preparing the grid always
+                // requires a new dependency before the indirect dispatch.
+                assert_eq!(
+                    renderer.stats.get(key).copied().unwrap_or(0) - before,
+                    u64::from(overwrite.is_some())
+                );
+                assert_eq!(renderer.stats.get(reuse).copied(), reused);
+                assert!(renderer.full_barrier_is_last());
                 pending.push((result[0].1, [208, x, y, z, x, y, z]));
             }
             renderer.flush().unwrap();
@@ -1933,20 +1956,36 @@ mod tests {
             page_table: Default::default(),
             pool: Default::default(),
         };
+        let key = "stat: dispatches after full barrier";
+        renderer.guest_barrier(0x11).unwrap();
         let pending = renderer.dispatch_deferred(&dispatch).unwrap();
         assert_eq!(renderer.descriptor_usage(), (1, [1, 0, 1, 0]));
         assert_eq!(pending.len(), 1);
         let (binding, token) = pending[0];
         assert_eq!(binding, 1);
+        assert_eq!(renderer.take_stats().get(key), Some(&1));
+        dispatch.uniforms.get_mut(&0).unwrap()[4] = 2;
+        let second = renderer.dispatch_deferred(&dispatch).unwrap()[0].1;
+        assert_eq!(renderer.take_stats().get(key), Some(&1));
+        renderer.guest_barrier(0x12).unwrap();
+        assert_eq!(
+            renderer.take_stats().get("stat: redundant full barriers"),
+            Some(&1)
+        );
         renderer.flush().unwrap();
         assert_eq!(renderer.descriptor_usage(), (0, [0; 4]));
         assert_eq!(
             renderer.take_reads(&[token])[&token],
             [0xaa, 0xaa, 0xaa, 0xaa, 0x79, 0x56, 0x34, 0x12]
         );
+        assert_eq!(
+            renderer.take_reads(&[second])[&second],
+            [0xaa, 0xaa, 0xaa, 0xaa, 0x7a, 0x56, 0x34, 0x12]
+        );
         // The previous dispatch left value.y in this ring slot.
         dispatch.uniforms.get_mut(&0).unwrap().truncate(4);
         let results = renderer.dispatch(&dispatch).unwrap();
+        assert!(!renderer.take_stats().contains_key(key));
         assert_eq!(
             results[&1],
             [0xaa, 0xaa, 0xaa, 0xaa, 0x78, 0x56, 0x34, 0x12]

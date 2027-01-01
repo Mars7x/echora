@@ -1291,7 +1291,13 @@ VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FE
 
 The grid test checks both buffer device addresses and the transfer
 fallback. It reads back the dispatch dimensions and the driver uniform
-for two different grids. The mesh test checks that the output barrier
+for two different grids. The first follows a compute write directly.
+A transfer replaces the second grid's Z count before the read and
+forces a new dependency. Both paths require a barrier between preparing
+the grid and consuming it. Run the same command with the test filter
+`a_dispatch_stores_a_uniform` to check consecutive dispatches, distinct
+host uploads, the following guest barrier and a fresh submission.
+The mesh test checks that the output barrier
 remains in place even when a preceding barrier orders the count source.
 The range tests cover alignment and arithmetic overflow. Callers still
 need to supply a live buffer with four bytes for a mesh count or
@@ -1615,7 +1621,7 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 42 examples
+The common runtime and translator contain the following 43 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
@@ -1630,6 +1636,7 @@ memory layout. Only one title supplied the gameplay measurements.
 | Draw setup | [Share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [reuse resolved graphics programs](research.md#reusing-resolved-graphics-programs), [index texture descriptors in blocks](research.md#indexing-texture-descriptors-in-blocks), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [read flags from live texture pools](research.md#looking-up-texture-pool-flags), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Repeated vertex input layouts, translated stage pairs or texture sampling |
 | GPU submissions | [Adjust the batch limit](research.md#adaptive-vulkan-batching) and [submit uniform writes earlier](research.md#submitting-bounded-uniform-writes-earlier) (both opt-in) | Long sequences of draws that fill batches or compute writes followed by CPU reads |
 | GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait), [reuse unchanged guest uniforms](research.md#reusing-short-guest-uniforms), [inline visibility report lookups](research.md#inlining-the-visibility-history-lookup), [recheck the last resident pool](research.md#rechecking-the-last-resident-memory-pool), [check packed imports earlier](research.md#checking-packed-imports-before-a-long-reverse-scan) | Repeated pool accesses, packed imports, live DMA-BUF pages, overlapping submissions, short GPU uniforms, repeated nonempty guest uniforms in a CPU-cached ring or visibility report reads |
+| Vulkan synchronization | [Reuse dispatch barriers](research.md#sharing-full-barriers-across-compute-dispatches) | Consecutive compute work or a full barrier next to a dispatch |
 | Shader translation | [Write SPIR-V results directly](research.md#writing-spir-v-results-directly), [use constant zero accumulators](research.md#zero-accumulators-in-packed-cooperative-matrices), [reuse right matrix operands](research.md#reusing-the-right-operand-of-packed-cooperative-matrices), [reuse either eight-column half](research.md#reusing-eight-columns-of-a-packed-matrix), [cache zero page entries](research.md#caching-zero-page-table-entries), [look up floating-point atomic addresses directly](research.md#direct-page-lookups-for-floating-point-atomic-additions) | Generating SPIR-V, packed cooperative matrices, repeated unmapped pages or global FP32 atomic additions |
 | Streaming | [Compare repeated packets in guest memory](research.md#comparing-repeated-streaming-packets-in-guest-memory) | Repeated inputs to the streaming decoder |
 
