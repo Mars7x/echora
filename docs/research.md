@@ -7915,6 +7915,82 @@ matched. No run recorded skipped GPU operations, stale submissions,
 sync timeouts or duplicate dispatches. Writing each trace produced a
 long frame, so these runs are unsuitable for comparing frame rates.
 
+### Sampling foreground work while replay waits
+
+We repeated the [foreground trace](#foreground-recording-between-replay-pieces)
+on `136c12af` with adaptive submissions. We used 60 presents starting
+at 4,160 in the forest and 4,600 in the room, selecting guest threads
+1 and 62–72. A separate calculation with one mask per microsecond
+matched the [gap report](development.md#measuring-replay-gaps). Times
+are ms per frame including tracing overhead. Solo with recording is
+a subset of solo.
+
+| Route | Interior gaps ≥1 ms | GPU pre-wait | Other NVN | Solo | Parallel | No foreground run | Solo with recording |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 3.6313 | 1.9369 | 0.7319 | 0.2837 | 0.0233 | 0.6555 | 0.2413 |
+| Room | 9.6748 | 2.6603 | 1.5144 | 2.9155 | 1.1762 | 1.4084 | 2.7212 |
+
+To locate the code running in those periods, a temporary build tagged
+CPU samples with the replay worker's state. We set a flag immediately
+before waiting on the work condition variable and cleared it on return.
+The flag includes short waits and wake latency. An already pending
+notification can return immediately. We sampled both full gameplay
+windows independently of the timeline runs.
+
+| Route | Foreground samples with flag | Inside Recorder::call | Foreground samples without flag | Inside Recorder::call |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 1,194 | 79 | 13,868 | 598 |
+| Room | 9,996 | 835 | 20,494 | 398 |
+
+The recorder handles object and management calls as well as recording.
+Its share in the room rose from 1.9% to 8.4% while replay waited.
+Samples count CPU activity across workers and cannot establish how
+much a faster recorder would shorten the frame. The private build
+reused compiler feedback and included control flow mismatches.
+
+### Separating command recording from object calls
+
+We prevented the compiler from inlining `record_known` into the shared
+recorder entry point. Capture rules, command buffer locking and the
+per-thread buffer cache stayed the same. We alternated optimized test
+binaries on CPU 4 for two warmup pairs and 16 measured pairs. The
+[recording batches](development.md#timing-register-command-recording)
+contain 65,536 commands. The short script includes buffer management
+and publication.
+
+| Workload | Control | Separate function | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Registers | 2.023 ms | 1.952 ms | 16/16 |
+| Counters and state | 2.005 ms | 1.944 ms | 16/16 |
+| Packed states | 4.135 ms | 4.006 ms | 16/16 |
+| Arrays | 5.933 ms | 5.360 ms | 16/16 |
+| Short recording | 436 ns | 448 ns | 3/16 |
+
+In the trained control the symbol for `Recorder::call` occupied
+106.1 KiB. With separate recording the two symbols occupied 74.7 and
+29.2 KiB. The change preserves the same recorded commands. Its
+performance depends on the compiler and the mix of recordings.
+
+We trained the trial on both routes. The host profile applied without
+warnings. All seven translated libraries matched the control. Both
+builds used adaptive submissions and warm shader caches. The table
+shows control → separate recording.
+
+| Route | Trial ran | FPS | p95 ms | Main guest execution ms/frame |
+| --- | --- | ---: | ---: | ---: |
+| Forest | Second | 37.194 → 37.244 | 37.494 → 35.959 | 10.134 → 10.355 |
+| Forest | First | 37.044 → 37.209 | 36.678 → 36.553 | 10.288 → 10.262 |
+| Room | First | 39.244 → 39.198 | 29.785 → 29.860 | 7.851 → 7.913 |
+| Room | Second | 39.013 → 39.030 | 30.010 → 30.045 | 7.908 → 7.870 |
+
+Forest FPS and p95 improved slightly in both orders. Room FPS moved
+by less than 0.05 in either direction. Main guest execution varied
+in both directions. We kept the faster batch recording path in source
+and left the installed runner unchanged. All 9,600 intervals exceeded
+16.667 ms and both checkpoint checksums matched. No run skipped GPU
+work, submitted stale commands, timed out on sync or dispatched a
+thread twice concurrently.
+
 ### Scanning combined shader headers once
 
 On both routes every successful graphics program resolution after a

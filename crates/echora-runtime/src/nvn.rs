@@ -3310,6 +3310,8 @@ impl Recorder {
         self.call(name, call, core)
     }
 
+    // Keep the recording loop separate from management and property calls.
+    #[inline(never)]
     fn record_known(
         &self,
         name: &'static str,
