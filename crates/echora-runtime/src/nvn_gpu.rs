@@ -937,6 +937,16 @@ struct InputWrite {
 /// order when several spans cover a request.
 struct GuestFileIndex {
     generation: usize,
+    current: GuestFileLayout,
+    // A transient pool can disappear and return between submissions.
+    // Retain one prior translation, never its pending write results.
+    previous: Option<GuestFileLayout>,
+    input_writes: Box<[Option<InputWrite>; 128]>,
+    /// Lookups and spans walked in the current profiling interval.
+    walks: std::cell::Cell<[u64; 2]>,
+}
+
+struct GuestFileLayout {
     /// Original order breaks ties between aliases. Compare it before
     /// sorting thousands of spans again after pool recreation.
     mappings: Vec<(u64, u64, i32, u64)>,
@@ -944,9 +954,6 @@ struct GuestFileIndex {
     buckets: super::SpanBuckets,
     // Remember search positions for nearby requests within this generation.
     hints: [std::cell::Cell<usize>; 32],
-    input_writes: Box<[Option<InputWrite>; 128]>,
-    /// Lookups and spans walked in the current profiling interval.
-    walks: std::cell::Cell<[u64; 2]>,
 }
 
 struct GuestFileSpan {
@@ -964,8 +971,8 @@ impl Default for GuestFileIndex {
     }
 }
 
-impl GuestFileIndex {
-    fn new(generation: usize, mappings: impl Iterator<Item = (u64, u64, i32, u64)>) -> Self {
+impl GuestFileLayout {
+    fn new(mappings: impl Iterator<Item = (u64, u64, i32, u64)>) -> Self {
         let mappings: Vec<_> = mappings.collect();
         let mut spans: Vec<_> = mappings
             .iter()
@@ -991,11 +998,20 @@ impl GuestFileIndex {
         let mut buckets = super::SpanBuckets::default();
         buckets.rebuild(&spans, |span| span.guest);
         Self {
-            generation,
             mappings,
             spans,
             buckets,
             hints: Default::default(),
+        }
+    }
+}
+
+impl GuestFileIndex {
+    fn new(generation: usize, mappings: impl Iterator<Item = (u64, u64, i32, u64)>) -> Self {
+        Self {
+            generation,
+            current: GuestFileLayout::new(mappings),
+            previous: None,
             input_writes: Box::new(std::array::from_fn(|_| None)),
             walks: Default::default(),
         }
@@ -1006,30 +1022,40 @@ impl GuestFileIndex {
         generation: usize,
         mappings: impl Iterator<Item = (u64, u64, i32, u64)> + Clone,
     ) {
-        if self.mappings.iter().copied().eq(mappings.clone()) {
-            // Only the guest-to-file translation is unchanged. The
-            // allocation and the writes to those bytes may be new.
-            self.generation = generation;
-            self.input_writes.fill_with(|| None);
-        } else {
-            let walks = self.walks.get();
-            *self = Self::new(generation, mappings);
-            self.walks.set(walks);
+        self.generation = generation;
+        self.input_writes.fill_with(|| None);
+        if self.current.mappings.iter().copied().eq(mappings.clone()) {
+            return;
         }
+        if let Some(previous) = &mut self.previous
+            && previous.mappings.iter().copied().eq(mappings.clone())
+        {
+            std::mem::swap(&mut self.current, previous);
+            return;
+        }
+        let next = GuestFileLayout::new(mappings);
+        self.previous = Some(std::mem::replace(&mut self.current, next));
     }
 
     /// First mapping starting after this address. Validate both neighbors
     /// because the same 64 KiB band can contain multiple mapping starts.
     #[inline]
     fn after(&self, address: u64) -> usize {
-        let hint = &self.hints[(address >> 16) as usize % self.hints.len()];
+        let hint = &self.current.hints[(address >> 16) as usize % self.current.hints.len()];
         let at = hint.get();
-        if (at == 0 || self.spans[at - 1].guest <= address)
-            && self.spans.get(at).is_none_or(|next| next.guest > address)
+        if (at == 0 || self.current.spans[at - 1].guest <= address)
+            && self
+                .current
+                .spans
+                .get(at)
+                .is_none_or(|next| next.guest > address)
         {
             return at;
         }
-        let at = self.buckets.after(&self.spans, address, |span| span.guest);
+        let at = self
+            .current
+            .buckets
+            .after(&self.current.spans, address, |span| span.guest);
         hint.set(at);
         at
     }
@@ -1038,7 +1064,7 @@ impl GuestFileIndex {
         let after = guest.end.checked_sub(1).map_or(0, |last| self.after(last));
         let [lookups, walked] = self.walks.get();
         self.walks.set([lookups + 1, walked]);
-        self.spans[..after]
+        self.current.spans[..after]
             .iter()
             .rev()
             .take_while(move |span| span.furthest_end > guest.start)
@@ -1069,7 +1095,7 @@ impl GuestFileIndex {
     fn covering_range(&self, guest: u64, used: u64, length: u64) -> Option<SharedRange> {
         let end = guest.checked_add(used)?;
         let after = self.after(guest);
-        let span = self.spans[..after]
+        let span = self.current.spans[..after]
             .iter()
             .rev()
             .take_while(|span| span.furthest_end >= end)
@@ -1858,7 +1884,7 @@ impl Backend {
             notes.insert("stat: shared span index spans walked".into(), walked);
             notes.insert(
                 "stat: shared span index spans".into(),
-                index.spans.len() as u64,
+                index.current.spans.len() as u64,
             );
         }
         for (name, &amount) in &self.stats {
@@ -23969,7 +23995,7 @@ mod pool_tests {
         let a = (0x1000, 0x100, 3, 0x8000);
         let b = (0x1000, 0x80, 4, 0x9000);
         let mut index = GuestFileIndex::new(1, [a, b].into_iter());
-        let original = index.spans.as_ptr();
+        let original = index.current.spans.as_ptr();
         index.input_writes[7] = Some(super::InputWrite {
             guest: 0x1000..0x1010,
             revision: 2,
@@ -23978,7 +24004,7 @@ mod pool_tests {
         assert_eq!(index.overlapping(0x1000..0x1010).count(), 2);
         index.refresh(2, [a, b].into_iter());
         assert_eq!(index.generation, 2);
-        assert_eq!(index.spans.as_ptr(), original);
+        assert_eq!(index.current.spans.as_ptr(), original);
         assert!(index.input_writes.iter().all(Option::is_none));
         assert_eq!(index.range(0x1000, 4).unwrap().file, 3);
         index.refresh(3, [b, a].into_iter());
@@ -23989,6 +24015,32 @@ mod pool_tests {
         index.refresh(5, std::iter::empty());
         assert!(index.range(0x1000, 4).is_none());
         assert_eq!(index.walks.get(), [1, 2]);
+    }
+
+    #[test]
+    fn returning_layout_keeps_alias_priority_but_discards_write_results() {
+        let a = (0x1000, 64, 1, 0);
+        let b = (0x1000, 32, 2, 128);
+        let mut index = GuestFileIndex::new(1, [a, b].into_iter());
+        let first = index.current.spans.as_ptr();
+        assert_eq!(index.range(0x1000, 8).unwrap().file, 1);
+        index.refresh(2, [b].into_iter());
+        assert_eq!(index.range(0x1000, 8).unwrap().file, 2);
+        index.input_writes[0] = Some(super::InputWrite {
+            guest: 0x1000..0x1008,
+            revision: 1,
+            serial: Some(9),
+        });
+        index.refresh(3, [a, b].into_iter());
+        assert_eq!(index.current.spans.as_ptr(), first);
+        assert_eq!(index.generation, 3);
+        assert!(index.input_writes.iter().all(Option::is_none));
+        assert_eq!(index.range(0x1000, 8).unwrap().file, 1);
+        index.refresh(4, [b].into_iter());
+        index.refresh(5, [b, a].into_iter());
+        assert_eq!(index.range(0x1000, 8).unwrap().file, 2);
+        index.refresh(6, [(0x1000, 32, 2, 256)].into_iter());
+        assert_eq!(index.range(0x1000, 8).unwrap().start, 256);
     }
 
     #[test]
@@ -24009,6 +24061,7 @@ mod pool_tests {
             for len in [0, 1, 2, 32, 256] {
                 let end = start + len;
                 let expected: Vec<_> = index
+                    .current
                     .spans
                     .iter()
                     .rev()
@@ -24057,9 +24110,10 @@ mod pool_tests {
                 let addr = (i << 16) + delta;
                 assert_eq!(
                     index.after(addr),
-                    index.spans.partition_point(|s| s.guest <= addr)
+                    index.current.spans.partition_point(|s| s.guest <= addr)
                 );
                 let expected = index
+                    .current
                     .spans
                     .iter()
                     .filter(|span| span.guest <= addr && addr < span.end)
@@ -24075,7 +24129,7 @@ mod pool_tests {
                 assert_eq!(index.range(addr, 1), expected);
             }
         }
-        assert_eq!(index.after(u64::MAX), index.spans.len());
+        assert_eq!(index.after(u64::MAX), index.current.spans.len());
         assert_eq!(GuestFileIndex::default().after(u64::MAX), 0);
     }
 

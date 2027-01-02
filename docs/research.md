@@ -6697,6 +6697,52 @@ tested. All 28,800 measured intervals exceeded 16.667 ms. No run
 reported skipped GPU operations, stale submissions, sync timeouts
 or double dispatches. Both checkpoint hashes matched.
 
+### Reusing a returning guest memory layout
+
+A diagnostic build recorded the sizes of consecutive guest-to-file
+mapping lists and the lengths of their matching prefixes and suffixes.
+The final 1,728 forest changes alternated between 4,517 and 4,518
+entries, with the same 3,937 before the change and 580 after it.
+The room ended with 2,785 changes between 4,524 and 4,525 entries,
+with 1,419 before and 3,105 after. Those counts suggested that the
+same temporary pool kept returning. They cannot establish that the
+returning file bytes are identical.
+
+The shared index now retains one previous layout alongside the current
+one. On a change, it compares every guest address, length, file and
+offset in original lookup order before reusing a layout. This preserves
+priority between aliases. Search hints stay with their own sorted
+spans and buckets. Cached write results, including misses, are cleared
+on every generation change even when a layout matches. The extra
+storage is one mapping list, span vector, bucket table and 32 hints.
+A workload with constantly changing layouts can pay for another
+comparison without saving a sort.
+
+The training build recorded these counts over the full processes,
+including startup. Each row accounts for every refresh in that run.
+
+| Route | Refreshes | Current layout | Previous layout | Rebuild |
+| --- | ---: | ---: | ---: | ---: |
+| Forest | 2,928 | 350 | 1,776 | 802 |
+| Room | 3,798 | 1,015 | 1,942 | 841 |
+
+The production runs used adaptive submission, the same checkpoints
+and separate profile training for the baseline at `a5317c47` and the
+trial. Replay and p95 frame times are in milliseconds per frame.
+
+| Route | Ran first | Baseline FPS | Trial FPS | Baseline replay | Trial replay | Baseline p95 | Trial p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | Baseline | 37.181 | 37.758 | 19.898 | 19.788 | 37.143 | 34.969 |
+| Forest | Trial | 36.977 | 37.622 | 20.376 | 20.134 | 38.568 | 35.916 |
+| Room | Trial | 38.758 | 39.342 | 13.530 | 13.433 | 30.599 | 30.462 |
+| Room | Baseline | 39.089 | 39.036 | 13.994 | 13.393 | 30.019 | 30.675 |
+
+Replay decreased in all four comparisons. Forest FPS and p95 improved
+in both orders. Room FPS and p95 moved in both directions. All 9,600
+intervals exceeded 16.667 ms. Both checkpoint hashes matched. No run
+reported skipped GPU operations, stale submissions, sync timeouts or
+double dispatches. Only one title supplied the gameplay measurements.
+
 ### Finding the last overlapping import during projection
 
 For each nonempty page run, the replay worker searches the prefix

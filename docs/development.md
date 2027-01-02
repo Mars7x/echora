@@ -127,6 +127,21 @@ The three rows give median nanoseconds per list with unchanged bindings,
 an unrelated pending write and a changing ninth handle. The regression
 test also checks missing handles, duplicates and overlapping writes.
 
+### Checking guest memory layout reuse
+
+Run the index tests after changing pool publication or lookup order.
+
+```sh
+cargo test --frozen -p echora-runtime --lib -- shared_span returning_layout
+```
+
+The [previous layout](research.md#reusing-a-returning-guest-memory-layout)
+can save a sort when a pool disappears and returns. Test alias order
+and changed offsets even when the number of spans matches. A layout
+hit must still invalidate cached write results. When profiling a new
+game, count exact returns separately from unchanged layouts and
+compare replay time in both run orders.
+
 ### Checking GPU write projection
 
 Run the page mapping and write overlap tests after changing import
@@ -1695,7 +1710,7 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 50 examples
+The common runtime and translator contain the following 51 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
@@ -1709,7 +1724,7 @@ memory layout. Only one title supplied the gameplay measurements.
 | NVN recording and replay | [Streamline nested calls](research.md#replaying-single-handles-and-prefetching-sibling-commands), [separate command recording from object calls](research.md#separating-command-recording-from-object-calls), [read arguments from registers](research.md#recording-register-arguments-directly), [borrow recorded commands](research.md#borrowing-commands-during-replay), [reuse command list entries](research.md#replacing-recorded-command-lists-in-place), [replay packed raster state](research.md#replaying-packed-raster-state-directly), [update state entries in place](research.md#updating-recorded-state-entries-in-place), [reuse captured blend colors](research.md#reusing-blend-color-storage), [separate live lookups from archive restores](research.md#separating-live-command-list-lookups-from-archive-restores) | Large command batches, short recordings, nested calls, repeated list handles or frequent vertex and raster state changes |
 | Draw setup | [Skip short-stride prefetch on AVX2](research.md#skipping-prefetch-on-short-texture-strides), [reuse index bindings across offsets](research.md#reusing-index-bindings-across-offsets), [share decoded vertex layouts](research.md#sharing-the-decoded-vertex-layout-with-shader-setup), [reuse resolved graphics programs](research.md#reusing-resolved-graphics-programs), [index texture descriptors in blocks](research.md#indexing-texture-descriptors-in-blocks), [reuse texture storage lookups](research.md#reusing-texture-storage-within-one-sample), [read flags from live texture pools](research.md#looking-up-texture-pool-flags), [rule out unrelated render targets](research.md#ruling-out-render-targets-before-decoding-texture-properties) | Multiple slices of one index buffer, repeated vertex layouts, translated stage pairs or texture sampling |
 | GPU submissions | [Adjust the batch limit](research.md#adaptive-vulkan-batching) and [submit uniform writes earlier](research.md#submitting-bounded-uniform-writes-earlier) (both opt-in) | Long sequences of draws that fill batches or compute writes followed by CPU reads |
-| GPU memory | [Stop at the last overlapping import](research.md#finding-the-last-overlapping-import-during-projection), [reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait), [reuse unchanged guest uniforms](research.md#reusing-short-guest-uniforms), [inline visibility report lookups](research.md#inlining-the-visibility-history-lookup), [recheck the last resident pool](research.md#rechecking-the-last-resident-memory-pool), [check packed imports earlier](research.md#checking-packed-imports-before-a-long-reverse-scan) | Frequent page table rebuilds, repeated pool accesses, packed imports, live DMA-BUF pages, overlapping submissions, short GPU uniforms, repeated nonempty guest uniforms in a CPU-cached ring or visibility report reads |
+| GPU memory | [Reuse returning guest layouts](research.md#reusing-a-returning-guest-memory-layout), [stop at the last overlapping import](research.md#finding-the-last-overlapping-import-during-projection), [reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait), [reuse unchanged guest uniforms](research.md#reusing-short-guest-uniforms), [inline visibility report lookups](research.md#inlining-the-visibility-history-lookup), [recheck the last resident pool](research.md#rechecking-the-last-resident-memory-pool), [check packed imports earlier](research.md#checking-packed-imports-before-a-long-reverse-scan) | Alternating pool layouts, frequent page table rebuilds, repeated pool accesses, packed imports, live DMA-BUF pages, overlapping submissions, short GPU uniforms, repeated nonempty guest uniforms in a CPU-cached ring or visibility report reads |
 | Vulkan synchronization | [Reuse dispatch barriers](research.md#sharing-full-barriers-across-compute-dispatches) | Consecutive compute work or a full barrier next to a dispatch |
 | Shader translation | [Write SPIR-V results directly](research.md#writing-spir-v-results-directly), [use constant zero accumulators](research.md#zero-accumulators-in-packed-cooperative-matrices), [reuse right matrix operands](research.md#reusing-the-right-operand-of-packed-cooperative-matrices), [reuse either eight-column half](research.md#reusing-eight-columns-of-a-packed-matrix), [pad packed matrix rows](research.md#padding-packed-matrix-rows), [cache zero page entries](research.md#caching-zero-page-table-entries), [look up floating-point atomic addresses directly](research.md#direct-page-lookups-for-floating-point-atomic-additions) | Generating SPIR-V, packed cooperative matrices, repeated unmapped pages or global FP32 atomic additions |
 | Streaming | [Compare repeated packets in guest memory](research.md#comparing-repeated-streaming-packets-in-guest-memory) | Repeated inputs to the streaming decoder |
