@@ -2243,7 +2243,7 @@ volume. A missing heap group means the driver did not report a budget.
 | Variable | Effect |
 |---|---|
 | `ECHORA_WORKERS=N` or `auto` | Run guest threads on N host threads; `auto` (the default) is one per host CPU, at most 6, and `ECHORA_WORKERS=1` forces one worker. Overrides the settings' `[cpu] workers` (`"auto"` or 1-6, default `"auto"`: `echora_config::DEFAULT_WORKERS`). Each worker owns the application cores `c` with `c % N` equal to its index. |
-| `ECHORA_PARALLEL_SLICE=N` | Guest instructions per slice when several workers run (default 50,000). Each slice end takes the global machine lock, so short slices make workers wait for each other. |
+| `ECHORA_PARALLEL_SLICE=N` | Guest instructions per slice when several workers run (default 50,000). Each slice end takes the global machine lock. With adaptive submissions, [test 100,000](research.md#parallel-slices-with-adaptive-and-fixed-gpu-batches) to reduce lock traffic. Longer slices can increase guest polling work. |
 | `ECHORA_SCHEDULER_SLICE=N` | Guest instructions per scheduling slice (default 1,000). |
 | `ECHORA_SERIAL_GUEST`, `ECHORA_ONE_CORE`, `ECHORA_ANY_CORE`, `ECHORA_FLAT_PRIORITY`, `ECHORA_PARALLEL_THREADS`, `ECHORA_EXCLUSIVE_THREADS`, `ECHORA_NO_TIMESLICE`, `ECHORA_TRACE_WORKERS`, `ECHORA_CORE_MAP` | Diagnostics for narrowing down multi-worker faults. |
 | `ECHORA_VIRTUAL_CLOCK` | A timing experiment. |

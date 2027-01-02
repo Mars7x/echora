@@ -6697,6 +6697,47 @@ tested. All 28,800 measured intervals exceeded 16.667 ms. No run
 reported skipped GPU operations, stale submissions, sync timeouts
 or double dispatches. Both checkpoint hashes matched.
 
+### Parallel slices with adaptive and fixed GPU batches
+
+The [earlier slice comparison](#worker-scheduling-in-the-starting-room)
+used a 200,000-instruction trial on a much slower build. We retested
+on `457d8b8a` using 100,000 instructions, the existing upper limit for
+checking timed waits when a deadline is pending. Service calls and
+preemption requests can end either slice earlier. Every run used the
+same runner and translated libraries. We varied only the slice and
+submission settings between runs.
+
+Each cell gives **50,000 / 100,000** in that order. The first-run
+column identifies which slice ran first in the pair. Host returns
+count only the scheduler's `host boundary` events per frame. Held
+time covers all measured machine lock boundaries. Wait time sums
+workers and can include simultaneous waits. Times are ms per frame.
+
+| GPU batch | Route | First run | FPS | p95 | Host returns | Lock held | Combined wait |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Adaptive | Forest | 50k | 37.377 / 37.896 | 38.164 / 36.048 | 1392 / 840 | 5.591 / 5.295 | 6.829 / 6.380 |
+| Adaptive | Room | 100k | 39.293 / 39.392 | 29.955 / 29.853 | 1215 / 767 | 5.640 / 5.398 | 7.625 / 7.137 |
+| Adaptive | Forest | 100k | 37.349 / 37.590 | 35.807 / 35.542 | 1354 / 855 | 5.592 / 5.260 | 6.794 / 6.350 |
+| Adaptive | Room | 50k | 39.544 / 40.026 | 30.038 / 29.767 | 1212 / 755 | 5.642 / 5.370 | 7.582 / 7.210 |
+| 100 | Forest | 100k | 37.859 / 37.381 | 34.739 / 35.795 | 1347 / 876 | 5.484 / 5.243 | 6.708 / 6.293 |
+| 100 | Room | 50k | 38.960 / 39.185 | 30.415 / 30.323 | 1245 / 782 | 5.578 / 5.420 | 7.418 / 7.210 |
+| 100 | Forest | 50k | 36.584 / 37.468 | 40.982 / 35.109 | 1317 / 840 | 5.476 / 5.400 | 6.665 / 6.716 |
+| 100 | Room | 100k | 39.175 / 39.269 | 30.329 / 30.432 | 1226 / 780 | 5.572 / 5.393 | 7.431 / 7.150 |
+
+The longer slice reduced host returns by 35–40% and lock ownership by
+0.076–0.332 ms/frame. With adaptive submissions, FPS and p95 improved
+in all four pairs. With fixed batches the forest results reversed
+between orders, and the room p95 changed by about 0.1 ms in either
+direction. Thread 85 executed more instructions in every longer-slice
+run. In the fixed-batch forest pair that slowed down, it went from
+37.8 to 43.8 million instructions per frame and its guest execution
+time rose from 15.88 to 17.00 ms/frame. That exceeded the reduction in
+lock time. The default stays at 50,000.
+
+Both checkpoint hashes matched. All 19,200 intervals exceeded 16.667 ms.
+No run reported skipped GPU operations, stale submissions, sync timeouts
+or double dispatches. These measurements cover one title on one host.
+
 ### Reusing a returning guest memory layout
 
 A diagnostic build recorded the sizes of consecutive guest-to-file
