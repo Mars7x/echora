@@ -6697,6 +6697,82 @@ tested. All 28,800 measured intervals exceeded 16.667 ms. No run
 reported skipped GPU operations, stale submissions, sync timeouts
 or double dispatches. Both checkpoint hashes matched.
 
+### Padding packed matrix rows
+
+In the packed cooperative path, each group of four lanes stages four
+adjacent words. With eight words per line, the eight groups start at
+offsets 0, 8, 16 and 24 modulo 32 words, repeated twice. At twelve
+words the starts are 0, 12, 24, 4, 16, 28, 8 and 20. Together the
+writes cover all 32 offsets. This applies to rows of A, columns of B
+and rows of half-precision C and D. The float accumulator layout stays
+the same. For a single HMMA, lanes zero the unused B columns using the
+two four-word groups in each padded line.
+
+The [translator](development.md#checking-packed-matrix-scratch-space)
+chooses twelve words only when the guest shared array and matrix
+scratch together fit within a 16 KiB budget. Each 32-lane subgroup
+needs 2,304 bytes for three padded tiles and another 1,024 bytes if
+any HMMA uses a float accumulator. Beyond this budget the translator
+keeps the original eight-word stride. The budget limits when padding
+is added. It does not cap the guest allocation. The measured shader
+uses 6,688 guest bytes and four subgroups, totaling 15,904 bytes with
+padding. No title, shader identifier or address selects the change.
+
+We first tried dropping the barrier before writing a nonzero C when
+no product was reused. Barriers fell from 289 to 256. The dispatch
+saved 1.2 and 1.3 µs in the room and cost another 1.5 and 2.0 µs in
+the forest. We retained the original barriers for the stride tests.
+
+With GPU item timestamps enabled we switched layouts in one private
+executable and reversed the order for pair 2. This probe used adaptive
+submissions and reused host feedback with 127 control flow mismatches.
+The table gives exclusive GPU ms/frame, compact → padded. The matrix
+dispatch ran once per interval.
+
+| Route and pair | Matrix | All dispatches |
+| --- | ---: | ---: |
+| Forest 1 | 0.6337 → 0.4870 | 5.1258 → 5.1409 |
+| Forest 2 | 0.6318 → 0.4924 | 5.1101 → 4.9623 |
+| Room 1 | 0.6348 → 0.5006 | 4.9168 → 4.8634 |
+| Room 2 | 0.6407 → 0.4972 | 4.9620 → 4.7527 |
+
+The final budget check produced the same matrix module byte for byte
+and measured 0.5027 ms in another room run. All 78 control and 75
+budgeted compute modules captured at present 4,160 passed Vulkan 1.3
+validation. Only the matrix module changed among the 75 matching keys.
+It retained 190 cooperative loads, 125 multiply-adds, 125 cooperative
+stores and 289 barriers. Both strides matched the unpacked reference
+across 64 simulated lanes for half and float accumulators.
+
+With timestamps off we compared the separately trained release against
+fc6ee43a, then switched layouts in a single executable with the new
+profile. Neither build reported profile mismatches. Pair 2 reverses
+each order. Replay measures CPU work in ms/frame.
+
+| Build | Route and pair | FPS | p95 frame ms | Replay |
+| --- | --- | ---: | ---: | ---: |
+| Separate | Forest 1 | 37.168 → 36.744 | 37.026 → 37.578 | 20.099 → 20.381 |
+| Separate | Forest 2 | 37.332 → 37.289 | 35.326 → 36.477 | 20.011 → 20.379 |
+| Separate | Room 1 | 38.986 → 39.286 | 30.118 → 29.948 | 13.405 → 13.727 |
+| Separate | Room 2 | 39.169 → 38.934 | 30.060 → 29.883 | 13.602 → 13.528 |
+| Same | Forest 1 | 36.371 → 37.417 | 39.209 → 35.563 | 20.815 → 20.012 |
+| Same | Forest 2 | 36.688 → 34.795 | 39.453 → 52.568 | 20.424 → 20.987 |
+| Same | Room 1 | 39.014 → 39.350 | 30.044 → 29.831 | 13.734 → 13.875 |
+| Same | Room 2 | 39.595 → 40.072 | 29.310 → 29.590 | 13.716 → 13.338 |
+
+In the second same-build forest pair the first 100 intervals fell
+from 25.117 to 18.934 FPS. The next 700 rose from 39.273 to 39.525.
+We kept padding for the repeatable 134–147 µs reduction per dispatch.
+Overall FPS varied, and the two separate forest comparisons lost
+throughput. The results cover one game on one Radeon.
+
+Of 19,200 intervals without item timing, only the room interval ending
+at present 4,176 in the first same-build padded run met the budget
+(16.618 ms). The seven guest and translated library hashes and both
+checkpoint hashes matched. No comparison compiled a program from
+SPIR-V, skipped GPU work, submitted stale commands, timed out on sync
+or double-dispatched a guest thread. The installed runner stayed unchanged.
+
 ### Pairing matrix operations across one instruction
 
 The [packed matrix path](#reusing-eight-columns-of-a-packed-matrix)

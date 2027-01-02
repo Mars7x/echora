@@ -7070,21 +7070,22 @@ mod tests {
             }
             program.push(EXIT);
             let code: Vec<_> = program.iter().map(|&raw| decode(raw)).collect();
-            let run = |matrices| {
+            let run = |matrices, shared_bytes| {
                 let layout = Layout {
                     matrices,
-                    ..Layout::workgroup([32, 1, 1])
+                    shared_bytes,
+                    ..Layout::workgroup([64, 1, 1])
                 };
                 let (translated, registers, _) = translate_with_registers(&code, &layout).unwrap();
                 let report = Machine::new(&translated.spirv).run_workgroup_with(
-                    32,
+                    64,
                     32,
                     |lane| {
                         HashMap::from([
                             (27, vec![lane as u64, 0, 0]),
                             (29, vec![lane as u64]),
-                            (40, vec![0]),
-                            (41, vec![lane as u64]),
+                            (40, vec![(lane / 32) as u64]),
+                            (41, vec![(lane % 32) as u64]),
                         ])
                     },
                     |lane| {
@@ -7107,7 +7108,7 @@ mod tests {
                     "{matrices:?}: {:?}",
                     report.problems
                 );
-                (0..32)
+                (0..64)
                     .map(|lane| {
                         (16..24u8)
                             .map(|n| {
@@ -7119,9 +7120,18 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
             };
-            let (plain, packed) = (run(MatrixPath::Cooperative), run(MatrixPath::Cooperative32));
+            // Give the two subgroups different data. A large guest array
+            // selects the compact fallback without changing the arithmetic.
+            let plain = run(MatrixPath::Cooperative, None);
+            assert_ne!(plain[0], plain[32]);
             assert!(plain[0][0].is_some());
-            assert_eq!(plain, packed, "k16 {k16} single {single} pair {pair}");
+            for shared in [None, Some(16 * 1024)] {
+                let packed = run(MatrixPath::Cooperative32, shared);
+                assert_eq!(
+                    plain, packed,
+                    "k16 {k16} single {single} pair {pair} shared {shared:?}"
+                );
+            }
         }
     }
 

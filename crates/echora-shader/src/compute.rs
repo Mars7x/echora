@@ -321,6 +321,7 @@ fn emit_blocks(
     // for large programs and let the table grow with actual use.
     emitter.known.reserve(code.len().min(4096));
     emitter.hmma_pairs = matrix::pairs(code, blocks);
+    emitter.packed_stride = matrix::packed_stride(layout, code);
     if layout.stage == Stage::Vertex {
         let entry_end = blocks[0].body_end;
         emitter.uniform_broadcasts = uniform_prefix::broadcasts(code, entry_end);
@@ -746,6 +747,7 @@ struct Emitter {
     /// Cooperative-matrix scratch by component type, and whether any
     /// cooperative matrix is used.
     matrix_scratch: BTreeMap<u32, u32>,
+    packed_stride: u32,
     matrices_used: bool,
     /// Each general register's write count, so that a cached value read
     /// from registers (`matrix::Reuse`) knows they still hold it.
@@ -886,6 +888,7 @@ impl Emitter {
             uniform_broadcasts: Vec::new(),
             hmma_pairs: matrix::Pairs::default(),
             matrix_scratch: BTreeMap::new(),
+            packed_stride: 8,
             matrices_used: false,
             register_versions: vec![0; 256],
             matrix_reuse: matrix::Reuse::default(),
@@ -6118,6 +6121,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn packed_matrix_stride_budgets_all_subgroups_and_accumulators() {
+        let code = warp_matrix_multiplies().map(decode);
+        let mut layout = Layout {
+            matrices: MatrixPath::Cooperative32,
+            ..Layout::workgroup([32, 2, 2])
+        };
+        // Four subgroups, each with three tiles of 16 rows of 12 words.
+        let room = 16 * 1024 - 4 * 3 * 16 * 12 * 4;
+        let half = &code[1..2];
+        layout.shared_bytes = Some(room);
+        assert_eq!(matrix::packed_stride(&layout, half), 12);
+        assert_eq!(matrix::packed_stride(&layout, &code), 8);
+        layout.shared_bytes = Some(room + 4);
+        assert_eq!(matrix::packed_stride(&layout, half), 8);
+        layout.shared_bytes = Some(room - 4 * 256 * 4);
+        assert_eq!(matrix::packed_stride(&layout, &code), 12);
+        layout.workgroup = [129, 1, 1];
+        assert_eq!(matrix::packed_stride(&layout, &code), 8);
     }
 
     #[test]

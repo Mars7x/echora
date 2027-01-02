@@ -40,9 +40,35 @@ use crate::spirv::{Type, capability, glsl, op, storage};
 /// Elements of a 16x16 matrix.
 const MATRIX_ELEMENTS: u32 = 256;
 
-/// Words of packed-half scratch per warp (coop32): A, B and a half C, 128
-/// words each.
-const PACKED_PER_WARP: u32 = 3 * 128;
+/// In the packed path, four adjacent lanes write four consecutive
+/// words per line. With stride 12 the eight groups start at distinct
+/// offsets modulo 32 words. Keep the compact stride if the guest array
+/// and all scratch allocations together would exceed 16 KiB.
+pub(super) fn packed_stride(layout: &super::Layout, code: &[Instruction]) -> u32 {
+    const PADDED: u32 = 12;
+    if layout.matrices != super::MatrixPath::Cooperative32 || layout.stage != super::Stage::Compute
+    {
+        return 8;
+    }
+    let threads = layout.workgroup.into_iter().fold(1u32, u32::saturating_mul);
+    let warps = threads.div_ceil(32).max(1);
+    // A and B share a word array with half C. Any FP32 accumulator
+    // requires a separate 16 by 16 float array for every subgroup.
+    let wide = code
+        .iter()
+        .any(|i| matches!(i.op, Op::Hmma { single: true, .. }));
+    let words = packed_words(PADDED) + if wide { MATRIX_ELEMENTS } else { 0 };
+    let scratch = warps.saturating_mul(words * 4);
+    if scratch.saturating_add(layout.shared_bytes.unwrap_or(0)) <= 16 * 1024 {
+        PADDED
+    } else {
+        8
+    }
+}
+
+fn packed_words(stride: u32) -> u32 {
+    3 * 16 * stride
+}
 
 /// The lane's scratch indices (see `matrix_lane`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +77,7 @@ enum MatrixLane {
     RowMajor,
     Transposed,
     ZeroRow,
-    /// Packed scratch (coop32): the warp's base W, W + 8g + t, and W + 2
+    /// Packed scratch (coop32): the warp's base W, W + stride*g + t, and W + 2
     /// lane.
     PackedWarp,
     Packed,
@@ -187,7 +213,7 @@ impl Emitter {
         // Packed pairs of halves (coop32) take a word per two elements.
         // A 32-bit accumulator's scratch holds only C.
         let per_warp = if component == self.u32 {
-            PACKED_PER_WARP
+            packed_words(self.packed_stride)
         } else if component == self.f32 {
             MATRIX_ELEMENTS
         } else {
@@ -239,7 +265,7 @@ impl Emitter {
             let warp = self.scalar_builtin(BUILTIN_SUBGROUP_ID);
             let size = self.constant(match which {
                 MatrixLane::Warp => MATRIX_ELEMENTS * 3,
-                MatrixLane::PackedWarp => PACKED_PER_WARP,
+                MatrixLane::PackedWarp => packed_words(self.packed_stride),
                 _ => MATRIX_ELEMENTS,
             });
             self.value(op::I_MUL, self.u32, &[warp, size])
@@ -247,10 +273,14 @@ impl Emitter {
             let base = self.matrix_lane(index, MatrixLane::PackedWarp)?;
             let lane = self.special_register(index, 0)?;
             let at = if which == MatrixLane::Packed {
-                let (two, three, eight) = (self.constant(2), self.constant(3), self.constant(8));
+                let (two, three, stride) = (
+                    self.constant(2),
+                    self.constant(3),
+                    self.constant(self.packed_stride),
+                );
                 let group = self.value(op::SHIFT_RIGHT_LOGICAL, self.u32, &[lane, two]);
                 let thread = self.value(op::BITWISE_AND, self.u32, &[lane, three]);
-                let rows = self.value(op::I_MUL, self.u32, &[group, eight]);
+                let rows = self.value(op::I_MUL, self.u32, &[group, stride]);
                 self.value(op::I_ADD, self.u32, &[rows, thread])
             } else {
                 let two = self.constant(2);
@@ -499,7 +529,7 @@ impl Emitter {
 
     /// As `cooperative_multiply`, with the fragments' registers stored
     /// whole (coop32): a register holds two halves adjacent in A's rows
-    /// and in B's columns, so A is stored row-major and B column-major, 8
+    /// and in B's columns, so A is stored row-major and B column-major, 8 or 12
     /// words a line, and loaded as half matrices through word pointers
     /// (the stride counts words). A half C and D go the same way as A; a
     /// 32-bit C and D through the float scratch as before.
@@ -511,6 +541,8 @@ impl Emitter {
         k16: bool,
         single: bool,
     ) -> Result<(), Unsupported> {
+        let stride = self.packed_stride;
+        let tile = stride * 16;
         self.module.cooperative_matrix();
         self.module.capability(capability::FLOAT16);
         let f16 = self.module.ty(Type::Float { width: 16 });
@@ -618,11 +650,12 @@ impl Emitter {
             } else {
                 zero
             };
-            let pointer = self.scratch_element(words, self.u32, lane, 64 * (j & 1) + 4 * (j >> 1));
+            let pointer =
+                self.scratch_element(words, self.u32, lane, 8 * stride * (j & 1) + 4 * (j >> 1));
             self.function.emit(op::STORE, &[pointer, value]);
         }
-        // B (column-major from word 128): register j of HMMA n at column g
-        // + 8 n, word t + 4 j; with one HMMA, columns 8-15 (words 64-127)
+        // B (second tile, column-major): register j of HMMA n at column g
+        // + 8 n, word t + 4 j; with one HMMA, columns 8-15
         // are zero, two words a lane.
         if b_reused.is_none() {
             for (n, &(_, b, _)) in halves_in.iter().enumerate() {
@@ -632,21 +665,32 @@ impl Emitter {
                     } else {
                         zero
                     };
-                    let pointer =
-                        self.scratch_element(words, self.u32, lane, 128 + 64 * n as u32 + 4 * j);
+                    let pointer = self.scratch_element(
+                        words,
+                        self.u32,
+                        lane,
+                        tile + 8 * stride * n as u32 + 4 * j,
+                    );
                     self.function.emit(op::STORE, &[pointer, value]);
                 }
             }
             if halves_in.len() == 1 {
-                let pairs = self.matrix_lane(index, MatrixLane::PackedPairs)?;
+                // A contiguous pair per lane would also write padding.
+                // In padded rows use the same two column offsets as for B.
+                let (start, step) = if stride == 8 {
+                    (self.matrix_lane(index, MatrixLane::PackedPairs)?, 1)
+                } else {
+                    (lane, 4)
+                };
                 for n in 0..2 {
-                    let pointer = self.scratch_element(words, self.u32, pairs, 128 + 64 + n);
+                    let pointer =
+                        self.scratch_element(words, self.u32, start, tile + 8 * stride + step * n);
                     self.function.emit(op::STORE, &[pointer, zero]);
                 }
             }
         }
         // C: a half C's register m of HMMA n at row g + 8 m, word t + 4 n
-        // (from word 256); a 32-bit C's element i at (g + 8 (i >> 1), 2t +
+        // (third tile); a 32-bit C's element i at (g + 8 (i >> 1), 2t +
         // (i & 1) + 8 n) of the float scratch.
         for (n, &(_, _, c)) in halves_in.iter().enumerate() {
             if zero_c || c_reused.is_some() {
@@ -664,17 +708,17 @@ impl Emitter {
             } else {
                 for m in 0..2u32 {
                     let value = self.register_or_zero(next(c, m as u8));
-                    let offset = 256 + 64 * m + 4 * n;
+                    let offset = 2 * tile + 8 * stride * m + 4 * n;
                     let pointer = self.scratch_element(words, self.u32, lane, offset);
                     self.function.emit(op::STORE, &[pointer, value]);
                 }
             }
         }
         self.subgroup_barrier();
-        let (scope, sixteen, eight) = (
+        let (scope, sixteen, packed_step) = (
             self.constant(SCOPE_SUBGROUP),
             self.constant(16),
-            self.constant(8),
+            self.constant(stride),
         );
         let (row_major, column_major) = (self.constant(0), self.constant(1));
         let matrix = |e: &mut Self, component: u32, usage: u32| {
@@ -691,19 +735,22 @@ impl Emitter {
         let (a_type, b_type) = (matrix(self, f16, 0), matrix(self, f16, 1));
         let c_type = matrix(self, accumulator_type, 2);
         let a_pointer = self.scratch_element(words, self.u32, base, 0);
-        let b_pointer = self.scratch_element(words, self.u32, base, 128);
+        let b_pointer = self.scratch_element(words, self.u32, base, tile);
         let (c_pointer, c_stride) = if single {
             let pointer = self.scratch_element(wide, self.f32, wide_base, 0);
             (pointer, sixteen)
         } else {
-            (self.scratch_element(words, self.u32, base, 256), eight)
+            (
+                self.scratch_element(words, self.u32, base, 2 * tile),
+                packed_step,
+            )
         };
         let a_matrix = match a_reused {
             Some(matrix) => matrix,
             None => self.value(
                 op::COOPERATIVE_MATRIX_LOAD,
                 a_type,
-                &[a_pointer, row_major, eight],
+                &[a_pointer, row_major, packed_step],
             ),
         };
         if a_reused.is_none() {
@@ -714,7 +761,7 @@ impl Emitter {
             let matrix = self.value(
                 op::COOPERATIVE_MATRIX_LOAD,
                 b_type,
-                &[b_pointer, column_major, eight],
+                &[b_pointer, column_major, packed_step],
             );
             self.matrix_reuse.b.rotate_right(1);
             self.matrix_reuse.b[0] = Some((b_key, matrix));
@@ -758,7 +805,7 @@ impl Emitter {
                 }
             } else {
                 for m in 0..2u32 {
-                    let offset = 256 + 64 * m + 4 * n;
+                    let offset = 2 * tile + 8 * stride * m + 4 * n;
                     let pointer = self.scratch_element(words, self.u32, lane, offset);
                     let value = self.value(op::LOAD, self.u32, &[pointer]);
                     self.write_register(d.saturating_add(m as u8), value);

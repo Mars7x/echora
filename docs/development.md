@@ -127,6 +127,22 @@ The three rows give median nanoseconds per list with unchanged bindings,
 an unrelated pending write and a changing ninth handle. The regression
 test also checks missing handles, duplicates and overlapping writes.
 
+### Checking packed matrix scratch space
+
+Run the [matrix layout](research.md#padding-packed-matrix-rows) tests
+with `spirv-val` on the search path.
+
+```sh
+cargo test --frozen -p echora-shader --lib -- packed_matrix_stride packed_cooperative chained_packed warp_matrix_multiplies
+```
+
+The budget test checks the exact 16 KiB boundary, a larger guest
+allocation, mixed accumulator types and a partial fifth subgroup.
+The simulator compares both packed strides with the unpacked path
+on two subgroups with different inputs. To measure the change, compare
+the same dispatch key and item count with `ECHORA_GPU_TIME=items`.
+Turn off timestamps for the separate gameplay comparison.
+
 ### Checking fixed shader constant loads
 
 ```sh
@@ -1664,7 +1680,7 @@ close open rendering passes. Keep both modes out of timing comparisons.
 
 ## Reusing optimizations across games
 
-The common runtime and translator contain the following 48 examples
+The common runtime and translator contain the following 49 examples
 from the performance work. Each applies when a game
 exercises the relevant path. Some require a particular platform or
 memory layout. Only one title supplied the gameplay measurements.
@@ -1680,7 +1696,7 @@ memory layout. Only one title supplied the gameplay measurements.
 | GPU submissions | [Adjust the batch limit](research.md#adaptive-vulkan-batching) and [submit uniform writes earlier](research.md#submitting-bounded-uniform-writes-earlier) (both opt-in) | Long sequences of draws that fill batches or compute writes followed by CPU reads |
 | GPU memory | [Reuse imports on Linux](research.md#reusing-dma-buf-imports-after-pool-release), [wait for the last overlapping writer](research.md#waiting-for-the-last-writer-of-the-mapped-bytes), [pad partial uniforms on the GPU](research.md#padding-gpu-written-uniforms-without-a-cpu-wait), [reuse unchanged guest uniforms](research.md#reusing-short-guest-uniforms), [inline visibility report lookups](research.md#inlining-the-visibility-history-lookup), [recheck the last resident pool](research.md#rechecking-the-last-resident-memory-pool), [check packed imports earlier](research.md#checking-packed-imports-before-a-long-reverse-scan) | Repeated pool accesses, packed imports, live DMA-BUF pages, overlapping submissions, short GPU uniforms, repeated nonempty guest uniforms in a CPU-cached ring or visibility report reads |
 | Vulkan synchronization | [Reuse dispatch barriers](research.md#sharing-full-barriers-across-compute-dispatches) | Consecutive compute work or a full barrier next to a dispatch |
-| Shader translation | [Write SPIR-V results directly](research.md#writing-spir-v-results-directly), [use constant zero accumulators](research.md#zero-accumulators-in-packed-cooperative-matrices), [reuse right matrix operands](research.md#reusing-the-right-operand-of-packed-cooperative-matrices), [reuse either eight-column half](research.md#reusing-eight-columns-of-a-packed-matrix), [cache zero page entries](research.md#caching-zero-page-table-entries), [look up floating-point atomic addresses directly](research.md#direct-page-lookups-for-floating-point-atomic-additions) | Generating SPIR-V, packed cooperative matrices, repeated unmapped pages or global FP32 atomic additions |
+| Shader translation | [Write SPIR-V results directly](research.md#writing-spir-v-results-directly), [use constant zero accumulators](research.md#zero-accumulators-in-packed-cooperative-matrices), [reuse right matrix operands](research.md#reusing-the-right-operand-of-packed-cooperative-matrices), [reuse either eight-column half](research.md#reusing-eight-columns-of-a-packed-matrix), [pad packed matrix rows](research.md#padding-packed-matrix-rows), [cache zero page entries](research.md#caching-zero-page-table-entries), [look up floating-point atomic addresses directly](research.md#direct-page-lookups-for-floating-point-atomic-additions) | Generating SPIR-V, packed cooperative matrices, repeated unmapped pages or global FP32 atomic additions |
 | Streaming | [Compare repeated packets in guest memory](research.md#comparing-repeated-streaming-packets-in-guest-memory) | Repeated inputs to the streaming decoder |
 
 Two additional [translator options](codegen-speed.md#direct-register-access-in-calling-windows-opt-in)
