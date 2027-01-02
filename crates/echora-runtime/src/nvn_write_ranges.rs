@@ -289,8 +289,12 @@ fn project_runs(
         let end = address.checked_add((run.len() as u64).checked_mul(page_size)?)?;
         let gpu = first_gpu.checked_add((first as u64).checked_mul(page_size)?)?;
         let since = maximum_ends.partition_point(|&end| end <= address);
-        let until = imported.partition_point(|span| span.device.start < end);
-        for span in &imported[since..until] {
+        // Imports are ordered by start. Stop at the first later import
+        // instead of searching for the upper bound before the same walk.
+        for span in &imported[since..] {
+            if span.device.start >= end {
+                break;
+            }
             let start = span.device.start.max(address);
             let stop = span.device.end.min(end);
             if start < stop {

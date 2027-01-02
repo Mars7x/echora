@@ -6697,6 +6697,55 @@ tested. All 28,800 measured intervals exceeded 16.667 ms. No run
 reported skipped GPU operations, stale submissions, sync timeouts
 or double dispatches. Both checkpoint hashes matched.
 
+### Finding the last overlapping import during projection
+
+For each nonempty page run, the replay worker searches the prefix
+maximum of import ends to find the first possible overlap. This keeps
+long imports visible even when a shorter nested import has ended.
+The worker already visits each candidate to clip it to the run. Since
+imports are sorted by start, that walk can stop as soon as a start is
+at or beyond the exclusive end. This saves a second binary search per
+run and requires no cache invalidation.
+
+A pinned single-core test compared the projection function at
+`b3cb1aba` with the same function after this change. Each cell is the
+median of ten process medians, alternating order, in microseconds.
+Each process timed 101 projections including cloning and sorting the
+imports, with run hints built before timing. Both used optimized native
+Rust builds. Each of 4,524 imports covered one 4 KiB page at four-page
+intervals. Entry `i * spacing` referenced import `i` in order or
+`(1973 * i) % 4524` in the shuffled case. Other entries were zero.
+
+| Spacing in pages | Device order | Two searches | One search |
+| ---: | --- | ---: | ---: |
+| 1 | Ordered | 149.9 | 104.6 |
+| 1 | Shuffled | 239.9 | 182.7 |
+| 3,500 | Ordered | 193.7 | 143.7 |
+| 3,500 | Shuffled | 294.2 | 229.2 |
+
+The complete projected spans matched the previous implementation on
+10,000 randomized tables with holes, overlaps and multiple files.
+Projection runs on demand when the mapping needs rebuilding. These
+savings apply only to that work.
+
+Both production builds used adaptive submission and separate training
+on the same routes. Each pair below lists the baseline first in the
+columns, regardless of execution order.
+
+| Route | Ran first | Baseline FPS | Trial FPS | Baseline replay ms/frame | Trial replay ms/frame |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forest | Baseline | 37.032 | 37.392 | 20.470 | 20.073 |
+| Forest | Trial | 35.758 | 37.061 | 20.887 | 20.188 |
+| Room | Trial | 39.103 | 38.986 | 13.830 | 13.465 |
+| Room | Baseline | 39.293 | 39.476 | 13.876 | 13.693 |
+
+Replay time fell in all four pairs. Forest FPS rose in both pairs,
+though the slower baseline also had more submissions per frame.
+Room FPS moved in both directions. All 9,600 intervals exceeded
+16.667 ms. Both checkpoint hashes matched and no run reported skipped
+GPU operations, stale submissions, sync timeouts or double dispatches.
+The search is shared across titles. Only one game supplied these runs.
+
 ### Padding packed matrix rows
 
 In the packed cooperative path, each group of four lanes stages four
